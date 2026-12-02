@@ -93,3 +93,24 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 10 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 1 integration test in `tests/healthz.rs` passed (13 passed, 0 failed).
+
+---
+
+## Task A3: Standalone Delivery Engine (`services/delivery.rs`)
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — structured `deliver_to_endpoint()` types, bounded body streaming, error classifier, and mock receiver test suite.
+  - `test-driven-development` — unit-tested success, 500, 404, timeout, connection refused, redirect not followed, 2 KB truncation + UTF-8 boundary safety, and TLS failure with an in-process Axum mock receiver.
+  - `api-security-best-practices` — enforced `http`/`https`-only and no embedded credentials, disabled redirects via shared client, capped response body streaming at 2048 bytes, and omitted request payloads/secrets from transport error summaries.
+  - `verification-before-completion` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before pushing.
+- **Dependencies added (`cargo add`)**: None (reused `reqwest`, `tokio`, `serde`, `serde_json`, `chrono`, `uuid`, `url`).
+- **Assumptions**:
+  - `deliver_to_endpoint()` accepts a `&reqwest::Client` (configured with rustls and `Policy::none()`), a `DeliveryTarget<'_>` struct, and returns `DeliveryAttemptOutcome { started_at, http_status, duration_ms, error_class, response_snippet }` with zero database dependencies so M2 workers can reuse it unchanged.
+  - `webhook-timestamp` uses the attempt start time (`Utc::now().timestamp()`), while the JSON body `timestamp` uses `event_created_at.to_rfc3339()`.
+  - Non-2xx/4xx/5xx HTTP statuses (such as unfollowed `302` redirects) classify as `other` per the spec rule (`2xx -> none`, `4xx -> http_4xx`, `5xx -> http_5xx`, anything else -> `other`).
+  - Empty HTTP response bodies produce `response_snippet: None`; transport failures store a sanitized error-chain snippet capped at 2048 bytes.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 19 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 1 integration test in `tests/healthz.rs` passed (22 passed, 0 failed).
