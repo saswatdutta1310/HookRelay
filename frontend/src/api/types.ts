@@ -1,0 +1,213 @@
+import { z } from 'zod';
+
+export const EVENT_TYPE_REGEX = /^[a-zA-Z0-9._-]{1,100}$/;
+
+export const ErrorClassSchema = z.enum([
+  'none',
+  'dns',
+  'connect',
+  'tls',
+  'timeout',
+  'http_4xx',
+  'http_5xx',
+  'other',
+]);
+export type ErrorClass = z.infer<typeof ErrorClassSchema>;
+
+export const EndpointStatusSchema = z.enum([
+  'active',
+  'degraded',
+  'paused',
+  'disabled',
+]);
+export type EndpointStatus = z.infer<typeof EndpointStatusSchema>;
+
+export const DeliveryStateSchema = z.enum(['succeeded', 'failed']);
+export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
+
+export const ApiErrorCodeSchema = z.enum([
+  'validation_error',
+  'bad_request',
+  'not_found',
+  'internal',
+]);
+export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
+
+export const ApiErrorDetailSchema = z.object({
+  field: z.string(),
+  message: z.string(),
+});
+export type ApiErrorDetail = z.infer<typeof ApiErrorDetailSchema>;
+
+export const ApiErrorBodySchema = z.object({
+  error: z.object({
+    code: ApiErrorCodeSchema,
+    message: z.string(),
+    details: z.array(ApiErrorDetailSchema).optional(),
+  }),
+});
+export type ApiErrorBody = z.infer<typeof ApiErrorBodySchema>;
+
+export const HealthzResponseSchema = z.object({
+  status: z.literal('ok'),
+});
+export type HealthzResponse = z.infer<typeof HealthzResponseSchema>;
+
+export const EndpointSchema = z.object({
+  id: z.uuid(),
+  url: z.url(),
+  description: z.string().max(500),
+  event_types: z.array(z.string().regex(EVENT_TYPE_REGEX)),
+  status: EndpointStatusSchema,
+  timeout_ms: z.number().int().min(1000).max(30000),
+  created_at: z.iso.datetime({ offset: true }),
+});
+export type Endpoint = z.infer<typeof EndpointSchema>;
+
+export const CreateEndpointRequestSchema = z.object({
+  url: z.string().min(1).max(2048),
+  description: z.string().max(500).optional(),
+  event_types: z.array(z.string().regex(EVENT_TYPE_REGEX)).optional(),
+  timeout_ms: z.number().int().min(1000).max(30000).optional(),
+});
+export type CreateEndpointRequest = z.infer<typeof CreateEndpointRequestSchema>;
+
+export const CreateEndpointResponseSchema = EndpointSchema.extend({
+  secret: z.string().startsWith('whsec_'),
+});
+export type CreateEndpointResponse = z.infer<typeof CreateEndpointResponseSchema>;
+
+export const EventSchema = z.object({
+  id: z.uuid(),
+  type: z.string().regex(EVENT_TYPE_REGEX),
+  data: z.record(z.string(), z.unknown()),
+  created_at: z.iso.datetime({ offset: true }),
+});
+export type Event = z.infer<typeof EventSchema>;
+
+export const DeliveryCountsSchema = z.object({
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+});
+export type DeliveryCounts = z.infer<typeof DeliveryCountsSchema>;
+
+export const EventListItemSchema = EventSchema.extend({
+  delivery_counts: DeliveryCountsSchema,
+});
+export type EventListItem = z.infer<typeof EventListItemSchema>;
+
+export const CreateEventRequestSchema = z.object({
+  type: z.string().regex(EVENT_TYPE_REGEX),
+  data: z.record(z.string(), z.unknown()),
+});
+export type CreateEventRequest = z.infer<typeof CreateEventRequestSchema>;
+
+export const DeliverySchema = z.object({
+  id: z.uuid(),
+  event_id: z.uuid(),
+  endpoint_id: z.uuid(),
+  endpoint_url: z.url(),
+  state: DeliveryStateSchema,
+  attempt_count: z.number().int().nonnegative(),
+  last_http_status: z.number().int().nullable(),
+  last_error_class: ErrorClassSchema,
+  last_duration_ms: z.number().int().nonnegative(),
+  created_at: z.iso.datetime({ offset: true }),
+  updated_at: z.iso.datetime({ offset: true }),
+});
+export type Delivery = z.infer<typeof DeliverySchema>;
+
+export const CreateEventResponseSchema = z.object({
+  event: EventSchema,
+  deliveries: z.array(DeliverySchema),
+});
+export type CreateEventResponse = z.infer<typeof CreateEventResponseSchema>;
+
+export const AttemptSchema = z.object({
+  id: z.uuid(),
+  delivery_id: z.uuid(),
+  attempt_no: z.number().int().positive(),
+  started_at: z.iso.datetime({ offset: true }),
+  duration_ms: z.number().int().nonnegative(),
+  http_status: z.number().int().nullable(),
+  error_class: ErrorClassSchema,
+  response_snippet: z.string().nullable(),
+});
+export type Attempt = z.infer<typeof AttemptSchema>;
+
+export function paginatedResponseSchema<T extends z.ZodTypeAny>(itemSchema: T) {
+  return z.object({
+    data: z.array(itemSchema),
+    next_cursor: z.string().nullable(),
+  });
+}
+
+export const EndpointListResponseSchema = paginatedResponseSchema(EndpointSchema);
+export type EndpointListResponse = z.infer<typeof EndpointListResponseSchema>;
+
+export const EventListResponseSchema = paginatedResponseSchema(EventListItemSchema);
+export type EventListResponse = z.infer<typeof EventListResponseSchema>;
+
+export const DeliveryListResponseSchema = paginatedResponseSchema(DeliverySchema);
+export type DeliveryListResponse = z.infer<typeof DeliveryListResponseSchema>;
+
+export const AttemptListResponseSchema = z.object({
+  data: z.array(AttemptSchema),
+});
+export type AttemptListResponse = z.infer<typeof AttemptListResponseSchema>;
+
+export interface PaginationParams {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface DeliveryListParams extends PaginationParams {
+  event_id?: string;
+  endpoint_id?: string;
+  state?: DeliveryState;
+}
+
+export const ERROR_CLASS_EXPLANATIONS: Record<ErrorClass, string> = {
+  none: 'Delivered.',
+  dns: 'The hostname could not be resolved.',
+  connect: 'Could not connect (refused or unreachable).',
+  tls: 'TLS/certificate handshake failed.',
+  timeout: 'The endpoint did not respond in time.',
+  http_4xx: 'The endpoint rejected the request (client error).',
+  http_5xx: 'The endpoint failed (server error).',
+  other: 'Unexpected error; see the response snippet.',
+};
+
+export class ApiHttpError extends Error {
+  readonly status: number;
+  readonly code: ApiErrorCode;
+  readonly details: ApiErrorDetail[];
+
+  constructor(
+    status: number,
+    code: ApiErrorCode,
+    message: string,
+    details: ApiErrorDetail[] = [],
+  ) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export class ContractDriftError extends Error {
+  readonly endpoint: string;
+  readonly issues: z.ZodIssue[];
+
+  constructor(endpoint: string, issues: z.ZodIssue[]) {
+    const summary = issues
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    super(`API contract drift at ${endpoint}: ${summary}`);
+    this.name = 'ContractDriftError';
+    this.endpoint = endpoint;
+    this.issues = issues;
+  }
+}

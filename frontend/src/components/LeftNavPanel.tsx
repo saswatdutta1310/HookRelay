@@ -1,0 +1,175 @@
+import { Activity, Radio, Send, Webhook, Database } from 'lucide-react';
+import type { Endpoint } from '../api/types';
+import { EndpointStatusBadge } from './StatusBadge';
+
+export type NavSection = 'deliveries' | 'events' | 'endpoints';
+
+interface LeftNavPanelProps {
+  activeSection: NavSection;
+  onSelectSection: (section: NavSection) => void;
+  healthStatus: 'loading' | 'ok' | 'error';
+  useMock: boolean;
+  endpoints: Endpoint[];
+  counts: {
+    deliveries: number;
+    events: number;
+    endpoints: number;
+  };
+  selectedEndpointFilter: string | null;
+  onSelectEndpointFilter: (endpointId: string | null) => void;
+}
+
+const NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  icon: typeof Activity;
+}> = [
+  { id: 'deliveries', label: 'Deliveries', icon: Activity },
+  { id: 'events', label: 'Events', icon: Send },
+  { id: 'endpoints', label: 'Endpoints', icon: Webhook },
+];
+
+export function LeftNavPanel({
+  activeSection,
+  onSelectSection,
+  healthStatus,
+  useMock,
+  endpoints,
+  counts,
+  selectedEndpointFilter,
+  onSelectEndpointFilter,
+}: LeftNavPanelProps) {
+  return (
+    <aside
+      aria-label="Console navigation"
+      className="flex w-full shrink-0 flex-col border-b border-[var(--hr-border)] bg-[var(--hr-panel)] lg:h-full lg:w-68 lg:border-r lg:border-b-0"
+    >
+      <div className="flex items-center justify-between border-b border-[var(--hr-border)] px-4 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--hr-accent-soft)] text-[var(--hr-accent-text)]">
+            <Radio className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-semibold tracking-tight text-[var(--hr-text)]">
+                HookRelay
+              </span>
+              <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
+                M1
+              </span>
+            </div>
+            <p className="text-[11px] text-[var(--hr-text-subtle)]">
+              Delivery Console
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs">
+        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--hr-text-muted)]">
+          <span
+            className={
+              healthStatus === 'ok'
+                ? 'h-2 w-2 rounded-full bg-emerald-500'
+                : healthStatus === 'error'
+                  ? 'h-2 w-2 rounded-full bg-rose-500'
+                  : 'h-2 w-2 animate-pulse rounded-full bg-amber-500'
+            }
+          />
+          {healthStatus === 'ok'
+            ? 'API Healthy'
+            : healthStatus === 'error'
+              ? 'API Unreachable'
+              : 'Checking /healthz'}
+        </span>
+        <span
+          className="inline-flex items-center gap-1 rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--hr-text-subtle)]"
+          title={
+            useMock
+              ? 'Running against in-memory contract mock (VITE_USE_MOCK=true)'
+              : 'Proxying /v1 and /healthz to http://localhost:8080'
+          }
+        >
+          <Database className="h-2.5 w-2.5" aria-hidden="true" />
+          {useMock ? 'MOCK' : 'LIVE'}
+        </span>
+      </div>
+
+      <nav className="flex gap-1 overflow-x-auto px-3 py-3 lg:flex-col lg:overflow-visible">
+        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          const isActive = activeSection === id;
+          const count = counts[id];
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onSelectSection(id)}
+              className={
+                isActive
+                  ? 'flex shrink-0 items-center justify-between gap-2 rounded-lg bg-[var(--hr-accent-soft)] px-3 py-2 text-left text-sm font-medium text-[var(--hr-accent-text)] transition-colors'
+                  : 'flex shrink-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--hr-text-muted)] transition-colors hover:bg-[var(--hr-panel-muted)] hover:text-[var(--hr-text)]'
+              }
+            >
+              <span className="flex items-center gap-2.5">
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                {label}
+              </span>
+              <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
+                {count}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="hidden min-h-0 flex-1 flex-col border-t border-[var(--hr-border)] lg:flex">
+        <div className="flex items-center justify-between px-4 py-2.5">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
+            Filter by Endpoint
+          </span>
+          {selectedEndpointFilter && (
+            <button
+              type="button"
+              onClick={() => onSelectEndpointFilter(null)}
+              className="text-[11px] font-medium text-[var(--hr-accent-text)] hover:underline"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4">
+          {endpoints.map((ep) => {
+            const isSelected = selectedEndpointFilter === ep.id;
+            return (
+              <button
+                key={ep.id}
+                type="button"
+                onClick={() => {
+                  onSelectEndpointFilter(isSelected ? null : ep.id);
+                  onSelectSection('deliveries');
+                }}
+                className={
+                  isSelected
+                    ? 'w-full rounded-lg border border-[var(--hr-accent)]/40 bg-[var(--hr-accent-soft)] p-2.5 text-left transition-colors'
+                    : 'w-full rounded-lg border border-transparent p-2.5 text-left transition-colors hover:border-[var(--hr-border)] hover:bg-[var(--hr-panel-muted)]'
+                }
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-xs font-medium text-[var(--hr-text)]">
+                    {ep.url.replace(/^https?:\/\//, '')}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex items-center justify-between gap-2">
+                  <EndpointStatusBadge status={ep.status} />
+                  <span className="font-mono text-[10px] text-[var(--hr-text-subtle)]">
+                    {ep.event_types.length === 0 ? '*' : `${ep.event_types.length} types`}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </aside>
+  );
+}

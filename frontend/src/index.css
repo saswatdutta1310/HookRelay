@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light dark;
+  --hr-bg: #f4f5f7;
+  --hr-panel: #ffffff;
+  --hr-panel-muted: #f9fafb;
+  --hr-border: #e2e5ea;
+  --hr-border-strong: #cbd2dc;
+  --hr-text: #111827;
+  --hr-text-muted: #4b5563;
+  --hr-text-subtle: #6b7280;
+  --hr-accent: #0f766e;
+  --hr-accent-soft: #ccfbf1;
+  --hr-accent-text: #115e59;
+  --hr-code-bg: #f1f5f9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hr-bg: #0b0d11;
+    --hr-panel: #12161d;
+    --hr-panel-muted: #171c25;
+    --hr-border: #242b38;
+    --hr-border-strong: #333d4f;
+    --hr-text: #f3f4f6;
+    --hr-text-muted: #cbd5e1;
+    --hr-text-subtle: #94a3b8;
+    --hr-accent: #2dd4bf;
+    --hr-accent-soft: rgba(20, 184, 166, 0.14);
+    --hr-accent-text: #5eead4;
+    --hr-code-bg: #0d1117;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--hr-bg);
+  color: var(--hr-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}

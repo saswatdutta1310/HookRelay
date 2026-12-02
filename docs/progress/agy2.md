@@ -1,0 +1,31 @@
+# AGY-2 (Frontend & Tooling) Progress Log
+
+## Anti-Skills Reference
+- Repo: `https://github.com/saswatdutta1310/Anti-Skills.git`
+- Local Clone (outside project): `/home/dutta/agent-skills/Anti-Skills`
+- Commit SHA: `518d844842614ce6f033bceb02f78e29712a9b41`
+
+## Step 1 & Step 2: Bootstrap, Skills Alignment, and M1 Scope
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `verification-before-completion`
+- **Summary**: Read `AGENTS.md`, `docs/PROJECT_SPEC.md`, `/home/dutta/agent-skills/Anti-Skills/README.md`, and `/home/dutta/agent-skills/Anti-Skills/data/skills_index.json`. Recorded Anti-Skills SHA and identified applicable frontend and tooling skills (`frontend-design`, `react-best-practices`, `react-ui-patterns`, `tailwind-patterns`, `tailwind-design-system`, `typescript-expert`, `github-actions`, `concise-planning`, `lint-and-validate`, `systematic-debugging`, `verification-before-completion`). Waiting for Task B1.
+
+## Task B1: Frontend Scaffold, API Contract + Zod Validation, In-Memory Mock, and Three-Panel App Shell
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `frontend-design`, `tailwind-patterns`, `react-ui-patterns`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added (`frontend/package.json`)**:
+  - `react` (`^19.3.1`) / `react-dom` (`^19.3.1`): Required M1 UI runtime.
+  - `lucide-react` (`^1.86.0`): Spec-mandated icon set for console navigation and status cues.
+  - `zod` (`^4.6.7`): Runtime response validation against `docs/PROJECT_SPEC.md` in development to surface contract drift immediately.
+  - `vite` (`^8.4.1`) / `@vitejs/plugin-react` (`^6.3.1`): Fast React + TS dev server with `/v1` and `/healthz` proxy to `:8080`.
+  - `tailwindcss` (`^4.3.5`) / `@tailwindcss/vite` (`^4.3.5`): Tailwind CSS v4 with CSS-first `@import "tailwindcss"` and no `tailwind.config.js`.
+  - `typescript` (`^6.0.3`) / `@types/react` (`^19.3.3`) / `@types/react-dom` (`^19.3.0`): Strict TypeScript checking via `tsc --noEmit`.
+  - `eslint` (`^10.16.0`) / `@eslint/js` (`^10.0.1`) / `typescript-eslint` (`^8.74.0`) / `eslint-plugin-react-hooks` (`^7.1.1`) / `eslint-plugin-react-refresh` (`^0.5.8`) / `globals` (`^17.15.0`): Lint gate for React 19 hooks and TypeScript hygiene.
+- **Assumptions**:
+  - `VITE_USE_MOCK` defaults to enabled (`import.meta.env.VITE_USE_MOCK !== 'false'`) so `npm run dev` runs against the in-memory mock until explicitly disabled (`VITE_USE_MOCK=false`) to talk to AGY-1 on `:8080`.
+  - Tailwind v4 default `dark:` strategy (`prefers-color-scheme`) paired with CSS custom properties under `@media (prefers-color-scheme: dark)` handles automatic light/dark theming without a manual toggle in M1.
+- **Quality gates**:
+  - `npm run lint` -> passed (0 errors, 0 warnings)
+  - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm run build` -> passed (`vite build` exit 0)
+  - Vite dev + mock contract smoke check -> HTTP 200 on `/`, `USE_MOCK=true`, `/healthz` OK, endpoint secret returned once, fan-out + failure classes + cursor pagination + attempts verified under Zod validation.
