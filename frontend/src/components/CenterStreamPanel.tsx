@@ -1,4 +1,4 @@
-import { RefreshCw, AlertCircle, Inbox, ChevronRight } from 'lucide-react';
+import { RefreshCw, AlertCircle, Inbox, ChevronRight, Plus } from 'lucide-react';
 import type {
   Delivery,
   DeliveryState,
@@ -16,6 +16,7 @@ export type InspectorTarget =
   | { kind: 'delivery'; item: Delivery }
   | { kind: 'event'; item: EventListItem }
   | { kind: 'endpoint'; item: Endpoint }
+  | { kind: 'register-endpoint' }
   | null;
 
 interface CenterStreamPanelProps {
@@ -23,6 +24,7 @@ interface CenterStreamPanelProps {
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  onOpenRegisterEndpoint: () => void;
   deliveries: Delivery[];
   deliveriesCursor: string | null;
   onLoadMoreDeliveries: () => void;
@@ -70,6 +72,7 @@ export function CenterStreamPanel({
   loading,
   error,
   onRetry,
+  onOpenRegisterEndpoint,
   deliveries,
   deliveriesCursor,
   onLoadMoreDeliveries,
@@ -148,11 +151,22 @@ export function CenterStreamPanel({
             </div>
           )}
 
+          {section === 'endpoints' && (
+            <button
+              type="button"
+              onClick={onOpenRegisterEndpoint}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Register Endpoint
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onRetry}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-3 py-1.5 text-xs font-medium text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel-muted)] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-3 py-1.5 text-xs font-medium text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel-muted)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)]"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -215,8 +229,20 @@ export function CenterStreamPanel({
             <p className="mt-1 max-w-sm text-xs text-[var(--hr-text-subtle)]">
               {section === 'deliveries' && (deliveryStateFilter !== 'all' || selectedEndpointFilter)
                 ? 'Try clearing your active delivery filters to see all recorded attempts.'
-                : 'No records match the current query yet.'}
+                : section === 'endpoints'
+                  ? 'Register your first HTTP/HTTPS webhook endpoint to start receiving events.'
+                  : 'No records match the current query yet.'}
             </p>
+            {section === 'endpoints' && (
+              <button
+                type="button"
+                onClick={onOpenRegisterEndpoint}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Register Endpoint
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-2 p-4">
@@ -313,19 +339,29 @@ export function CenterStreamPanel({
                   <button
                     key={endpoint.id}
                     type="button"
+                    aria-current={isSelected ? 'true' : undefined}
                     onClick={() => onSelectTarget({ kind: 'endpoint', item: endpoint })}
                     className={
                       isSelected
-                        ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--hr-accent)] bg-[var(--hr-panel)] p-3.5 text-left shadow-xs'
-                        : 'flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-3.5 text-left transition-colors hover:border-[var(--hr-border-strong)]'
+                        ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--hr-accent)] bg-[var(--hr-panel)] p-3.5 text-left shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)]'
+                        : 'flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-3.5 text-left transition-colors hover:border-[var(--hr-border-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)]'
                     }
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <EndpointStatusBadge status={endpoint.status} />
-                        <span className="font-mono text-xs text-[var(--hr-text-subtle)]">
-                          timeout {endpoint.timeout_ms}ms
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <EndpointStatusBadge status={endpoint.status} />
+                          <span className="font-mono text-xs text-[var(--hr-text-subtle)]">
+                            timeout {endpoint.timeout_ms}ms
+                          </span>
+                        </div>
+                        <time
+                          dateTime={endpoint.created_at}
+                          title={endpoint.created_at}
+                          className="font-mono text-[11px] text-[var(--hr-text-subtle)]"
+                        >
+                          {formatTimestamp(endpoint.created_at)}
+                        </time>
                       </div>
                       <p className="mt-1.5 truncate font-mono text-xs font-medium text-[var(--hr-text)]">
                         {endpoint.url}

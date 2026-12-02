@@ -4,18 +4,31 @@ import { apiClient } from '../api/client';
 import {
   ERROR_CLASS_EXPLANATIONS,
   type Attempt,
+  type CreateEndpointResponse,
   type Delivery,
 } from '../api/types';
 import type { InspectorTarget } from './CenterStreamPanel';
+import { OneTimeSecretCard } from './OneTimeSecretCard';
+import { RegisterEndpointForm } from './RegisterEndpointForm';
 import {
   DeliveryStateBadge,
   EndpointStatusBadge,
   ErrorClassBadge,
 } from './StatusBadge';
 
+export interface EphemeralSecret {
+  endpointId: string;
+  endpointUrl: string;
+  secret: string;
+}
+
 interface RightInspectorPanelProps {
   target: InspectorTarget;
+  oneTimeSecret: EphemeralSecret | null;
   onInspectDelivery: (delivery: Delivery) => void;
+  onEndpointCreated: (response: CreateEndpointResponse) => void;
+  onCancelRegister: () => void;
+  onDismissSecret: () => void;
 }
 
 function formatIso(iso: string): string {
@@ -26,7 +39,11 @@ function formatIso(iso: string): string {
 
 export function RightInspectorPanel({
   target,
+  oneTimeSecret,
   onInspectDelivery,
+  onEndpointCreated,
+  onCancelRegister,
+  onDismissSecret,
 }: RightInspectorPanelProps) {
   const [attemptsState, setAttemptsState] = useState<{
     deliveryId: string | null;
@@ -112,7 +129,7 @@ export function RightInspectorPanel({
         </span>
         {target && (
           <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
-            {target.kind}
+            {target.kind === 'register-endpoint' ? 'new endpoint' : target.kind}
           </span>
         )}
       </div>
@@ -130,6 +147,12 @@ export function RightInspectorPanel({
         </div>
       ) : (
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
+          {target.kind === 'register-endpoint' && (
+            <RegisterEndpointForm
+              onCreated={onEndpointCreated}
+              onCancel={onCancelRegister}
+            />
+          )}
           {target.kind === 'delivery' && (
             <>
               <div>
@@ -301,6 +324,14 @@ export function RightInspectorPanel({
 
           {target.kind === 'endpoint' && (
             <>
+              {oneTimeSecret && oneTimeSecret.endpointId === target.item.id && (
+                <OneTimeSecretCard
+                  secret={oneTimeSecret.secret}
+                  endpointUrl={oneTimeSecret.endpointUrl}
+                  onDismiss={onDismissSecret}
+                />
+              )}
+
               <div>
                 <EndpointStatusBadge status={target.item.status} />
                 <p className="mt-2 break-all font-mono text-xs font-medium text-[var(--hr-text)]">

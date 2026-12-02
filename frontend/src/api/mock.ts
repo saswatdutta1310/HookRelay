@@ -20,6 +20,7 @@ import {
   type HealthzResponse,
   type PaginationParams,
 } from './types';
+import { validateCreateEndpointInput } from './validation';
 
 interface MockState {
   endpoints: Endpoint[];
@@ -455,50 +456,7 @@ export function resetMockStore(): void {
 }
 
 function validateEndpointInput(input: CreateEndpointRequest): void {
-  const details: ApiErrorDetail[] = [];
-
-  if (!input.url || input.url.length > 2048) {
-    details.push({ field: 'url', message: 'url is required and must be <= 2048 characters' });
-  } else {
-    try {
-      const parsed = new URL(input.url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        details.push({ field: 'url', message: 'url must use http or https' });
-      }
-      if (parsed.username !== '' || parsed.password !== '') {
-        details.push({ field: 'url', message: 'url must not contain embedded credentials' });
-      }
-    } catch {
-      details.push({ field: 'url', message: 'url must be a valid http/https URL' });
-    }
-  }
-
-  if (input.description !== undefined && input.description.length > 500) {
-    details.push({ field: 'description', message: 'description must be <= 500 characters' });
-  }
-
-  if (input.event_types !== undefined) {
-    for (const item of input.event_types) {
-      if (!EVENT_TYPE_REGEX.test(item)) {
-        details.push({
-          field: 'event_types',
-          message: `invalid event type "${item}": must match ^[a-zA-Z0-9._-]{1,100}$`,
-        });
-        break;
-      }
-    }
-  }
-
-  if (
-    input.timeout_ms !== undefined &&
-    (!Number.isInteger(input.timeout_ms) || input.timeout_ms < 1000 || input.timeout_ms > 30000)
-  ) {
-    details.push({
-      field: 'timeout_ms',
-      message: 'timeout_ms must be an integer between 1000 and 30000',
-    });
-  }
-
+  const details = validateCreateEndpointInput(input);
   if (details.length > 0) {
     throw new ApiHttpError(422, 'validation_error', 'Endpoint validation failed.', details);
   }
@@ -554,7 +512,7 @@ export const mockApi = {
     const createdAt = new Date().toISOString();
     const endpoint: Endpoint = {
       id: makeUuid(),
-      url: input.url,
+      url: input.url.trim(),
       description: input.description ?? '',
       event_types: input.event_types ?? [],
       status: 'active',

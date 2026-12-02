@@ -29,3 +29,19 @@
   - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm run build` -> passed (`vite build` exit 0)
   - Vite dev + mock contract smoke check -> HTTP 200 on `/`, `USE_MOCK=true`, `/healthz` OK, endpoint secret returned once, fan-out + failure classes + cursor pagination + attempts verified under Zod validation.
+
+## Task B2: Register-Endpoint Form, Validation, One-Time Secret Card, and Endpoint List
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `frontend-design`, `react-ui-patterns`, `tailwind-patterns`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Added shared spec validation in `frontend/src/api/validation.ts` (`url` http/https `<= 2048` chars with no `user:pass@`, `description <= 500`, `event_types` regex `^[a-zA-Z0-9._-]{1,100}$`, `timeout_ms` `1000..30000`) and reused it in `mock.ts`.
+  - Built keyboard-accessible `RegisterEndpointForm.tsx` (URL focus on mount, `Escape` to cancel, Enter/comma chip input for event types, inline field errors + `ApiHttpError.details` mapping, loading disable state) and `OneTimeSecretCard.tsx` (one-time `whsec_` display, clipboard copy + `aria-live` feedback, explicit "not shown again" warning, dismiss clears ephemeral state).
+  - Updated endpoint list in `CenterStreamPanel.tsx` to render `EndpointStatusBadge`, timeout, and created timestamp (`<time>`), plus `Register Endpoint` CTAs and global `:focus-visible` styling in `index.css`.
+- **Assumptions**:
+  - Hosted the registration form and one-time secret reveal in the right inspector panel (`InspectorTarget` kind `'register-endpoint'`) so users keep the endpoint list visible without a blocking modal overlay.
+- **Quality gates**:
+  - `npm run lint` -> passed (0 errors, 0 warnings)
+  - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm run build` -> passed (`vite build` exit 0)
+  - Spec validation & mock smoke check -> rejected embedded creds, bad protocol/timeout, invalid event_type/description; `createEndpoint` returned `whsec_` secret once while `getEndpoint` excluded it.

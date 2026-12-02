@@ -1,4 +1,4 @@
-import { Activity, Radio, Send, Webhook, Database } from 'lucide-react';
+import { Activity, Radio, Send, Webhook, Database, Plus } from 'lucide-react';
 import type { Endpoint } from '../api/types';
 import { EndpointStatusBadge } from './StatusBadge';
 
@@ -7,6 +7,7 @@ export type NavSection = 'deliveries' | 'events' | 'endpoints';
 interface LeftNavPanelProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
+  onOpenRegisterEndpoint: () => void;
   healthStatus: 'loading' | 'ok' | 'error';
   useMock: boolean;
   endpoints: Endpoint[];
@@ -32,6 +33,7 @@ const NAV_ITEMS: Array<{
 export function LeftNavPanel({
   activeSection,
   onSelectSection,
+  onOpenRegisterEndpoint,
   healthStatus,
   useMock,
   endpoints,
@@ -93,6 +95,17 @@ export function LeftNavPanel({
           <Database className="h-2.5 w-2.5" aria-hidden="true" />
           {useMock ? 'MOCK' : 'LIVE'}
         </span>
+      </div>
+
+      <div className="px-3 pt-3">
+        <button
+          type="button"
+          onClick={onOpenRegisterEndpoint}
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          Register Endpoint
+        </button>
       </div>
 
       <nav className="flex gap-1 overflow-x-auto px-3 py-3 lg:flex-col lg:overflow-visible">

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
 import type {
+  CreateEndpointResponse,
   Delivery,
   DeliveryState,
   Endpoint,
@@ -11,7 +12,10 @@ import {
   type InspectorTarget,
 } from './components/CenterStreamPanel';
 import { LeftNavPanel, type NavSection } from './components/LeftNavPanel';
-import { RightInspectorPanel } from './components/RightInspectorPanel';
+import {
+  RightInspectorPanel,
+  type EphemeralSecret,
+} from './components/RightInspectorPanel';
 
 export function App() {
   const [section, setSection] = useState<NavSection>('deliveries');
@@ -32,6 +36,36 @@ export function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
+  const [oneTimeSecret, setOneTimeSecret] = useState<EphemeralSecret | null>(null);
+
+  const selectTarget = useCallback((next: InspectorTarget) => {
+    setOneTimeSecret(null);
+    setSelectedTarget(next);
+  }, []);
+
+  const handleOpenRegisterEndpoint = useCallback(() => {
+    setSection('endpoints');
+    setOneTimeSecret(null);
+    setSelectedTarget({ kind: 'register-endpoint' });
+  }, []);
+
+  const handleEndpointCreated = useCallback((created: CreateEndpointResponse) => {
+    const { secret, ...endpointOnly } = created;
+    setEndpoints((prev) => [endpointOnly, ...prev]);
+    setSection('endpoints');
+    setSelectedTarget({ kind: 'endpoint', item: endpointOnly });
+    setOneTimeSecret({
+      endpointId: endpointOnly.id,
+      endpointUrl: endpointOnly.url,
+      secret,
+    });
+  }, []);
+
+  const handleCancelRegister = useCallback(() => {
+    setSelectedTarget(
+      endpoints.length > 0 ? { kind: 'endpoint', item: endpoints[0] } : null,
+    );
+  }, [endpoints]);
 
   const fetchConsolePayload = useCallback(async () => {
     const [healthRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
@@ -158,10 +192,11 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[var(--hr-bg)] text-[var(--hr-text)] lg:flex-row">
+    <div className="flex min-h-screen flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-screen lg:flex-row lg:overflow-hidden">
       <LeftNavPanel
         activeSection={section}
         onSelectSection={setSection}
+        onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
         healthStatus={healthStatus}
         useMock={USE_MOCK}
         endpoints={endpoints}
@@ -179,6 +214,7 @@ export function App() {
         loading={loading}
         error={error}
         onRetry={() => void handleRefresh()}
+        onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}
@@ -193,14 +229,18 @@ export function App() {
         endpointsCursor={endpointsCursor}
         onLoadMoreEndpoints={() => void handleLoadMoreEndpoints()}
         selectedTarget={selectedTarget}
-        onSelectTarget={setSelectedTarget}
+        onSelectTarget={selectTarget}
       />
 
       <RightInspectorPanel
         target={selectedTarget}
+        oneTimeSecret={oneTimeSecret}
         onInspectDelivery={(delivery) =>
-          setSelectedTarget({ kind: 'delivery', item: delivery })
+          selectTarget({ kind: 'delivery', item: delivery })
         }
+        onEndpointCreated={handleEndpointCreated}
+        onCancelRegister={handleCancelRegister}
+        onDismissSecret={() => setOneTimeSecret(null)}
       />
     </div>
   );
