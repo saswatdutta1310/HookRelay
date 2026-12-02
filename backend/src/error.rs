@@ -1,7 +1,12 @@
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 /// Field-level validation error detail.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -14,7 +19,6 @@ pub struct ErrorDetail {
 struct ErrorBody {
     code: &'static str,
     message: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     details: Vec<ErrorDetail>,
 }
 
@@ -99,5 +103,126 @@ impl From<sqlx::Error> for AppError {
             sqlx::Error::RowNotFound => Self::NotFound("Resource not found".to_string()),
             other => Self::Internal(format!("database error: {other}")),
         }
+    }
+}
+
+/// JSON extractor that converts Axum rejections into the HookRelay JSON error envelope.
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(JsonRejection::JsonDataError(err)) => Err(AppError::validation(
+                "Invalid request payload",
+                vec![ErrorDetail {
+                    field: "body".to_string(),
+                    message: err.body_text(),
+                }],
+            )),
+            Err(JsonRejection::JsonSyntaxError(_)) => {
+                Err(AppError::bad_request("Malformed JSON body"))
+            }
+            Err(JsonRejection::MissingJsonContentType(_)) => Err(AppError::bad_request(
+                "Content-Type must be application/json",
+            )),
+            Err(JsonRejection::BytesRejection(_)) => {
+                Err(AppError::bad_request("Failed to read request body"))
+            }
+            Err(_) => Err(AppError::bad_request("Invalid JSON request")),
+        }
+    }
+}
+
+/// Query extractor that converts Axum rejections into the HookRelay JSON error envelope.
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(QueryRejection::FailedToDeserializeQueryString(err)) => Err(AppError::bad_request(
+                format!("Invalid query parameters: {}", err.body_text()),
+            )),
+            Err(_) => Err(AppError::bad_request("Invalid query parameters")),
+        }
+    }
+}
+
+/// Parse a path UUID or return a `400 bad_request` JSON error.
+pub fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, AppError> {
+    Uuid::parse_str(raw).map_err(|_| AppError::bad_request(format!("Invalid {label} ID")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn internal_error_never_leaks_sql_details() {
+        let resp = AppError::internal("SELECT * FROM endpoint_secrets WHERE secret = 'leak'")
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "error": {
+                    "code": "internal",
+                    "message": "An internal error occurred",
+                    "details": []
+                }
+            })
+        );
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(!text.contains("SELECT"));
+        assert!(!text.contains("endpoint_secrets"));
+    }
+
+    #[tokio::test]
+    async fn validation_error_matches_envelope_shape() {
+        let resp = AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "url".to_string(),
+                message: "url is required".to_string(),
+            }],
+        )
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let body = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "error": {
+                    "code": "validation_error",
+                    "message": "Validation failed",
+                    "details": [
+                        { "field": "url", "message": "url is required" }
+                    ]
+                }
+            })
+        );
     }
 }

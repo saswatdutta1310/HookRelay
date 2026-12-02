@@ -603,8 +603,10 @@ name = "hookrelay"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "chrono",
  "dotenvy",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",
@@ -613,6 +615,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

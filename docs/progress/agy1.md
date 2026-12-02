@@ -69,3 +69,27 @@
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 1 passed, 0 failed (`healthz_and_migrations_work`).
   - `cargo run` + `curl -i http://127.0.0.1:8080/healthz` -> `200 OK`, `x-request-id` header present, `{"status":"ok"}`.
+
+---
+
+## Task A2: Error Envelope, Models, Endpoints Service & Routes
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — sequenced error envelope, models/cursors, endpoint service/routes, and tests.
+  - `test-driven-development` — covered validators, secret format, cursor roundtrip, error JSON shapes, and live HTTP+Postgres integration tests.
+  - `api-design-principles` — implemented exact spec error envelopes (`validation_error`, `bad_request`, `not_found`, `internal`), `ApiJson`/`ApiQuery` extractors, and opaque newest-first keyset pagination.
+  - `api-security-best-practices` — rejected embedded URL credentials (`user:pass@`, raw `@` in authority), enforced strict input bounds, generated 32-byte random `whsec_` secrets returned once on creation and never logged.
+  - `verification-before-completion` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before pushing.
+- **Dependencies added (`cargo add`)**:
+  - `rand@0.10.4`: Cryptographically random 32-byte secret generation for `whsec_` endpoint secrets.
+  - `base64@0.23.1`: Standard base64 encoding for `whsec_` secrets and URL-safe base64 encoding for opaque pagination cursors.
+  - `url@2.5.9`: Strict URL parsing to validate `http`/`https` schemes, host presence, and absence of embedded credentials.
+- **Assumptions**:
+  - `error.details` is always serialized as an array (`[]` when empty) so every error response matches `{"error":{"code":"...","message":"...","details":[...]}}` byte-for-byte in shape.
+  - `limit` outside `1..=200` and malformed `cursor` query parameters return `422 validation_error` with field-level `details`; non-UUID path IDs and malformed JSON return `400 bad_request` as JSON envelopes.
+  - Event type validation (`^[a-zA-Z0-9._-]{1,100}$`) is implemented via ASCII byte checks without adding a `regex` crate dependency.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 10 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 1 integration test in `tests/healthz.rs` passed (13 passed, 0 failed).
