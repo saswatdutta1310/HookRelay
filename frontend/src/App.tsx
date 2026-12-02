@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
 import type {
   CreateEndpointResponse,
+  CreateEventResponse,
   Delivery,
   DeliveryState,
   Endpoint,
@@ -49,6 +50,12 @@ export function App() {
     setSelectedTarget({ kind: 'register-endpoint' });
   }, []);
 
+  const handleOpenSendEvent = useCallback(() => {
+    setSection('events');
+    setOneTimeSecret(null);
+    setSelectedTarget({ kind: 'send-event' });
+  }, []);
+
   const handleEndpointCreated = useCallback((created: CreateEndpointResponse) => {
     const { secret, ...endpointOnly } = created;
     setEndpoints((prev) => [endpointOnly, ...prev]);
@@ -61,11 +68,48 @@ export function App() {
     });
   }, []);
 
-  const handleCancelRegister = useCallback(() => {
+  const handleEventSent = useCallback(
+    (response: CreateEventResponse) => {
+      let succeeded = 0;
+      let failed = 0;
+      for (const del of response.deliveries) {
+        if (del.state === 'succeeded') succeeded += 1;
+        else failed += 1;
+      }
+
+      const listItem: EventListItem = {
+        ...response.event,
+        delivery_counts: { succeeded, failed },
+      };
+
+      setEvents((prev) => [listItem, ...prev]);
+
+      const matchingNewDeliveries = response.deliveries.filter((del) => {
+        if (selectedEndpointFilter && del.endpoint_id !== selectedEndpointFilter) {
+          return false;
+        }
+        if (deliveryStateFilter !== 'all' && del.state !== deliveryStateFilter) {
+          return false;
+        }
+        return true;
+      });
+
+      if (matchingNewDeliveries.length > 0) {
+        setDeliveries((prev) => [...matchingNewDeliveries, ...prev]);
+      }
+    },
+    [deliveryStateFilter, selectedEndpointFilter],
+  );
+
+  const handleCancelComposer = useCallback(() => {
     setSelectedTarget(
-      endpoints.length > 0 ? { kind: 'endpoint', item: endpoints[0] } : null,
+      deliveries.length > 0
+        ? { kind: 'delivery', item: deliveries[0] }
+        : endpoints.length > 0
+          ? { kind: 'endpoint', item: endpoints[0] }
+          : null,
     );
-  }, [endpoints]);
+  }, [deliveries, endpoints]);
 
   const fetchConsolePayload = useCallback(async () => {
     const [healthRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
@@ -197,6 +241,7 @@ export function App() {
         activeSection={section}
         onSelectSection={setSection}
         onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
+        onOpenSendEvent={handleOpenSendEvent}
         healthStatus={healthStatus}
         useMock={USE_MOCK}
         endpoints={endpoints}
@@ -215,6 +260,7 @@ export function App() {
         error={error}
         onRetry={() => void handleRefresh()}
         onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
+        onOpenSendEvent={handleOpenSendEvent}
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}
@@ -239,7 +285,8 @@ export function App() {
           selectTarget({ kind: 'delivery', item: delivery })
         }
         onEndpointCreated={handleEndpointCreated}
-        onCancelRegister={handleCancelRegister}
+        onEventSent={handleEventSent}
+        onCancelComposer={handleCancelComposer}
         onDismissSecret={() => setOneTimeSecret(null)}
       />
     </div>

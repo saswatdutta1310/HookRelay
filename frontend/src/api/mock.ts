@@ -1,6 +1,5 @@
 import {
   ApiHttpError,
-  EVENT_TYPE_REGEX,
   type ApiErrorDetail,
   type Attempt,
   type AttemptListResponse,
@@ -20,7 +19,11 @@ import {
   type HealthzResponse,
   type PaginationParams,
 } from './types';
-import { validateCreateEndpointInput } from './validation';
+import {
+  validateCreateEndpointInput,
+  validateEventDataObject,
+  validateEventTypeValue,
+} from './validation';
 
 interface MockState {
   endpoints: Endpoint[];
@@ -465,24 +468,14 @@ function validateEndpointInput(input: CreateEndpointRequest): void {
 function validateEventInput(input: CreateEventRequest): void {
   const details: ApiErrorDetail[] = [];
 
-  if (!input.type || !EVENT_TYPE_REGEX.test(input.type)) {
-    details.push({
-      field: 'type',
-      message: 'type is required and must match ^[a-zA-Z0-9._-]{1,100}$',
-    });
+  const typeError = validateEventTypeValue(input.type ?? '');
+  if (typeError) {
+    details.push({ field: 'type', message: typeError });
   }
 
-  if (
-    input.data === null ||
-    typeof input.data !== 'object' ||
-    Array.isArray(input.data)
-  ) {
-    details.push({ field: 'data', message: 'data must be a JSON object' });
-  } else {
-    const byteSize = new TextEncoder().encode(JSON.stringify(input.data)).length;
-    if (byteSize > 256 * 1024) {
-      details.push({ field: 'data', message: 'data payload exceeds 256 KB limit' });
-    }
+  const dataCheck = validateEventDataObject(input.data);
+  if (!dataCheck.valid && dataCheck.error) {
+    details.push({ field: 'data', message: dataCheck.error });
   }
 
   if (details.length > 0) {

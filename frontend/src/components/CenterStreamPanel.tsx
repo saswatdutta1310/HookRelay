@@ -1,4 +1,4 @@
-import { RefreshCw, AlertCircle, Inbox, ChevronRight, Plus } from 'lucide-react';
+import { RefreshCw, AlertCircle, Inbox, ChevronRight, Plus, Send } from 'lucide-react';
 import type {
   Delivery,
   DeliveryState,
@@ -17,6 +17,7 @@ export type InspectorTarget =
   | { kind: 'event'; item: EventListItem }
   | { kind: 'endpoint'; item: Endpoint }
   | { kind: 'register-endpoint' }
+  | { kind: 'send-event' }
   | null;
 
 interface CenterStreamPanelProps {
@@ -25,6 +26,7 @@ interface CenterStreamPanelProps {
   error: string | null;
   onRetry: () => void;
   onOpenRegisterEndpoint: () => void;
+  onOpenSendEvent: () => void;
   deliveries: Delivery[];
   deliveriesCursor: string | null;
   onLoadMoreDeliveries: () => void;
@@ -73,6 +75,7 @@ export function CenterStreamPanel({
   error,
   onRetry,
   onOpenRegisterEndpoint,
+  onOpenSendEvent,
   deliveries,
   deliveriesCursor,
   onLoadMoreDeliveries,
@@ -149,6 +152,17 @@ export function CenterStreamPanel({
                 );
               })}
             </div>
+          )}
+
+          {section === 'events' && (
+            <button
+              type="button"
+              onClick={onOpenSendEvent}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+            >
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              Send Event
+            </button>
           )}
 
           {section === 'endpoints' && (
@@ -233,7 +247,18 @@ export function CenterStreamPanel({
                   ? 'Register your first HTTP/HTTPS webhook endpoint to start receiving events.'
                   : 'No records match the current query yet.'}
             </p>
-            {section === 'endpoints' && (
+            {section === 'events' && (
+              <button
+                type="button"
+                onClick={onOpenSendEvent}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                Send Event
+              </button>
+            )}
+
+          {section === 'endpoints' && (
               <button
                 type="button"
                 onClick={onOpenRegisterEndpoint}

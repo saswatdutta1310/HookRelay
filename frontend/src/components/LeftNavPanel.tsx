@@ -8,6 +8,7 @@ interface LeftNavPanelProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
   onOpenRegisterEndpoint: () => void;
+  onOpenSendEvent: () => void;
   healthStatus: 'loading' | 'ok' | 'error';
   useMock: boolean;
   endpoints: Endpoint[];
@@ -34,6 +35,7 @@ export function LeftNavPanel({
   activeSection,
   onSelectSection,
   onOpenRegisterEndpoint,
+  onOpenSendEvent,
   healthStatus,
   useMock,
   endpoints,
@@ -97,11 +99,19 @@ export function LeftNavPanel({
         </span>
       </div>
 
-      <div className="px-3 pt-3">
+      <div className="grid grid-cols-2 gap-2 px-3 pt-3 lg:grid-cols-1">
+        <button
+          type="button"
+          onClick={onOpenSendEvent}
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+        >
+          <Send className="h-3.5 w-3.5" aria-hidden="true" />
+          Send Event
+        </button>
         <button
           type="button"
           onClick={onOpenRegisterEndpoint}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)] dark:text-slate-950"
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-3 py-2 text-xs font-semibold text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--hr-accent)]"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           Register Endpoint

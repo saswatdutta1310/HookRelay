@@ -9,6 +9,90 @@ export const MAX_DESCRIPTION_LENGTH = 500;
 export const MIN_TIMEOUT_MS = 1000;
 export const MAX_TIMEOUT_MS = 30000;
 export const DEFAULT_TIMEOUT_MS = 10000;
+export const MAX_EVENT_DATA_BYTES = 256 * 1024;
+
+export interface ParsedEventJsonResult {
+  valid: boolean;
+  data: Record<string, unknown> | null;
+  byteSize: number;
+  error: string | null;
+}
+
+export function validateEventTypeValue(type: string): string | null {
+  const trimmed = type.trim();
+  if (!trimmed) {
+    return 'Event type is required.';
+  }
+  if (!EVENT_TYPE_REGEX.test(trimmed)) {
+    return 'Event type must be 1–100 characters matching [a-zA-Z0-9._-].';
+  }
+  return null;
+}
+
+export function validateEventDataObject(data: unknown): {
+  valid: boolean;
+  byteSize: number;
+  error: string | null;
+} {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      valid: false,
+      byteSize: 0,
+      error: 'Payload must be a JSON object (e.g. {"order_id": "123"}).',
+    };
+  }
+  const byteSize = new TextEncoder().encode(JSON.stringify(data)).length;
+  if (byteSize > MAX_EVENT_DATA_BYTES) {
+    return {
+      valid: false,
+      byteSize,
+      error: `Payload exceeds the 256 KB limit (${byteSize.toLocaleString()} bytes).`,
+    };
+  }
+  return { valid: true, byteSize, error: null };
+}
+
+export function parseEventJsonText(rawJson: string): ParsedEventJsonResult {
+  const trimmed = rawJson.trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      data: null,
+      byteSize: 0,
+      error: 'JSON payload is required and must be a JSON object.',
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err: unknown) {
+    const reason = err instanceof SyntaxError ? err.message : 'Syntax error';
+    return {
+      valid: false,
+      data: null,
+      byteSize: new TextEncoder().encode(rawJson).length,
+      error: `Invalid JSON: ${reason}`,
+    };
+  }
+
+  const check = validateEventDataObject(parsed);
+  if (!check.valid) {
+    return {
+      valid: false,
+      data: null,
+      byteSize: check.byteSize,
+      error: check.error,
+    };
+  }
+
+  return {
+    valid: true,
+    data: parsed as Record<string, unknown>,
+    byteSize: check.byteSize,
+    error: null,
+  };
+}
 
 export function validateCreateEndpointInput(
   input: CreateEndpointRequest,

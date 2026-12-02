@@ -5,11 +5,13 @@ import {
   ERROR_CLASS_EXPLANATIONS,
   type Attempt,
   type CreateEndpointResponse,
+  type CreateEventResponse,
   type Delivery,
 } from '../api/types';
 import type { InspectorTarget } from './CenterStreamPanel';
 import { OneTimeSecretCard } from './OneTimeSecretCard';
 import { RegisterEndpointForm } from './RegisterEndpointForm';
+import { SendEventForm } from './SendEventForm';
 import {
   DeliveryStateBadge,
   EndpointStatusBadge,
@@ -27,7 +29,8 @@ interface RightInspectorPanelProps {
   oneTimeSecret: EphemeralSecret | null;
   onInspectDelivery: (delivery: Delivery) => void;
   onEndpointCreated: (response: CreateEndpointResponse) => void;
-  onCancelRegister: () => void;
+  onEventSent: (response: CreateEventResponse) => void;
+  onCancelComposer: () => void;
   onDismissSecret: () => void;
 }
 
@@ -42,7 +45,8 @@ export function RightInspectorPanel({
   oneTimeSecret,
   onInspectDelivery,
   onEndpointCreated,
-  onCancelRegister,
+  onEventSent,
+  onCancelComposer,
   onDismissSecret,
 }: RightInspectorPanelProps) {
   const [attemptsState, setAttemptsState] = useState<{
@@ -129,7 +133,11 @@ export function RightInspectorPanel({
         </span>
         {target && (
           <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
-            {target.kind === 'register-endpoint' ? 'new endpoint' : target.kind}
+            {target.kind === 'register-endpoint'
+              ? 'new endpoint'
+              : target.kind === 'send-event'
+                ? 'send event'
+                : target.kind}
           </span>
         )}
       </div>
@@ -150,7 +158,15 @@ export function RightInspectorPanel({
           {target.kind === 'register-endpoint' && (
             <RegisterEndpointForm
               onCreated={onEndpointCreated}
-              onCancel={onCancelRegister}
+              onCancel={onCancelComposer}
+            />
+          )}
+
+          {target.kind === 'send-event' && (
+            <SendEventForm
+              onEventSent={onEventSent}
+              onInspectDelivery={onInspectDelivery}
+              onCancel={onCancelComposer}
             />
           )}
           {target.kind === 'delivery' && (

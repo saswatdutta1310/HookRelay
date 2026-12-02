@@ -45,3 +45,19 @@
   - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm run build` -> passed (`vite build` exit 0)
   - Spec validation & mock smoke check -> rejected embedded creds, bad protocol/timeout, invalid event_type/description; `createEndpoint` returned `whsec_` secret once while `getEndpoint` excluded it.
+
+## Task B3: Event Composer, Live JSON Editor + Prettify, Samples, and Delivery Results
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `frontend-design`, `react-ui-patterns`, `tailwind-patterns`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Extended `frontend/src/api/validation.ts` with `validateEventTypeValue`, `validateEventDataObject`, and `parseEventJsonText` (`<= 256 KB` plain JSON object validation) and reused them in `mock.ts`.
+  - Built `SendEventForm.tsx` with event type input + suggestions (`order.created`, `user.signed_up`, `invoice.paid`), sample-payload loader buttons, live JSON validation + byte counter, `Prettify` button, `Send Event` action blocking invalid JSON/types with clear messages, and post-send delivery cards showing `endpoint_url`, `state`, `http_status`, `duration_ms`, and `ERROR_CLASS_EXPLANATIONS`.
+  - Wired `Send Event` CTAs and live state updates in `LeftNavPanel.tsx`, `CenterStreamPanel.tsx`, `RightInspectorPanel.tsx`, and `App.tsx`.
+- **Assumptions**:
+  - Clicking a sample-payload button populates both the sample JSON object and its matching event type (`order.created`, `user.signed_up`, or `invoice.paid`) for one-click testing, while keeping the type input editable.
+- **Quality gates**:
+  - `npm run lint` -> passed (0 errors, 0 warnings)
+  - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm run build` -> passed (`vite build` exit 0)
+  - Mock event dispatch & validation smoke check -> blocked invalid JSON and non-object JSON with clear messages; dispatched `order.created` to 4 active endpoints showing `succeeded`/`failed`, HTTP codes, durations, and spec failure explanations.
