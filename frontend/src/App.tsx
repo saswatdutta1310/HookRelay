@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
 import type {
   CreateEndpointResponse,
@@ -18,6 +18,21 @@ import {
   type EphemeralSecret,
 } from './components/RightInspectorPanel';
 
+const PAGE_LIMIT = 20;
+const AUTO_REFRESH_INTERVAL_MS = 5000;
+
+function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function App() {
   const [section, setSection] = useState<NavSection>('deliveries');
   const [healthStatus, setHealthStatus] = useState<'loading' | 'ok' | 'error'>('loading');
@@ -33,15 +48,27 @@ export function App() {
 
   const [deliveryStateFilter, setDeliveryStateFilter] = useState<DeliveryState | 'all'>('all');
   const [selectedEndpointFilter, setSelectedEndpointFilter] = useState<string | null>(null);
+  const [selectedEventFilter, setSelectedEventFilter] = useState<string | null>(null);
 
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
   const [oneTimeSecret, setOneTimeSecret] = useState<EphemeralSecret | null>(null);
 
+  const refreshInFlightRef = useRef<boolean>(false);
+
   const selectTarget = useCallback((next: InspectorTarget) => {
     setOneTimeSecret(null);
     setSelectedTarget(next);
+  }, []);
+
+  const handleCloseDrawer = useCallback(() => {
+    setOneTimeSecret(null);
+    setSelectedTarget(null);
   }, []);
 
   const handleOpenRegisterEndpoint = useCallback(() => {
@@ -88,6 +115,9 @@ export function App() {
         if (selectedEndpointFilter && del.endpoint_id !== selectedEndpointFilter) {
           return false;
         }
+        if (selectedEventFilter && del.event_id !== selectedEventFilter) {
+          return false;
+        }
         if (deliveryStateFilter !== 'all' && del.state !== deliveryStateFilter) {
           return false;
         }
@@ -98,7 +128,7 @@ export function App() {
         setDeliveries((prev) => [...matchingNewDeliveries, ...prev]);
       }
     },
-    [deliveryStateFilter, selectedEndpointFilter],
+    [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter],
   );
 
   const handleCancelComposer = useCallback(() => {
@@ -111,19 +141,48 @@ export function App() {
     );
   }, [deliveries, endpoints]);
 
+  const handleFilterDeliveriesByEvent = useCallback((eventId: string) => {
+    setRefreshing(true);
+    setSelectedEventFilter(eventId);
+    setSection('deliveries');
+  }, []);
+
+  const handleChangeDeliveryStateFilter = useCallback((state: DeliveryState | 'all') => {
+    setRefreshing(true);
+    setDeliveryStateFilter(state);
+  }, []);
+
+  const handleChangeEndpointFilter = useCallback((endpointId: string | null) => {
+    setRefreshing(true);
+    setSelectedEndpointFilter(endpointId);
+  }, []);
+
+  const handleChangeEventFilter = useCallback((eventId: string | null) => {
+    setRefreshing(true);
+    setSelectedEventFilter(eventId);
+  }, []);
+
+  const handleClearAllDeliveryFilters = useCallback(() => {
+    setRefreshing(true);
+    setDeliveryStateFilter('all');
+    setSelectedEndpointFilter(null);
+    setSelectedEventFilter(null);
+  }, []);
+
   const fetchConsolePayload = useCallback(async () => {
     const [healthRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
       apiClient.getHealthz(),
-      apiClient.listEndpoints({ limit: 50 }),
-      apiClient.listEvents({ limit: 50 }),
+      apiClient.listEndpoints({ limit: PAGE_LIMIT }),
+      apiClient.listEvents({ limit: PAGE_LIMIT }),
       apiClient.listDeliveries({
-        limit: 50,
+        limit: PAGE_LIMIT,
         endpoint_id: selectedEndpointFilter ?? undefined,
+        event_id: selectedEventFilter ?? undefined,
         state: deliveryStateFilter === 'all' ? undefined : deliveryStateFilter,
       }),
     ]);
     return { healthRes, endpointsRes, eventsRes, deliveriesRes };
-  }, [deliveryStateFilter, selectedEndpointFilter]);
+  }, [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter]);
 
   const applyConsolePayload = useCallback(
     ({
@@ -139,6 +198,7 @@ export function App() {
       setEventsCursor(eventsRes.next_cursor);
       setDeliveries(deliveriesRes.data);
       setDeliveriesCursor(deliveriesRes.next_cursor);
+      setLastUpdatedAt(new Date().toISOString());
 
       setSelectedTarget((prev) => {
         if (prev) return prev;
@@ -151,19 +211,30 @@ export function App() {
     [],
   );
 
-  const handleRefresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const payload = await fetchConsolePayload();
-      applyConsolePayload(payload);
-    } catch (err: unknown) {
-      setHealthStatus('error');
-      setError(err instanceof Error ? err.message : 'Unknown API error');
-    } finally {
-      setLoading(false);
-    }
-  }, [applyConsolePayload, fetchConsolePayload]);
+  const runRefresh = useCallback(
+    async (background: boolean) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      if (background) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const payload = await fetchConsolePayload();
+        applyConsolePayload(payload);
+      } catch (err: unknown) {
+        setHealthStatus('error');
+        setError(err instanceof Error ? err.message : 'Unknown API error');
+      } finally {
+        refreshInFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [applyConsolePayload, fetchConsolePayload],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -173,6 +244,7 @@ export function App() {
           applyConsolePayload(payload);
           setError(null);
           setLoading(false);
+          setRefreshing(false);
         }
       })
       .catch((err: unknown) => {
@@ -180,6 +252,7 @@ export function App() {
           setHealthStatus('error');
           setError(err instanceof Error ? err.message : 'Unknown API error');
           setLoading(false);
+          setRefreshing(false);
         }
       });
 
@@ -188,50 +261,65 @@ export function App() {
     };
   }, [applyConsolePayload, fetchConsolePayload]);
 
+  useEffect(() => {
+    if (!autoRefreshEnabled) return;
+    const timerId = window.setInterval(() => {
+      void runRefresh(true);
+    }, AUTO_REFRESH_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [autoRefreshEnabled, runRefresh]);
+
   const handleLoadMoreDeliveries = async () => {
-    if (!deliveriesCursor) return;
-    setLoading(true);
+    if (!deliveriesCursor || loadingMore) return;
+    setLoadingMore(true);
     try {
       const res = await apiClient.listDeliveries({
-        limit: 50,
+        limit: PAGE_LIMIT,
         cursor: deliveriesCursor,
         endpoint_id: selectedEndpointFilter ?? undefined,
+        event_id: selectedEventFilter ?? undefined,
         state: deliveryStateFilter === 'all' ? undefined : deliveryStateFilter,
       });
-      setDeliveries((prev) => [...prev, ...res.data]);
+      setDeliveries((prev) => mergeUniqueById(prev, res.data));
       setDeliveriesCursor(res.next_cursor);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load more deliveries');
     } finally {
-      setLoading(false);
+      setLoadingMore(false);
     }
   };
 
   const handleLoadMoreEvents = async () => {
-    if (!eventsCursor) return;
-    setLoading(true);
+    if (!eventsCursor || loadingMore) return;
+    setLoadingMore(true);
     try {
-      const res = await apiClient.listEvents({ limit: 50, cursor: eventsCursor });
-      setEvents((prev) => [...prev, ...res.data]);
+      const res = await apiClient.listEvents({ limit: PAGE_LIMIT, cursor: eventsCursor });
+      setEvents((prev) => mergeUniqueById(prev, res.data));
       setEventsCursor(res.next_cursor);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load more events');
     } finally {
-      setLoading(false);
+      setLoadingMore(false);
     }
   };
 
   const handleLoadMoreEndpoints = async () => {
-    if (!endpointsCursor) return;
-    setLoading(true);
+    if (!endpointsCursor || loadingMore) return;
+    setLoadingMore(true);
     try {
-      const res = await apiClient.listEndpoints({ limit: 50, cursor: endpointsCursor });
-      setEndpoints((prev) => [...prev, ...res.data]);
+      const res = await apiClient.listEndpoints({
+        limit: PAGE_LIMIT,
+        cursor: endpointsCursor,
+      });
+      setEndpoints((prev) => mergeUniqueById(prev, res.data));
       setEndpointsCursor(res.next_cursor);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load more endpoints');
     } finally {
-      setLoading(false);
+      setLoadingMore(false);
     }
   };
 
@@ -251,26 +339,35 @@ export function App() {
           endpoints: endpoints.length,
         }}
         selectedEndpointFilter={selectedEndpointFilter}
-        onSelectEndpointFilter={setSelectedEndpointFilter}
+        onSelectEndpointFilter={handleChangeEndpointFilter}
       />
 
       <CenterStreamPanel
         section={section}
         loading={loading}
+        refreshing={refreshing}
+        loadingMore={loadingMore}
+        autoRefreshEnabled={autoRefreshEnabled}
+        onToggleAutoRefresh={() => setAutoRefreshEnabled((prev) => !prev)}
+        lastUpdatedAt={lastUpdatedAt}
         error={error}
-        onRetry={() => void handleRefresh()}
+        onRetry={() => void runRefresh(false)}
         onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
         onOpenSendEvent={handleOpenSendEvent}
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}
         deliveryStateFilter={deliveryStateFilter}
-        onChangeDeliveryStateFilter={setDeliveryStateFilter}
+        onChangeDeliveryStateFilter={handleChangeDeliveryStateFilter}
         selectedEndpointFilter={selectedEndpointFilter}
-        onClearEndpointFilter={() => setSelectedEndpointFilter(null)}
+        onChangeEndpointFilter={handleChangeEndpointFilter}
+        selectedEventFilter={selectedEventFilter}
+        onChangeEventFilter={handleChangeEventFilter}
+        onClearAllDeliveryFilters={handleClearAllDeliveryFilters}
         events={events}
         eventsCursor={eventsCursor}
         onLoadMoreEvents={() => void handleLoadMoreEvents()}
+        onViewEventDeliveries={handleFilterDeliveriesByEvent}
         endpoints={endpoints}
         endpointsCursor={endpointsCursor}
         onLoadMoreEndpoints={() => void handleLoadMoreEndpoints()}
@@ -280,10 +377,13 @@ export function App() {
 
       <RightInspectorPanel
         target={selectedTarget}
+        events={events}
         oneTimeSecret={oneTimeSecret}
+        onCloseDrawer={handleCloseDrawer}
         onInspectDelivery={(delivery) =>
           selectTarget({ kind: 'delivery', item: delivery })
         }
+        onFilterDeliveriesByEvent={handleFilterDeliveriesByEvent}
         onEndpointCreated={handleEndpointCreated}
         onEventSent={handleEventSent}
         onCancelComposer={handleCancelComposer}

@@ -61,3 +61,22 @@
   - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm run build` -> passed (`vite build` exit 0)
   - Mock event dispatch & validation smoke check -> blocked invalid JSON and non-object JSON with clear messages; dispatched `order.created` to 4 active endpoints showing `succeeded`/`failed`, HTTP codes, durations, and spec failure explanations.
+
+## Task B4: Deliveries Table, Filters, Refresh/Auto-Refresh, Cursor Pagination, Attempt Detail Drawer, and Events List
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `frontend-design`, `react-patterns`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Built `frontend/src/components/DeliveriesTableView.tsx` as a semantic data `<table>` with inline filters for `state` (`all`/`succeeded`/`failed`), `endpoint` (`<select>` synced with left nav), and `event` (`<select>` + clear all filters), plus `"Load more"` cursor pagination (`limit: 20`).
+  - Built `frontend/src/components/EventsListView.tsx` showing event types, `delivery_counts` (`succeeded` / `failed`), payload previews, timestamps, `"Filter (n)"` jump-to-deliveries action, and `"Load more"` cursor pagination.
+  - Upgraded `frontend/src/components/RightInspectorPanel.tsx` into a responsive detail drawer (slide-over overlay with backdrop + `Escape` / close button on `<lg`, docked right drawer with close button on `lg+`) listing every attempt's `attempt_no`, HTTP `http_status`, `duration_ms`, `error_class` paired with `ERROR_CLASS_EXPLANATIONS`, and `response_snippet` in a monospace `<pre>` block.
+  - Added manual refresh + optional `Auto 5s` background auto-refresh toggle (`setInterval` with overlap guard) and shared `frontend/src/utils/format.ts` in `App.tsx` and `CenterStreamPanel.tsx`.
+  - Expanded `frontend/src/api/mock.ts` with 23 deliveries across 8 events covering all spec `error_class` values so `"Load more"` cursor pagination is immediately exercisable against the mock.
+- **Assumptions**:
+  - Set `PAGE_LIMIT = 20` (within spec range `1..200`, default `50`) so cursor pagination (`next_cursor` + `"Load more"`) is immediately visible and verifiable against the 23 seeded mock deliveries.
+  - Background auto-refresh defaults to off (`Auto off`) and polls every 5 seconds when enabled without triggering the initial loading skeleton.
+- **Quality gates**:
+  - `npm run lint` -> passed (0 errors, 0 warnings)
+  - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm run build` -> passed (`vite build` exit 0)
+  - Vite SSR mock contract & render smoke check -> verified cursor pagination (`20` + `3` -> `null`), `state`/`event_id`/`endpoint_id` filters, `delivery_counts`, and attempt diagnostics under Zod schemas.

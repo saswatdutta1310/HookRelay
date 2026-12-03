@@ -205,6 +205,11 @@ function createInitialState(): MockState {
   const ev1Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
   const ev2Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
   const ev3Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
+  const ev4Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4';
+  const ev5Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5';
+  const ev6Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6';
+  const ev7Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7';
+  const ev8Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8';
 
   const events: Event[] = [
     {
@@ -237,6 +242,58 @@ function createInitialState(): MockState {
       },
       created_at: '2026-12-02T12:18:00Z',
     },
+    {
+      id: ev4Id,
+      type: 'order.created',
+      data: {
+        order_id: 'ord_9039',
+        amount_cents: 8200,
+        currency: 'EUR',
+        customer_id: 'cus_219',
+      },
+      created_at: '2026-12-02T12:14:00Z',
+    },
+    {
+      id: ev5Id,
+      type: 'order.updated',
+      data: {
+        order_id: 'ord_9035',
+        status: 'packed',
+      },
+      created_at: '2026-12-02T12:10:00Z',
+    },
+    {
+      id: ev6Id,
+      type: 'invoice.paid',
+      data: {
+        invoice_id: 'inv_4402',
+        total_cents: 12900,
+        paid_at: '2026-12-02T12:06:00Z',
+      },
+      created_at: '2026-12-02T12:06:00Z',
+    },
+    {
+      id: ev7Id,
+      type: 'order.created',
+      data: {
+        order_id: 'ord_9030',
+        amount_cents: 3200,
+        currency: 'USD',
+        customer_id: 'cus_104',
+      },
+      created_at: '2026-12-02T12:02:00Z',
+    },
+    {
+      id: ev8Id,
+      type: 'order.created',
+      data: {
+        order_id: 'ord_9021',
+        amount_cents: 5400,
+        currency: 'USD',
+        customer_id: 'cus_088',
+      },
+      created_at: '2026-12-02T11:58:00Z',
+    },
   ];
 
   const del1Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
@@ -246,6 +303,195 @@ function createInitialState(): MockState {
   const del5Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd5';
   const del6Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd6';
   const del7Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd7';
+
+  const historicalDeliveries: Array<{
+    id: string;
+    eventId: string;
+    endpoint: Endpoint;
+    state: 'succeeded' | 'failed';
+    httpStatus: number | null;
+    errorClass: ErrorClass;
+    durationMs: number;
+    createdAt: string;
+    snippet: string | null;
+  }> = [
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd8',
+      eventId: ev4Id,
+      endpoint: endpoints[0],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 63,
+      createdAt: '2026-12-02T12:14:00Z',
+      snippet: '{"status":"accepted","order_id":"ord_9039"}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd9',
+      eventId: ev4Id,
+      endpoint: endpoints[1],
+      state: 'succeeded',
+      httpStatus: 202,
+      errorClass: 'none',
+      durationMs: 49,
+      createdAt: '2026-12-02T12:14:00Z',
+      snippet: '{"queued":true}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd10',
+      eventId: ev4Id,
+      endpoint: endpoints[2],
+      state: 'failed',
+      httpStatus: 422,
+      errorClass: 'http_4xx',
+      durationMs: 118,
+      createdAt: '2026-12-02T12:14:00Z',
+      snippet: '{"error":"unsupported_currency","currency":"EUR"}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd11',
+      eventId: ev4Id,
+      endpoint: endpoints[3],
+      state: 'failed',
+      httpStatus: null,
+      errorClass: 'tls',
+      durationMs: 81,
+      createdAt: '2026-12-02T12:14:00Z',
+      snippet: null,
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd12',
+      eventId: ev5Id,
+      endpoint: endpoints[0],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 58,
+      createdAt: '2026-12-02T12:10:00Z',
+      snippet: '{"status":"updated","order_id":"ord_9035"}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd13',
+      eventId: ev5Id,
+      endpoint: endpoints[1],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 44,
+      createdAt: '2026-12-02T12:10:00Z',
+      snippet: '{"archived":true}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd14',
+      eventId: ev6Id,
+      endpoint: endpoints[1],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 52,
+      createdAt: '2026-12-02T12:06:00Z',
+      snippet: '{"archived":true}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd15',
+      eventId: ev6Id,
+      endpoint: endpoints[2],
+      state: 'failed',
+      httpStatus: null,
+      errorClass: 'connect',
+      durationMs: 19,
+      createdAt: '2026-12-02T12:06:00Z',
+      snippet: null,
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd16',
+      eventId: ev7Id,
+      endpoint: endpoints[0],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 71,
+      createdAt: '2026-12-02T12:02:00Z',
+      snippet: '{"status":"accepted","order_id":"ord_9030"}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd17',
+      eventId: ev7Id,
+      endpoint: endpoints[1],
+      state: 'succeeded',
+      httpStatus: 202,
+      errorClass: 'none',
+      durationMs: 39,
+      createdAt: '2026-12-02T12:02:00Z',
+      snippet: '{"queued":true}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd18',
+      eventId: ev7Id,
+      endpoint: endpoints[2],
+      state: 'failed',
+      httpStatus: 502,
+      errorClass: 'http_5xx',
+      durationMs: 194,
+      createdAt: '2026-12-02T12:02:00Z',
+      snippet: '502 Bad Gateway: upstream worker restarted',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd19',
+      eventId: ev7Id,
+      endpoint: endpoints[3],
+      state: 'failed',
+      httpStatus: null,
+      errorClass: 'dns',
+      durationMs: 36,
+      createdAt: '2026-12-02T12:02:00Z',
+      snippet: null,
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd20',
+      eventId: ev8Id,
+      endpoint: endpoints[0],
+      state: 'succeeded',
+      httpStatus: 201,
+      errorClass: 'none',
+      durationMs: 88,
+      createdAt: '2026-12-02T11:58:00Z',
+      snippet: '{"status":"created","order_id":"ord_9021"}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd21',
+      eventId: ev8Id,
+      endpoint: endpoints[1],
+      state: 'succeeded',
+      httpStatus: 200,
+      errorClass: 'none',
+      durationMs: 47,
+      createdAt: '2026-12-02T11:58:00Z',
+      snippet: '{"archived":true}',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd22',
+      eventId: ev8Id,
+      endpoint: endpoints[2],
+      state: 'failed',
+      httpStatus: 302,
+      errorClass: 'other',
+      durationMs: 95,
+      createdAt: '2026-12-02T11:58:00Z',
+      snippet: 'HTTP 302 redirect returned (redirects disabled)',
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddd23',
+      eventId: ev8Id,
+      endpoint: endpoints[3],
+      state: 'failed',
+      httpStatus: null,
+      errorClass: 'timeout',
+      durationMs: 3004,
+      createdAt: '2026-12-02T11:58:00Z',
+      snippet: null,
+    },
+  ];
 
   const deliveries: Delivery[] = [
     {
@@ -339,6 +585,19 @@ function createInitialState(): MockState {
       created_at: '2026-12-02T12:18:00Z',
       updated_at: '2026-12-02T12:18:00Z',
     },
+    ...historicalDeliveries.map((item) => ({
+      id: item.id,
+      event_id: item.eventId,
+      endpoint_id: item.endpoint.id,
+      endpoint_url: item.endpoint.url,
+      state: item.state,
+      attempt_count: 1,
+      last_http_status: item.httpStatus,
+      last_error_class: item.errorClass,
+      last_duration_ms: item.durationMs,
+      created_at: item.createdAt,
+      updated_at: item.createdAt,
+    })),
   ];
 
   const attemptsByDelivery = new Map<string, Attempt[]>([
@@ -447,6 +706,21 @@ function createInitialState(): MockState {
         },
       ],
     ],
+    ...historicalDeliveries.map((item, idx): [string, Attempt[]] => [
+      item.id,
+      [
+        {
+          id: `eeeeeeee-eeee-4eee-8eee-eeeeeeeeee${String(idx + 8).padStart(2, '0')}`,
+          delivery_id: item.id,
+          attempt_no: 1,
+          started_at: item.createdAt,
+          duration_ms: item.durationMs,
+          http_status: item.httpStatus,
+          error_class: item.errorClass,
+          response_snippet: item.snippet,
+        },
+      ],
+    ]),
   ]);
 
   return { endpoints, events, deliveries, attemptsByDelivery };
