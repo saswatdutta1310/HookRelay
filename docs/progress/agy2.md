@@ -80,3 +80,26 @@
   - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm run build` -> passed (`vite build` exit 0)
   - Vite SSR mock contract & render smoke check -> verified cursor pagination (`20` + `3` -> `null`), `state`/`event_id`/`endpoint_id` filters, `delivery_counts`, and attempt diagnostics under Zod schemas.
+
+## Task B5: Standalone Test Receiver (`tools/receiver/`)
+- **Status**: Completed
+- **Skills used**: `test-driven-development`, `rust-async-patterns`, `super-code-rust`, `verification-before-completion`
+- **Dependencies added (`tools/receiver/Cargo.toml`)**:
+  - `axum` (`0.8`): HTTP router and extractors matching `backend/` conventions without workspace coupling.
+  - `tokio` (`1.54.1`, features `macros`, `rt-multi-thread`, `net`, `time`, `sync`): Async runtime, `TcpListener`, and `sleep` for `/slow/{ms}`.
+  - `serde` (`1.0.229`, `derive`) & `serde_json` (`1.0.154`): Serialize recorded requests, headers, and status responses cleanly as JSON.
+  - `chrono` (`0.4.45`, `serde`): RFC3339 UTC timestamps for console logs and `GET /received`.
+  - `rand` (`0.10.4`): Random failure sampling for `/flaky?p=0.5`.
+  - `tower` (`0.5.3`, dev-dependency, `util`): `ServiceExt::oneshot` in-process route tests without binding ports.
+- **Summary**:
+  - Created standalone Rust crate `tools/receiver/` (not a workspace member) listening on `0.0.0.0:9000` (overridable via `RECEIVER_BIND_ADDR`).
+  - Implemented `/ok`, `/status/{code}` (including bodyless handling for `1xx`/`204`/`304`), `/slow/{ms}` (bounded to `120_000` ms), `/flaky?p=0.5`, and `GET /received` (last 50 recorded requests newest first with headers and body, excluding `GET /received` itself).
+  - Prints every incoming request (timestamp, method, URI, status, headers, body) to stdout and added `tools/receiver/README.md`.
+- **Assumptions**:
+  - Registered `/ok`, `/status/{code}`, `/slow/{ms}`, and `/flaky` with `axum::routing::any` so both `POST` webhook deliveries and `GET` `curl` smoke checks work seamlessly.
+  - Capped `/slow/{ms}` at `120_000` ms to prevent accidental multi-hour sleeps while supporting all HookRelay timeouts (`1000..30000` ms).
+- **Quality gates**:
+  - `cargo fmt --check` (`tools/receiver/`) -> passed (exit 0)
+  - `cargo clippy --offline --all-targets -- -D warnings` (`tools/receiver/`) -> passed (0 warnings)
+  - `cargo test --offline` (`tools/receiver/`) -> passed (5/5 tests)
+  - `cargo run --offline` + `curl` smoke check -> verified `/ok` (200), `/status/503` (503), `/slow/100` (200), `/flaky?p=0.5` (500), `GET /received` (count=4 with headers & body), and stdout request logs.
