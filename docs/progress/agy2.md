@@ -103,3 +103,21 @@
   - `cargo clippy --offline --all-targets -- -D warnings` (`tools/receiver/`) -> passed (0 warnings)
   - `cargo test --offline` (`tools/receiver/`) -> passed (5/5 tests)
   - `cargo run --offline` + `curl` smoke check -> verified `/ok` (200), `/status/503` (503), `/slow/100` (200), `/flaky?p=0.5` (500), `GET /received` (count=4 with headers & body), and stdout request logs.
+
+## Task B6: Live Backend Integration, CI Workflow, Root README, and Accessibility Pass
+- **Status**: Completed
+- **Skills used**: `github-actions`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Verified live end-to-end integration against AGY-1's backend (`backend/` on `:8080`, `postgres:16-alpine` on `:5432`) and `tools/receiver` (`:9000`) through Vite dev proxy (`VITE_USE_MOCK=false` on `:5173`): `/healthz`, validation error envelopes (`422`), `POST /v1/endpoints` (`whsec_` returned once, omitted in `GET /v1/endpoints`), `POST /v1/events` fan-out (`succeeded` + `failed`), `GET /v1/events` `delivery_counts`, `GET /v1/deliveries` filters, and `GET /v1/deliveries/{id}/attempts` (`http_5xx`, `503`, `{"status":503}`) all passed Zod contract validation with zero contract drift.
+  - Added `.github/workflows/ci.yml` with three jobs: `backend` (Postgres 16 service with `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`), `frontend` (`npm ci`, `npm run lint`, `npm run typecheck`, `npm run build`), and `receiver` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`).
+  - Added root `README.md` covering HookRelay overview, prerequisites, quickstart (`docker compose up -d --wait`, `.env`, `cargo run`, `tools/receiver`, `VITE_USE_MOCK=false npm run dev` and standalone mock mode, `./scripts/smoke.sh`), and quality gate commands based on `docs/progress/agy1.md` RUN NOTES.
+  - Completed accessibility pass across `LeftNavPanel.tsx`, `CenterStreamPanel.tsx`, `DeliveriesTableView.tsx`, `EventsListView.tsx`, `RegisterEndpointForm.tsx`, `SendEventForm.tsx`, and `OneTimeSecretCard.tsx`: restored visible `:focus-visible` outlines on inputs/textarea (removed `focus:outline-none`), added `aria-current="page"` and `<nav aria-label="Primary">`, explicit `htmlFor`/`id` filter labels, `aria-label` on tables and the auto-refresh switch, and `role="alert"` on inline form field errors.
+- **Assumptions**:
+  - `.github/workflows/ci.yml` uses `postgres:16-alpine` matching `docker-compose.yml` and runs full `fmt`/`clippy`/`test`/`build` gates for `tools/receiver/` in addition to `cargo build`.
+- **Quality gates**:
+  - `.github/workflows/ci.yml` YAML validation -> passed
+  - `frontend`: `npm run lint` -> passed (0 errors, 0 warnings); `npm run typecheck` -> passed; `npm run build` -> passed
+  - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (5/5); `cargo build --offline` -> passed
+  - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test --offline` -> passed (33/33)
+  - Live `VITE_USE_MOCK=false` + backend + receiver + Postgres E2E check -> passed with zero Zod contract drift.

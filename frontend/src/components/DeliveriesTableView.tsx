@@ -83,10 +83,12 @@ export function DeliveriesTableView({
           })}
         </div>
 
-        <label className="flex items-center gap-1.5 text-xs">
-          <span className="text-[var(--hr-text-subtle)]">Endpoint</span>
+        <div className="flex items-center gap-1.5 text-xs">
+          <label htmlFor="delivery-filter-endpoint" className="text-[var(--hr-text-subtle)]">
+            Endpoint
+          </label>
           <select
-            aria-label="Filter deliveries by endpoint"
+            id="delivery-filter-endpoint"
             value={endpointFilter ?? ''}
             onChange={(e) => onChangeEndpointFilter(e.target.value || null)}
             className="max-w-56 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
@@ -98,12 +100,14 @@ export function DeliveriesTableView({
               </option>
             ))}
           </select>
-        </label>
+        </div>
 
-        <label className="flex items-center gap-1.5 text-xs">
-          <span className="text-[var(--hr-text-subtle)]">Event</span>
+        <div className="flex items-center gap-1.5 text-xs">
+          <label htmlFor="delivery-filter-event" className="text-[var(--hr-text-subtle)]">
+            Event
+          </label>
           <select
-            aria-label="Filter deliveries by event"
+            id="delivery-filter-event"
             value={eventFilter ?? ''}
             onChange={(e) => onChangeEventFilter(e.target.value || null)}
             className="max-w-56 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
@@ -118,7 +122,7 @@ export function DeliveriesTableView({
               </option>
             ))}
           </select>
-        </label>
+        </div>
 
         {hasActiveFilters && (
           <button
@@ -167,7 +171,7 @@ export function DeliveriesTableView({
       ) : (
         <div className="p-4">
           <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)]">
-            <table className="w-full min-w-[46rem] border-collapse text-left text-xs">
+            <table aria-label="Deliveries" className="w-full min-w-[46rem] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
                   <th scope="col" className="px-3.5 py-2.5">

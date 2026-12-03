@@ -208,7 +208,7 @@ export function SendEventForm({
             placeholder="order.created"
             aria-invalid={showTypeError}
             aria-describedby={showTypeError ? 'event-type-error' : 'event-type-hint'}
-            className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)] focus:outline-none"
+            className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
           />
           <datalist id="event-type-suggestions">
             {EVENT_TYPE_SUGGESTIONS.map((suggestion) => (
@@ -240,7 +240,7 @@ export function SendEventForm({
           </div>
 
           {showTypeError ? (
-            <p id="event-type-error" className="mt-1 text-xs text-rose-600 dark:text-rose-300">
+            <p id="event-type-error" role="alert" className="mt-1 text-xs text-rose-600 dark:text-rose-300">
               {typeError}
             </p>
           ) : (
@@ -303,8 +303,8 @@ export function SendEventForm({
             aria-describedby="event-payload-validation"
             className={
               showPayloadError
-                ? 'mt-1.5 w-full rounded-lg border border-rose-500/60 bg-[var(--hr-code-bg)] p-3 font-mono text-xs leading-relaxed text-[var(--hr-text)] focus:border-rose-500 focus:outline-none'
-                : 'mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-3 font-mono text-xs leading-relaxed text-[var(--hr-text)] focus:border-[var(--hr-accent)] focus:outline-none'
+                ? 'mt-1.5 w-full rounded-lg border border-rose-500/60 bg-[var(--hr-code-bg)] p-3 font-mono text-xs leading-relaxed text-[var(--hr-text)] focus:border-rose-500'
+                : 'mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-3 font-mono text-xs leading-relaxed text-[var(--hr-text)] focus:border-[var(--hr-accent)]'
             }
           />
 

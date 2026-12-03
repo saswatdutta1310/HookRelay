@@ -58,7 +58,7 @@ export function OneTimeSecretCard({
           value={secret}
           aria-label="Endpoint signing secret"
           onFocus={(e) => e.currentTarget.select()}
-          className="min-w-0 flex-1 rounded-md border border-amber-500/30 bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)] focus:border-[var(--hr-accent)] focus:outline-none"
+          className="min-w-0 flex-1 rounded-md border border-amber-500/30 bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)] focus:border-[var(--hr-accent)]"
         />
         <button
           type="button"

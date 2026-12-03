@@ -118,7 +118,7 @@ export function LeftNavPanel({
         </button>
       </div>
 
-      <nav className="flex gap-1 overflow-x-auto px-3 py-3 lg:flex-col lg:overflow-visible">
+      <nav aria-label="Primary" className="flex gap-1 overflow-x-auto px-3 py-3 lg:flex-col lg:overflow-visible">
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const isActive = activeSection === id;
           const count = counts[id];
@@ -126,6 +126,7 @@ export function LeftNavPanel({
             <button
               key={id}
               type="button"
+              aria-current={isActive ? 'page' : undefined}
               onClick={() => onSelectSection(id)}
               className={
                 isActive

@@ -226,10 +226,10 @@ export function RegisterEndpointForm({
           placeholder="https://api.example.com/webhooks/hookrelay"
           aria-invalid={Boolean(fieldErrors.url)}
           aria-describedby={fieldErrors.url ? 'endpoint-url-error' : 'endpoint-url-hint'}
-          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)] focus:outline-none"
+          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
         />
         {fieldErrors.url ? (
-          <p id="endpoint-url-error" className="mt-1 text-xs text-rose-600 dark:text-rose-300">
+          <p id="endpoint-url-error" role="alert" className="mt-1 text-xs text-rose-600 dark:text-rose-300">
             {fieldErrors.url}
           </p>
         ) : (
@@ -260,11 +260,12 @@ export function RegisterEndpointForm({
           placeholder="Order fulfillment worker"
           aria-invalid={Boolean(fieldErrors.description)}
           aria-describedby={fieldErrors.description ? 'endpoint-description-error' : undefined}
-          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)] focus:outline-none"
+          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
         />
         {fieldErrors.description && (
           <p
             id="endpoint-description-error"
+            role="alert"
             className="mt-1 text-xs text-rose-600 dark:text-rose-300"
           >
             {fieldErrors.description}
@@ -292,7 +293,7 @@ export function RegisterEndpointForm({
             aria-describedby={
               fieldErrors.event_types ? 'endpoint-event-types-error' : 'endpoint-event-types-hint'
             }
-            className="min-w-0 flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)] focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
           />
           <button
             type="button"
@@ -328,6 +329,7 @@ export function RegisterEndpointForm({
         {fieldErrors.event_types ? (
           <p
             id="endpoint-event-types-error"
+            role="alert"
             className="mt-1 text-xs text-rose-600 dark:text-rose-300"
           >
             {fieldErrors.event_types}
@@ -362,11 +364,12 @@ export function RegisterEndpointForm({
           aria-describedby={
             fieldErrors.timeout_ms ? 'endpoint-timeout-error' : 'endpoint-timeout-hint'
           }
-          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] focus:border-[var(--hr-accent)] focus:outline-none"
+          className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] focus:border-[var(--hr-accent)]"
         />
         {fieldErrors.timeout_ms ? (
           <p
             id="endpoint-timeout-error"
+            role="alert"
             className="mt-1 text-xs text-rose-600 dark:text-rose-300"
           >
             {fieldErrors.timeout_ms}

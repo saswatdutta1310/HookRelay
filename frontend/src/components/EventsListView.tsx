@@ -65,7 +65,7 @@ export function EventsListView({
   return (
     <div className="p-4">
       <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)]">
-        <table className="w-full min-w-[42rem] border-collapse text-left text-xs">
+        <table aria-label="Events" className="w-full min-w-[42rem] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
               <th scope="col" className="px-3.5 py-2.5">

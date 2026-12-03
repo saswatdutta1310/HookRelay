@@ -144,6 +144,7 @@ export function CenterStreamPanel({
             type="button"
             role="switch"
             aria-checked={autoRefreshEnabled}
+            aria-label="Toggle automatic 5-second refresh"
             onClick={onToggleAutoRefresh}
             className={
               autoRefreshEnabled
