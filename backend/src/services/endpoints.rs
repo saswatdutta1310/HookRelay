@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::error::{AppError, ErrorDetail};
 use crate::models::{
     CreateEndpointRequest, CreateEndpointResponse, Cursor, EndpointResponse, ListQuery,
-    PageResponse, parse_page_limit,
+    PageResponse, build_page, parse_page_limit,
 };
 
 pub const DEFAULT_TIMEOUT_MS: i32 = 10_000;
@@ -232,7 +232,7 @@ pub async fn list_endpoints(
     let cursor = query.cursor.as_deref().map(Cursor::decode).transpose()?;
     let fetch_limit = limit + 1;
 
-    let mut rows = match cursor {
+    let rows = match cursor {
         None => {
             sqlx::query_as::<_, EndpointResponse>(
                 "SELECT id, url, description, event_types, status, timeout_ms, created_at \
@@ -260,27 +260,10 @@ pub async fn list_endpoints(
         }
     };
 
-    let has_more = rows.len() > limit as usize;
-    if has_more {
-        rows.truncate(limit as usize);
-    }
-
-    let next_cursor = if has_more {
-        rows.last().map(|last| {
-            Cursor {
-                created_at: last.created_at,
-                id: last.id,
-            }
-            .encode()
-        })
-    } else {
-        None
-    };
-
-    Ok(PageResponse {
-        data: rows,
-        next_cursor,
-    })
+    Ok(build_page(rows, limit, |last| Cursor {
+        created_at: last.created_at,
+        id: last.id,
+    }))
 }
 
 /// Fetch a single endpoint by ID (without secret).

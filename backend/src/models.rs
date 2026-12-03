@@ -2,6 +2,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -113,4 +114,114 @@ pub struct CreateEndpointResponse {
     pub timeout_ms: i32,
     pub created_at: DateTime<Utc>,
     pub secret: String,
+}
+
+/// Non-paginated list wrapper (used by `GET /v1/deliveries/{id}/attempts`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DataResponse<T> {
+    pub data: Vec<T>,
+}
+
+/// Truncate an over-fetched (`limit + 1`) result vector and encode `next_cursor`.
+pub fn build_page<T>(
+    mut rows: Vec<T>,
+    limit: i64,
+    cursor_of: impl FnOnce(&T) -> Cursor,
+) -> PageResponse<T> {
+    let limit_usize = limit as usize;
+    let has_more = rows.len() > limit_usize;
+    if has_more {
+        rows.truncate(limit_usize);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| cursor_of(last).encode())
+    } else {
+        None
+    };
+    PageResponse {
+        data: rows,
+        next_cursor,
+    }
+}
+
+/// Request body for `POST /v1/events`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateEventRequest {
+    #[serde(rename = "type")]
+    pub event_type: Option<String>,
+    pub data: Option<Value>,
+}
+
+/// Canonical event representation returned by `POST /v1/events` and `GET /v1/events/{id}`.
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+pub struct EventResponse {
+    pub id: Uuid,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub data: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Aggregated delivery outcome counts for an event list item.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct DeliveryCounts {
+    pub succeeded: i64,
+    pub failed: i64,
+}
+
+/// Event item returned by `GET /v1/events`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct EventListItemResponse {
+    pub id: Uuid,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub data: Value,
+    pub created_at: DateTime<Utc>,
+    pub delivery_counts: DeliveryCounts,
+}
+
+/// Delivery representation returned by `POST /v1/events`, `GET /v1/deliveries`, and `GET /v1/deliveries/{id}`.
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+pub struct DeliveryResponse {
+    pub id: Uuid,
+    pub event_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub endpoint_url: String,
+    pub state: String,
+    pub attempt_count: i32,
+    pub last_http_status: Option<i32>,
+    pub last_error_class: String,
+    pub last_duration_ms: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response body for `POST /v1/events`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CreateEventResponse {
+    pub event: EventResponse,
+    pub deliveries: Vec<DeliveryResponse>,
+}
+
+/// Query parameters for `GET /v1/deliveries`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeliveryListQuery {
+    pub event_id: Option<String>,
+    pub endpoint_id: Option<String>,
+    pub state: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+/// Delivery attempt representation returned by `GET /v1/deliveries/{id}/attempts`.
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+pub struct AttemptResponse {
+    pub id: Uuid,
+    pub delivery_id: Uuid,
+    pub attempt_no: i32,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: i32,
+    pub http_status: Option<i32>,
+    pub error_class: String,
+    pub response_snippet: Option<String>,
 }

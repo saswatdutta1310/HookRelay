@@ -114,3 +114,26 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 19 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 1 integration test in `tests/healthz.rs` passed (22 passed, 0 failed).
+
+---
+
+## Task A4: Events & Deliveries Service, Fan-Out, Query Filters, and Routes
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — broke Task A4 into models/pagination helper, TDD unit & integration tests, `services/events.rs` + routes, quality gates, and push.
+  - `test-driven-development` — wrote failing unit tests for event/query validation and isolated-schema integration tests before implementing `services/events.rs`.
+  - `api-design` — implemented `POST /v1/events`, `GET /v1/events`, `GET /v1/events/{id}`, `GET /v1/deliveries`, `GET /v1/deliveries/{id}`, and `GET /v1/deliveries/{id}/attempts` with newest-first keyset pagination and filter validation.
+  - `api-security-best-practices` — enforced strict `type` regex and 256 KB JSON object `data` bounds, static parameterized SQL queries, and omitted event payloads/secrets from `info` logs.
+  - `verification-before-completion` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` against healthy Postgres.
+- **Dependencies added (`cargo add`)**: None (reused `tokio::task::JoinSet`, `sqlx`, `serde_json`, `chrono`, `uuid`).
+- **Assumptions**:
+  - Because `deliveries.state` is constrained in M1 to `'succeeded' | 'failed'` and `last_error_class` is `NOT NULL`, the initial `POST /v1/events` transaction inserts matched `deliveries` with `state = 'failed'`, `attempt_count = 0`, `last_error_class = 'other'`, then updates them after `deliver_to_endpoint()` completes concurrently and inserts `delivery_attempts` (`attempt_no = 1`).
+  - `last_duration_ms` on `DeliveryResponse` uses `COALESCE(last_attempt.duration_ms, 0)` from the latest attempt so it is always a non-negative integer matching the spec and frontend contract.
+  - `GET /v1/deliveries/{id}/attempts` verifies delivery existence first and returns `404 not_found` for unknown delivery IDs.
+  - `GET /v1/deliveries` validates `event_id`, `endpoint_id`, `state` (`succeeded` | `failed`), `limit` (`1..=200`), and `cursor`, returning `422 validation_error` with field-level details on invalid values.
+  - `backend/tests/events.rs` runs each test in an isolated temporary PostgreSQL schema (`test_events_<uuid>`) via `set_config('search_path', ...)` and drops it on cleanup so parallel test binaries do not interfere.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 23 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 4 integration tests in `tests/events.rs` passed, 1 integration test in `tests/healthz.rs` passed (30 passed, 0 failed).

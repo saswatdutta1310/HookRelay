@@ -1,0 +1,774 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+use hookrelay::{AppState, build_app};
+
+struct IsolatedDb {
+    pool: PgPool,
+    schema: String,
+    admin_url: String,
+}
+
+impl IsolatedDb {
+    async fn new() -> Self {
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string()
+        });
+        let schema = format!("test_events_{}", Uuid::new_v4().simple());
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+            .expect("connect to Postgres admin pool");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+        admin_pool.close().await;
+
+        let schema_clone = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(5))
+            .after_connect(move |conn, _meta| {
+                let schema_name = schema_clone.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(&schema_name)
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url)
+            .await
+            .expect("connect to isolated schema pool");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations in isolated schema");
+
+        Self {
+            pool,
+            schema,
+            admin_url: database_url,
+        }
+    }
+
+    async fn cleanup(self) {
+        self.pool.close().await;
+        if let Ok(admin_pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&self.admin_url)
+            .await
+        {
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&admin_pool)
+            .await;
+            admin_pool.close().await;
+        }
+    }
+}
+
+async fn setup_test_server() -> (String, IsolatedDb, tokio::task::JoinHandle<()>) {
+    let db = IsolatedDb::new().await;
+    let state = AppState::new(db.pool.clone()).expect("build AppState");
+    let app = build_app(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve app");
+    });
+
+    (format!("http://{addr}"), db, handle)
+}
+
+#[derive(Debug, Clone)]
+struct RecordedWebhook {
+    path: String,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+#[derive(Clone, Default)]
+struct MockReceiverState {
+    received: Arc<Mutex<Vec<RecordedWebhook>>>,
+    delay: Duration,
+}
+
+async fn start_mock_receiver(
+    delay: Duration,
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedWebhook>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let state = MockReceiverState {
+        received: received.clone(),
+        delay,
+    };
+
+    let app =
+        Router::new()
+            .route(
+                "/ok",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/ok", &headers, &body);
+                        if !s.delay.is_zero() {
+                            tokio::time::sleep(s.delay).await;
+                        }
+                        (StatusCode::OK, "ok")
+                    },
+                ),
+            )
+            .route(
+                "/hook-exact",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/hook-exact", &headers, &body);
+                        if !s.delay.is_zero() {
+                            tokio::time::sleep(s.delay).await;
+                        }
+                        (StatusCode::OK, "exact-received")
+                    },
+                ),
+            )
+            .route(
+                "/hook-wildcard",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/hook-wildcard", &headers, &body);
+                        if !s.delay.is_zero() {
+                            tokio::time::sleep(s.delay).await;
+                        }
+                        (StatusCode::ACCEPTED, "wildcard-received")
+                    },
+                ),
+            )
+            .route(
+                "/hook-other",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/hook-other", &headers, &body);
+                        (StatusCode::OK, "other")
+                    },
+                ),
+            )
+            .route(
+                "/hook-paused",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/hook-paused", &headers, &body);
+                        (StatusCode::OK, "paused")
+                    },
+                ),
+            )
+            .route(
+                "/client-err",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/client-err", &headers, &body);
+                        (StatusCode::UNPROCESSABLE_ENTITY, "bad payload")
+                    },
+                ),
+            )
+            .route(
+                "/server-err",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/server-err", &headers, &body);
+                        (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+                    },
+                ),
+            )
+            .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock receiver");
+    let addr = listener.local_addr().expect("mock addr");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve mock");
+    });
+
+    (format!("http://{addr}"), received, handle)
+}
+
+fn record_request(state: &MockReceiverState, path: &str, headers: &HeaderMap, body: &str) {
+    let mut header_map = HashMap::new();
+    for (name, value) in headers {
+        if let Ok(val) = value.to_str() {
+            header_map.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+        }
+    }
+    let parsed_body: Value = serde_json::from_str(body).expect("webhook body must be JSON");
+    state.received.lock().unwrap().push(RecordedWebhook {
+        path: path.to_string(),
+        headers: header_map,
+        body: parsed_body,
+    });
+}
+
+fn keys_of(obj: &Value) -> BTreeSet<String> {
+    obj.as_object()
+        .expect("expected JSON object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+async fn register_endpoint(client: &Client, base: &str, url: &str, event_types: Vec<&str>) -> Uuid {
+    let resp = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({
+            "url": url,
+            "event_types": event_types,
+            "timeout_ms": 5000
+        }))
+        .send()
+        .await
+        .expect("create endpoint");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: Value = resp.json().await.expect("endpoint json");
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attempts() {
+    let (base, db, server) = setup_test_server().await;
+    let (mock_base, received, mock_server) = start_mock_receiver(Duration::from_millis(150)).await;
+    let client = Client::new();
+
+    let ep_exact = register_endpoint(
+        &client,
+        &base,
+        &format!("{mock_base}/hook-exact"),
+        vec!["order.created"],
+    )
+    .await;
+    let ep_wildcard = register_endpoint(
+        &client,
+        &base,
+        &format!("{mock_base}/hook-wildcard"),
+        vec![],
+    )
+    .await;
+    let _ep_other = register_endpoint(
+        &client,
+        &base,
+        &format!("{mock_base}/hook-other"),
+        vec!["user.created"],
+    )
+    .await;
+    let ep_paused =
+        register_endpoint(&client, &base, &format!("{mock_base}/hook-paused"), vec![]).await;
+    sqlx::query("UPDATE endpoints SET status = 'paused' WHERE id = $1")
+        .bind(ep_paused)
+        .execute(&db.pool)
+        .await
+        .expect("pause endpoint");
+
+    let start = Instant::now();
+    let event_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "order.created",
+            "data": { "order_id": "ord_1", "amount": 1999 }
+        }))
+        .send()
+        .await
+        .expect("post event");
+    let elapsed = start.elapsed();
+
+    assert_eq!(event_resp.status(), StatusCode::CREATED);
+    // Two 150ms deliveries run concurrently -> well below 300ms sequential time.
+    assert!(
+        elapsed < Duration::from_millis(280),
+        "expected concurrent delivery under 280ms, took {elapsed:?}"
+    );
+
+    let body: Value = event_resp.json().await.expect("parse event response");
+    assert_eq!(
+        keys_of(&body),
+        ["event", "deliveries"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(
+        keys_of(&body["event"]),
+        ["id", "type", "data", "created_at"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    let event_id = Uuid::parse_str(body["event"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(body["event"]["type"], "order.created");
+    assert_eq!(
+        body["event"]["data"],
+        json!({ "order_id": "ord_1", "amount": 1999 })
+    );
+
+    let deliveries = body["deliveries"].as_array().expect("deliveries array");
+    assert_eq!(deliveries.len(), 2);
+
+    let expected_delivery_keys: BTreeSet<String> = [
+        "id",
+        "event_id",
+        "endpoint_id",
+        "endpoint_url",
+        "state",
+        "attempt_count",
+        "last_http_status",
+        "last_error_class",
+        "last_duration_ms",
+        "created_at",
+        "updated_at",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let mut delivered_endpoints = BTreeSet::new();
+    for delivery in deliveries {
+        assert_eq!(keys_of(delivery), expected_delivery_keys);
+        assert_eq!(delivery["event_id"], event_id.to_string());
+        assert_eq!(delivery["state"], "succeeded");
+        assert_eq!(delivery["attempt_count"], 1);
+        assert_eq!(delivery["last_error_class"], "none");
+        assert!(delivery["last_duration_ms"].as_i64().unwrap() >= 100);
+        let ep_id = Uuid::parse_str(delivery["endpoint_id"].as_str().unwrap()).unwrap();
+        delivered_endpoints.insert(ep_id);
+    }
+    assert_eq!(delivered_endpoints, BTreeSet::from([ep_exact, ep_wildcard]));
+
+    // Verify mock receiver saw exact headers and envelope.
+    let recorded = received.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    let paths: BTreeSet<String> = recorded.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["/hook-exact".to_string(), "/hook-wildcard".to_string()])
+    );
+    for req in &recorded {
+        assert_eq!(req.headers.get("content-type").unwrap(), "application/json");
+        assert!(
+            req.headers
+                .get("user-agent")
+                .unwrap()
+                .starts_with("HookRelay/")
+        );
+        assert_eq!(
+            req.headers.get("webhook-id").unwrap(),
+            &format!("evt_{event_id}")
+        );
+        assert_eq!(req.headers.get("hookrelay-attempt").unwrap(), "1");
+        assert!(req.headers.contains_key("webhook-timestamp"));
+        assert!(req.headers.contains_key("hookrelay-delivery-id"));
+        assert_eq!(req.body["type"], "order.created");
+        assert_eq!(
+            req.body["data"],
+            json!({ "order_id": "ord_1", "amount": 1999 })
+        );
+        chrono::DateTime::parse_from_rfc3339(req.body["timestamp"].as_str().unwrap())
+            .expect("valid timestamp in webhook body");
+    }
+
+    // Verify GET /v1/events/{id}, GET /v1/deliveries/{id}, GET /v1/deliveries/{id}/attempts.
+    let fetched_event: Value = client
+        .get(format!("{base}/v1/events/{event_id}"))
+        .send()
+        .await
+        .expect("get event")
+        .json()
+        .await
+        .expect("event json");
+    assert_eq!(fetched_event["id"], event_id.to_string());
+
+    let first_delivery_id = deliveries[0]["id"].as_str().unwrap();
+    let fetched_delivery: Value = client
+        .get(format!("{base}/v1/deliveries/{first_delivery_id}"))
+        .send()
+        .await
+        .expect("get delivery")
+        .json()
+        .await
+        .expect("delivery json");
+    assert_eq!(fetched_delivery["id"], first_delivery_id);
+
+    let attempts_resp: Value = client
+        .get(format!("{base}/v1/deliveries/{first_delivery_id}/attempts"))
+        .send()
+        .await
+        .expect("get attempts")
+        .json()
+        .await
+        .expect("attempts json");
+    assert_eq!(
+        keys_of(&attempts_resp),
+        ["data"].into_iter().map(String::from).collect()
+    );
+    let attempts = attempts_resp["data"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        keys_of(&attempts[0]),
+        [
+            "id",
+            "delivery_id",
+            "attempt_no",
+            "started_at",
+            "duration_ms",
+            "http_status",
+            "error_class",
+            "response_snippet",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    );
+    assert_eq!(attempts[0]["attempt_no"], 1);
+    assert_eq!(attempts[0]["error_class"], "none");
+
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
+    let (base, db, server) = setup_test_server().await;
+    let client = Client::new();
+
+    register_endpoint(
+        &client,
+        &base,
+        "https://example.com/only-invoices",
+        vec!["invoice.paid"],
+    )
+    .await;
+
+    let resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "order.created",
+            "data": { "order_id": "ord_2" }
+        }))
+        .send()
+        .await
+        .expect("post event");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["deliveries"], json!([]));
+    let event_id = body["event"]["id"].as_str().unwrap();
+
+    let list: Value = client
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .expect("list events")
+        .json()
+        .await
+        .expect("list json");
+    let items = list["data"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], event_id);
+    assert_eq!(
+        items[0]["delivery_counts"],
+        json!({ "succeeded": 0, "failed": 0 })
+    );
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
+    let (base, db, server) = setup_test_server().await;
+    let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
+    let client = Client::new();
+
+    // Ephemeral closed port to produce a deterministic connection-refused failure.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let ep_ok = register_endpoint(&client, &base, &format!("{mock_base}/ok"), vec![]).await;
+    let ep_4xx =
+        register_endpoint(&client, &base, &format!("{mock_base}/client-err"), vec![]).await;
+    let ep_5xx =
+        register_endpoint(&client, &base, &format!("{mock_base}/server-err"), vec![]).await;
+    let ep_conn = register_endpoint(
+        &client,
+        &base,
+        &format!("http://{closed_addr}/down"),
+        vec![],
+    )
+    .await;
+
+    let resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "payment.failed",
+            "data": { "payment_id": "pay_1" }
+        }))
+        .send()
+        .await
+        .expect("post event");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created: Value = resp.json().await.expect("json");
+    let event_id = created["event"]["id"].as_str().unwrap();
+    let deliveries = created["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 4);
+
+    let by_endpoint: HashMap<Uuid, &Value> = deliveries
+        .iter()
+        .map(|d| {
+            (
+                Uuid::parse_str(d["endpoint_id"].as_str().unwrap()).unwrap(),
+                d,
+            )
+        })
+        .collect();
+
+    assert_eq!(by_endpoint[&ep_ok]["state"], "succeeded");
+    assert_eq!(by_endpoint[&ep_ok]["last_http_status"], 200);
+    assert_eq!(by_endpoint[&ep_ok]["last_error_class"], "none");
+
+    assert_eq!(by_endpoint[&ep_4xx]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_4xx]["last_http_status"], 422);
+    assert_eq!(by_endpoint[&ep_4xx]["last_error_class"], "http_4xx");
+
+    assert_eq!(by_endpoint[&ep_5xx]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_5xx]["last_http_status"], 503);
+    assert_eq!(by_endpoint[&ep_5xx]["last_error_class"], "http_5xx");
+
+    assert_eq!(by_endpoint[&ep_conn]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_conn]["last_http_status"], Value::Null);
+    assert_eq!(by_endpoint[&ep_conn]["last_error_class"], "connect");
+
+    // Check event list delivery_counts.
+    let events_list: Value = client
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .expect("list events")
+        .json()
+        .await
+        .expect("events json");
+    assert_eq!(
+        events_list["data"][0]["delivery_counts"],
+        json!({ "succeeded": 1, "failed": 3 })
+    );
+
+    // Filter deliveries by event_id + state=failed.
+    let failed_list: Value = client
+        .get(format!(
+            "{base}/v1/deliveries?event_id={event_id}&state=failed"
+        ))
+        .send()
+        .await
+        .expect("filter failed")
+        .json()
+        .await
+        .expect("failed json");
+    assert_eq!(failed_list["data"].as_array().unwrap().len(), 3);
+
+    // Filter deliveries by endpoint_id.
+    let ep_4xx_list: Value = client
+        .get(format!("{base}/v1/deliveries?endpoint_id={ep_4xx}"))
+        .send()
+        .await
+        .expect("filter endpoint")
+        .json()
+        .await
+        .expect("endpoint json");
+    let ep_4xx_items = ep_4xx_list["data"].as_array().unwrap();
+    assert_eq!(ep_4xx_items.len(), 1);
+    let delivery_4xx_id = ep_4xx_items[0]["id"].as_str().unwrap();
+
+    // Check response_snippet on the 422 attempt.
+    let attempts_4xx: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_4xx_id}/attempts"))
+        .send()
+        .await
+        .expect("attempts 4xx")
+        .json()
+        .await
+        .expect("attempts json");
+    assert_eq!(attempts_4xx["data"][0]["response_snippet"], "bad payload");
+
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn events_and_deliveries_pagination_and_error_envelopes() {
+    let (base, db, server) = setup_test_server().await;
+    let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
+    let client = Client::new();
+
+    register_endpoint(&client, &base, &format!("{mock_base}/ok"), vec![]).await;
+
+    let mut event_ids = Vec::new();
+    let mut delivery_ids = Vec::new();
+    for idx in 1..=3 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({
+                "type": "order.created",
+                "data": { "seq": idx }
+            }))
+            .send()
+            .await
+            .expect("create event");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body: Value = resp.json().await.expect("json");
+        event_ids.push(body["event"]["id"].as_str().unwrap().to_string());
+        delivery_ids.push(body["deliveries"][0]["id"].as_str().unwrap().to_string());
+    }
+
+    // Events cursor pagination (newest first).
+    let ev_page1: Value = client
+        .get(format!("{base}/v1/events?limit=2"))
+        .send()
+        .await
+        .expect("events p1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ev_page1["data"].as_array().unwrap().len(), 2);
+    assert_eq!(ev_page1["data"][0]["id"], event_ids[2]);
+    assert_eq!(ev_page1["data"][1]["id"], event_ids[1]);
+    let ev_cursor = ev_page1["next_cursor"].as_str().expect("next_cursor");
+
+    let ev_page2: Value = client
+        .get(format!("{base}/v1/events?limit=2&cursor={ev_cursor}"))
+        .send()
+        .await
+        .expect("events p2")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ev_page2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(ev_page2["data"][0]["id"], event_ids[0]);
+    assert_eq!(ev_page2["next_cursor"], Value::Null);
+
+    // Deliveries cursor pagination (newest first).
+    let del_page1: Value = client
+        .get(format!("{base}/v1/deliveries?limit=2"))
+        .send()
+        .await
+        .expect("deliveries p1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(del_page1["data"].as_array().unwrap().len(), 2);
+    assert_eq!(del_page1["data"][0]["id"], delivery_ids[2]);
+    assert_eq!(del_page1["data"][1]["id"], delivery_ids[1]);
+    let del_cursor = del_page1["next_cursor"].as_str().expect("next_cursor");
+
+    let del_page2: Value = client
+        .get(format!("{base}/v1/deliveries?limit=2&cursor={del_cursor}"))
+        .send()
+        .await
+        .expect("deliveries p2")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(del_page2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(del_page2["data"][0]["id"], delivery_ids[0]);
+    assert_eq!(del_page2["next_cursor"], Value::Null);
+
+    // Error envelopes: 422 on POST /v1/events, 400 malformed JSON, 404 not_found, 400 bad uuid, 422 bad query.
+    let invalid_event = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "bad type", "data": "not-an-object" }))
+        .send()
+        .await
+        .expect("invalid event");
+    assert_eq!(invalid_event.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid_event_body: Value = invalid_event.json().await.unwrap();
+    assert_eq!(invalid_event_body["error"]["code"], "validation_error");
+
+    let bad_json = client
+        .post(format!("{base}/v1/events"))
+        .header("content-type", "application/json")
+        .body("{bad")
+        .send()
+        .await
+        .expect("malformed json");
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let missing_id = Uuid::new_v4();
+    for path in [
+        format!("{base}/v1/events/{missing_id}"),
+        format!("{base}/v1/deliveries/{missing_id}"),
+        format!("{base}/v1/deliveries/{missing_id}/attempts"),
+    ] {
+        let resp = client.get(&path).send().await.expect("get missing");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path: {path}");
+    }
+
+    for path in [
+        format!("{base}/v1/events/not-a-uuid"),
+        format!("{base}/v1/deliveries/not-a-uuid"),
+        format!("{base}/v1/deliveries/not-a-uuid/attempts"),
+    ] {
+        let resp = client.get(&path).send().await.expect("get bad uuid");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path: {path}");
+    }
+
+    let bad_filter = client
+        .get(format!(
+            "{base}/v1/deliveries?state=pending&event_id=nope&limit=999"
+        ))
+        .send()
+        .await
+        .expect("bad filter");
+    assert_eq!(bad_filter.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
