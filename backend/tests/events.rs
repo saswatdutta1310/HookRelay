@@ -772,3 +772,95 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
     server.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
+    let (base, db, server) = setup_test_server().await;
+    let client = Client::new();
+
+    // 1. Exact 256 KB data object is accepted (201).
+    let exact_pad = "x".repeat((256 * 1024) - 8);
+    let exact_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "limit.ok",
+            "data": { "a": exact_pad }
+        }))
+        .send()
+        .await
+        .expect("send exact 256kb");
+    assert_eq!(exact_resp.status(), StatusCode::CREATED);
+
+    // 2. 256 KB + 1 byte data object fails with 422 validation_error on field "data".
+    let over_pad = "x".repeat((256 * 1024) - 7);
+    let over_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "limit.too_big",
+            "data": { "a": over_pad }
+        }))
+        .send()
+        .await
+        .expect("send 256kb + 1");
+    assert_eq!(over_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let over_body: Value = over_resp.json().await.unwrap();
+    assert_eq!(over_body["error"]["code"], "validation_error");
+    assert_eq!(over_body["error"]["details"][0]["field"], "data");
+
+    // 3. Body exceeding DefaultBodyLimit (> 2 MiB) returns 400 JSON envelope (never plain-text 413).
+    let huge_pad = "x".repeat(2_200_000);
+    let huge_resp = client
+        .post(format!("{base}/v1/events"))
+        .header("content-type", "application/json")
+        .body(format!(
+            r#"{{"type":"limit.huge","data":{{"a":"{huge_pad}"}}}}"#
+        ))
+        .send()
+        .await
+        .expect("send >2mb body");
+    assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+    let huge_body: Value = huge_resp.json().await.unwrap();
+    assert_eq!(huge_body["error"]["code"], "bad_request");
+
+    // 4. Empty body, trailing garbage, and missing JSON content-type return 400 bad_request.
+    for (ct, raw_body) in [
+        ("application/json", ""),
+        ("application/json", r#"{"type":"a","data":{}} trailing"#),
+        ("text/plain", r#"{"type":"a","data":{}}"#),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .header("content-type", ct)
+            .body(raw_body)
+            .send()
+            .await
+            .expect("send bad body");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {raw_body}");
+        let json: Value = resp.json().await.unwrap();
+        assert_eq!(json["error"]["code"], "bad_request");
+    }
+
+    // 5. Wrong JSON types return 422 validation_error.
+    for bad_payload in [
+        json!(["not", "an", "object"]),
+        json!({ "type": 123, "data": {} }),
+        json!({ "type": "order.created", "data": null }),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .json(&bad_payload)
+            .send()
+            .await
+            .expect("send bad typed json");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "payload: {bad_payload}"
+        );
+        let json: Value = resp.json().await.unwrap();
+        assert_eq!(json["error"]["code"], "validation_error");
+    }
+
+    server.abort();
+    db.cleanup().await;
+}

@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# HookRelay Milestone 1 end-to-end smoke test.
+# Usage:
+#   ./scripts/smoke.sh
+#   HOOKRELAY_URL=http://localhost:8080 ./scripts/smoke.sh
+
+BASE_URL="${HOOKRELAY_URL:-http://127.0.0.1:8080}"
+BASE_URL="${BASE_URL%/}"
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  cat <<'EOF'
+Usage: ./scripts/smoke.sh
+
+Exercises the HookRelay Milestone 1 HTTP flow against a running backend:
+  1. GET /healthz
+  2. POST /v1/endpoints (against an ephemeral local mock receiver)
+  3. GET /v1/endpoints/{id} (verifies secret is omitted)
+  4. POST /v1/events
+  5. GET /v1/events & GET /v1/events/{id}
+  6. GET /v1/deliveries?event_id=... & GET /v1/deliveries/{id}
+  7. GET /v1/deliveries/{id}/attempts
+
+Environment variables:
+  HOOKRELAY_URL   Base URL of the running backend (default: http://127.0.0.1:8080)
+EOF
+  exit 0
+fi
+
+for cmd in curl python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: required command '$cmd' not found in PATH" >&2
+    exit 1
+  fi
+done
+
+TMP_DIR="$(mktemp -d)"
+MOCK_PID=""
+
+cleanup() {
+  local exit_code=$?
+  if [[ -n "$MOCK_PID" ]] && kill -0 "$MOCK_PID" >/dev/null 2>&1; then
+    kill "$MOCK_PID" >/dev/null 2>&1 || true
+    wait "$MOCK_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$exit_code"
+}
+trap cleanup EXIT INT TERM
+
+log() {
+  printf '[smoke] %s\n' "$*"
+}
+
+fail() {
+  printf '[smoke] FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+HTTP_STATUS=""
+HTTP_BODY=""
+
+request() {
+  local method="$1"
+  local url="$2"
+  local body="${3:-}"
+  local resp_file="$TMP_DIR/response.json"
+  local curl_exit=0
+
+  if [[ -n "$body" ]]; then
+    HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
+      -H 'content-type: application/json' \
+      --data "$body" \
+      "$url")" || curl_exit=$?
+  else
+    HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
+      "$url")" || curl_exit=$?
+  fi
+
+  if [[ "$curl_exit" -ne 0 ]]; then
+    fail "$method $url failed (curl exit $curl_exit). Is HookRelay running at $BASE_URL?"
+  fi
+
+  HTTP_BODY="$(cat "$resp_file")"
+}
+
+assert_status() {
+  local expected="$1"
+  local context="$2"
+  if [[ "$HTTP_STATUS" != "$expected" ]]; then
+    fail "$context: expected HTTP $expected, got HTTP $HTTP_STATUS. Body: $HTTP_BODY"
+  fi
+}
+
+# Start an ephemeral local mock webhook receiver.
+MOCK_PORT_FILE="$TMP_DIR/mock.port"
+MOCK_LOG_FILE="$TMP_DIR/mock_requests.jsonl"
+
+python3 - "$MOCK_PORT_FILE" "$MOCK_LOG_FILE" <<'PY' &
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+log_file = sys.argv[2]
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        entry = {
+            "path": self.path,
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": json.loads(raw) if raw else None,
+        }
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        payload = b"smoke-ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format, *args):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_port))
+server.serve_forever()
+PY
+MOCK_PID=$!
+
+for _ in $(seq 1 50); do
+  if [[ -s "$MOCK_PORT_FILE" ]]; then
+    break
+  fi
+  sleep 0.05
+done
+[[ -s "$MOCK_PORT_FILE" ]] || fail "mock webhook receiver failed to start"
+MOCK_PORT="$(cat "$MOCK_PORT_FILE")"
+MOCK_URL="http://127.0.0.1:${MOCK_PORT}/hook"
+log "Mock receiver listening at $MOCK_URL"
+
+# 1. Health check
+log "1. Checking GET /healthz"
+request GET "$BASE_URL/healthz"
+assert_status 200 "GET /healthz"
+python3 - "$HTTP_BODY" <<'PY' || fail "GET /healthz body mismatch: $HTTP_BODY"
+import json, sys
+data = json.loads(sys.argv[1])
+assert data == {"status": "ok"}, f"unexpected healthz payload: {data}"
+PY
+
+# 2. Create endpoint
+RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+EVENT_TYPE="smoke.test.${RUN_ID}"
+log "2. Creating endpoint via POST /v1/endpoints"
+CREATE_EP_PAYLOAD="$(python3 - "$MOCK_URL" "$EVENT_TYPE" <<'PY'
+import json, sys
+print(json.dumps({
+    "url": sys.argv[1],
+    "description": "smoke test receiver",
+    "event_types": [sys.argv[2]],
+    "timeout_ms": 5000,
+}))
+PY
+)"
+request POST "$BASE_URL/v1/endpoints" "$CREATE_EP_PAYLOAD"
+assert_status 201 "POST /v1/endpoints"
+ENDPOINT_INFO="$(python3 - "$HTTP_BODY" "$MOCK_URL" "$EVENT_TYPE" <<'PY' || fail "POST /v1/endpoints assertion failed: $HTTP_BODY"
+import json, sys
+ep = json.loads(sys.argv[1])
+assert ep["url"] == sys.argv[2], ep
+assert ep["status"] == "active", ep
+assert ep["timeout_ms"] == 5000, ep
+assert ep["event_types"] == [sys.argv[3]], ep
+assert isinstance(ep.get("secret"), str) and ep["secret"].startswith("whsec_"), ep
+print(ep["id"])
+print(ep["secret"])
+PY
+)"
+ENDPOINT_ID="$(printf '%s\n' "$ENDPOINT_INFO" | sed -n '1p')"
+ENDPOINT_SECRET="$(printf '%s\n' "$ENDPOINT_INFO" | sed -n '2p')"
+log "   Created endpoint $ENDPOINT_ID"
+
+# 3. Verify GET /v1/endpoints/{id} omits secret
+log "3. Verifying GET /v1/endpoints/$ENDPOINT_ID omits secret"
+request GET "$BASE_URL/v1/endpoints/$ENDPOINT_ID"
+assert_status 200 "GET /v1/endpoints/{id}"
+python3 - "$HTTP_BODY" "$ENDPOINT_ID" "$ENDPOINT_SECRET" <<'PY' || fail "GET /v1/endpoints/{id} assertion failed: $HTTP_BODY"
+import json, sys
+raw = sys.argv[1]
+ep = json.loads(raw)
+assert ep["id"] == sys.argv[2], ep
+assert "secret" not in ep, ep
+assert sys.argv[3] not in raw, "secret value appeared in GET endpoint response"
+PY
+
+# 4. Send event
+log "4. Sending event via POST /v1/events"
+CREATE_EVT_PAYLOAD="$(python3 - "$EVENT_TYPE" "$RUN_ID" <<'PY'
+import json, sys
+print(json.dumps({
+    "type": sys.argv[1],
+    "data": {"smoke": True, "run_id": sys.argv[2]},
+}))
+PY
+)"
+request POST "$BASE_URL/v1/events" "$CREATE_EVT_PAYLOAD"
+assert_status 201 "POST /v1/events"
+EVENT_DELIVERY_INFO="$(python3 - "$HTTP_BODY" "$ENDPOINT_ID" "$EVENT_TYPE" "$RUN_ID" <<'PY' || fail "POST /v1/events assertion failed: $HTTP_BODY"
+import json, sys
+resp = json.loads(sys.argv[1])
+endpoint_id, event_type, run_id = sys.argv[2], sys.argv[3], sys.argv[4]
+evt = resp["event"]
+assert evt["type"] == event_type, evt
+assert evt["data"] == {"smoke": True, "run_id": run_id}, evt
+deliveries = [d for d in resp["deliveries"] if d["endpoint_id"] == endpoint_id]
+assert len(deliveries) == 1, f"expected 1 matching delivery for {endpoint_id}, got {resp['deliveries']}"
+d = deliveries[0]
+assert d["state"] == "succeeded", d
+assert d["attempt_count"] == 1, d
+assert d["last_http_status"] == 200, d
+assert d["last_error_class"] == "none", d
+print(evt["id"])
+print(d["id"])
+PY
+)"
+EVENT_ID="$(printf '%s\n' "$EVENT_DELIVERY_INFO" | sed -n '1p')"
+DELIVERY_ID="$(printf '%s\n' "$EVENT_DELIVERY_INFO" | sed -n '2p')"
+log "   Created event $EVENT_ID with delivery $DELIVERY_ID"
+
+# 5. Verify mock receiver observed the exact webhook envelope and headers
+log "5. Verifying outbound webhook headers and payload at mock receiver"
+[[ -s "$MOCK_LOG_FILE" ]] || fail "mock receiver recorded no requests"
+python3 - "$MOCK_LOG_FILE" "$EVENT_ID" "$DELIVERY_ID" "$EVENT_TYPE" "$RUN_ID" <<'PY' || fail "mock receiver request mismatch"
+import json, sys
+log_file, event_id, delivery_id, event_type, run_id = sys.argv[1:]
+with open(log_file, encoding="utf-8") as fh:
+    entries = [json.loads(line) for line in fh if line.strip()]
+assert len(entries) == 1, f"expected 1 webhook call, got {len(entries)}"
+req = entries[0]
+hdrs = req["headers"]
+assert req["path"] == "/hook", req
+assert hdrs.get("webhook-id") == f"evt_{event_id}", hdrs
+assert hdrs.get("hookrelay-delivery-id") == delivery_id, hdrs
+assert hdrs.get("hookrelay-attempt") == "1", hdrs
+assert hdrs.get("content-type", "").startswith("application/json"), hdrs
+assert hdrs.get("user-agent", "").startswith("HookRelay/"), hdrs
+body = req["body"]
+assert body["type"] == event_type, body
+assert body["data"] == {"smoke": True, "run_id": run_id}, body
+assert isinstance(body.get("timestamp"), str) and len(body["timestamp"]) > 0, body
+PY
+
+# 6. List and get event
+log "6. Checking GET /v1/events and GET /v1/events/$EVENT_ID"
+request GET "$BASE_URL/v1/events?limit=20"
+assert_status 200 "GET /v1/events"
+python3 - "$HTTP_BODY" "$EVENT_ID" <<'PY' || fail "GET /v1/events assertion failed: $HTTP_BODY"
+import json, sys
+page = json.loads(sys.argv[1])
+event_id = sys.argv[2]
+matches = [e for e in page["data"] if e["id"] == event_id]
+assert len(matches) == 1, f"event {event_id} missing from GET /v1/events"
+counts = matches[0]["delivery_counts"]
+assert counts["succeeded"] >= 1, counts
+PY
+
+request GET "$BASE_URL/v1/events/$EVENT_ID"
+assert_status 200 "GET /v1/events/{id}"
+python3 - "$HTTP_BODY" "$EVENT_ID" "$EVENT_TYPE" <<'PY' || fail "GET /v1/events/{id} assertion failed: $HTTP_BODY"
+import json, sys
+evt = json.loads(sys.argv[1])
+assert evt["id"] == sys.argv[2], evt
+assert evt["type"] == sys.argv[3], evt
+PY
+
+# 7. List and get deliveries
+log "7. Checking GET /v1/deliveries?event_id=$EVENT_ID and GET /v1/deliveries/$DELIVERY_ID"
+request GET "$BASE_URL/v1/deliveries?event_id=$EVENT_ID"
+assert_status 200 "GET /v1/deliveries"
+python3 - "$HTTP_BODY" "$DELIVERY_ID" "$ENDPOINT_ID" <<'PY' || fail "GET /v1/deliveries assertion failed: $HTTP_BODY"
+import json, sys
+page = json.loads(sys.argv[1])
+delivery_id, endpoint_id = sys.argv[2], sys.argv[3]
+matches = [d for d in page["data"] if d["id"] == delivery_id]
+assert len(matches) == 1, f"delivery {delivery_id} missing from GET /v1/deliveries"
+d = matches[0]
+assert d["endpoint_id"] == endpoint_id, d
+assert d["state"] == "succeeded", d
+assert d["last_http_status"] == 200, d
+assert d["last_error_class"] == "none", d
+PY
+
+request GET "$BASE_URL/v1/deliveries/$DELIVERY_ID"
+assert_status 200 "GET /v1/deliveries/{id}"
+python3 - "$HTTP_BODY" "$DELIVERY_ID" <<'PY' || fail "GET /v1/deliveries/{id} assertion failed: $HTTP_BODY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["id"] == sys.argv[2], d
+assert d["state"] == "succeeded", d
+PY
+
+# 8. List delivery attempts
+log "8. Checking GET /v1/deliveries/$DELIVERY_ID/attempts"
+request GET "$BASE_URL/v1/deliveries/$DELIVERY_ID/attempts"
+assert_status 200 "GET /v1/deliveries/{id}/attempts"
+python3 - "$HTTP_BODY" "$DELIVERY_ID" <<'PY' || fail "GET /v1/deliveries/{id}/attempts assertion failed: $HTTP_BODY"
+import json, sys
+resp = json.loads(sys.argv[1])
+attempts = resp["data"]
+assert len(attempts) == 1, resp
+a = attempts[0]
+assert a["delivery_id"] == sys.argv[2], a
+assert a["attempt_no"] == 1, a
+assert a["http_status"] == 200, a
+assert a["error_class"] == "none", a
+assert a["response_snippet"] == "smoke-ok", a
+assert a["duration_ms"] >= 0, a
+PY
+
+log "PASS: All smoke checks succeeded!"

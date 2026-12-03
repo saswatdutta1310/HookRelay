@@ -647,6 +647,32 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+
+        // Exact 256 KB boundary: `{"a":"<padding>"}` -> 8 bytes overhead + 262136 'x' = 262144 bytes.
+        let exact_pad = "x".repeat(MAX_EVENT_DATA_BYTES - 8);
+        let exact_val = json!({ "a": exact_pad });
+        assert_eq!(
+            serde_json::to_vec(&exact_val).unwrap().len(),
+            MAX_EVENT_DATA_BYTES
+        );
+        let exact_req = CreateEventRequest {
+            event_type: Some("order.created".to_string()),
+            data: Some(exact_val),
+        };
+        assert!(validate_create_event(&exact_req).is_ok());
+
+        // 256 KB + 1 byte -> rejected.
+        let over_pad = "x".repeat(MAX_EVENT_DATA_BYTES - 7);
+        let over_val = json!({ "a": over_pad });
+        assert_eq!(
+            serde_json::to_vec(&over_val).unwrap().len(),
+            MAX_EVENT_DATA_BYTES + 1
+        );
+        let over_req = CreateEventRequest {
+            event_type: Some("order.created".to_string()),
+            data: Some(over_val),
+        };
+        assert!(validate_create_event(&over_req).is_err());
     }
 
     #[test]

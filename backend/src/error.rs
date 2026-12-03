@@ -117,26 +117,56 @@ where
     type Rejection = AppError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(JsonRejection::JsonDataError(err)) => Err(AppError::validation(
+        let Json(value) = match Json::<serde_json::Value>::from_request(req, state).await {
+            Ok(extracted) => extracted,
+            Err(JsonRejection::JsonDataError(err)) => {
+                return Err(AppError::validation(
+                    "Invalid request payload",
+                    vec![ErrorDetail {
+                        field: "body".to_string(),
+                        message: err.body_text(),
+                    }],
+                ));
+            }
+            Err(JsonRejection::JsonSyntaxError(_)) => {
+                return Err(AppError::bad_request("Malformed JSON body"));
+            }
+            Err(JsonRejection::MissingJsonContentType(_)) => {
+                return Err(AppError::bad_request(
+                    "Content-Type must be application/json",
+                ));
+            }
+            Err(JsonRejection::BytesRejection(err)) => {
+                let text = err.body_text();
+                if text.to_ascii_lowercase().contains("length limit") {
+                    return Err(AppError::bad_request(
+                        "Request body exceeds maximum allowed size",
+                    ));
+                }
+                return Err(AppError::bad_request("Failed to read request body"));
+            }
+            Err(_) => return Err(AppError::bad_request("Invalid JSON request")),
+        };
+
+        if !value.is_object() {
+            return Err(AppError::validation(
                 "Invalid request payload",
                 vec![ErrorDetail {
                     field: "body".to_string(),
-                    message: err.body_text(),
+                    message: "Request body must be a JSON object".to_string(),
                 }],
-            )),
-            Err(JsonRejection::JsonSyntaxError(_)) => {
-                Err(AppError::bad_request("Malformed JSON body"))
-            }
-            Err(JsonRejection::MissingJsonContentType(_)) => Err(AppError::bad_request(
-                "Content-Type must be application/json",
-            )),
-            Err(JsonRejection::BytesRejection(_)) => {
-                Err(AppError::bad_request("Failed to read request body"))
-            }
-            Err(_) => Err(AppError::bad_request("Invalid JSON request")),
+            ));
         }
+
+        serde_json::from_value::<T>(value).map(Self).map_err(|err| {
+            AppError::validation(
+                "Invalid request payload",
+                vec![ErrorDetail {
+                    field: "body".to_string(),
+                    message: err.to_string(),
+                }],
+            )
+        })
     }
 }
 
@@ -224,5 +254,23 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn api_json_classifies_top_level_array_vs_malformed_json() {
+        use crate::models::CreateEventRequest;
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"["not","an","object"]"#))
+            .unwrap();
+        let Err(err) = ApiJson::<CreateEventRequest>::from_request(req, &()).await else {
+            panic!("array should be rejected");
+        };
+        let resp = err.into_response();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {text}");
     }
 }

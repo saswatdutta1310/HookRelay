@@ -137,3 +137,77 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 23 unit tests passed, 2 integration tests in `tests/endpoints.rs` passed, 4 integration tests in `tests/events.rs` passed, 1 integration test in `tests/healthz.rs` passed (30 passed, 0 failed).
+
+---
+
+## RUN NOTES (Complete Reference for AGY-2 `README.md`)
+
+### Prerequisites
+- Docker & Docker Compose (`docker compose`)
+- Rust stable toolchain (`cargo`, `rustc`, `rustfmt`, `clippy`)
+- `curl` and `python3` (used by `scripts/smoke.sh`)
+
+### Ports
+- `5432`: PostgreSQL 16 (`hookrelay-postgres` container in `docker-compose.yml`)
+- `8080`: HookRelay Rust backend (`BIND_ADDR=0.0.0.0:8080`, proxies `/v1` and `/healthz` from Vite dev server)
+
+### Environment Variables (`.env.example`)
+- `DATABASE_URL` (**required**, no default in binary; `.env.example` sets `postgres://hookrelay:hookrelay@localhost:5432/hookrelay`)
+- `BIND_ADDR` (optional, default `0.0.0.0:8080`)
+- `RUST_LOG` (optional, default `info,hookrelay=debug`)
+- `HOOKRELAY_URL` (optional for `./scripts/smoke.sh`, default `http://127.0.0.1:8080`)
+- Note: `backend/src/config.rs` automatically loads `.env` if present via `dotenvy::dotenv()`.
+
+### Commands
+1. Start PostgreSQL 16 and wait until healthy:
+   ```bash
+   docker compose up -d --wait
+   ```
+2. Configure environment (optional if exporting vars inline):
+   ```bash
+   cp .env.example .env
+   ```
+3. Run the backend (applies `backend/migrations/0001..0004` automatically on startup):
+   ```bash
+   cd backend
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo run
+   ```
+4. Verify end-to-end smoke flow against the running backend:
+   ```bash
+   ./scripts/smoke.sh
+   # Optional custom URL: HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke.sh
+   ```
+5. Run backend quality gates (requires healthy Postgres for integration tests):
+   ```bash
+   cd backend
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test
+   ```
+6. Stop / reset PostgreSQL:
+   ```bash
+   docker compose down        # stop container, keep hookrelay_pgdata volume
+   docker compose down -v     # stop container and wipe database volume
+   ```
+
+---
+
+## Task A5: Smoke Script, Secret-Redaction & Payload-Limit Verification, and Final Run Notes
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — sequenced payload/malformed-JSON review, secret-redaction and log-capture tests, `scripts/smoke.sh`, final run notes, and quality gates.
+  - `bash-scripting` — built `scripts/smoke.sh` with `set -euo pipefail`, `--help`, dependency checks, `trap` cleanup of the ephemeral Python mock receiver, and loud failure messages on any HTTP/JSON mismatch.
+  - `api-security-best-practices` — verified `ApiJson` enforces JSON objects (`422` for top-level arrays/primitives), rejects malformed/oversized bodies with JSON envelopes (`400` / `422`), never returns `whsec_` secrets after creation, and never logs secrets or full payloads.
+  - `test-driven-development` — caught and fixed top-level JSON array deserialization in `ApiJson` and isolated `tracing` global subscriber log-capture tests in `tests/secret_redaction.rs`.
+  - `verification-before-completion` — ran `scripts/smoke.sh` against the live backend + Postgres, inspected backend logs, and ran all Rust quality gates before pushing.
+- **Dependencies added (`cargo add`)**: None.
+- **Assumptions**:
+  - `scripts/smoke.sh` uses `python3` (stdlib `http.server` + `json`) for its ephemeral local mock webhook receiver and JSON assertions so it has zero external CLI dependencies (`jq` not required).
+  - `ApiJson` deserializes `serde_json::Value` first and requires `value.is_object()` so positional JSON arrays like `["a", "b"]` cannot satisfy `#[derive(Deserialize)]` structs and always return `422 validation_error` (`field: "body"`), while bodies exceeding Axum's 2 MiB `DefaultBodyLimit` return `400 bad_request` JSON envelopes instead of plain-text `413`.
+- **Verification**:
+  - `bash -n scripts/smoke.sh` and `./scripts/smoke.sh --help` -> exit 0.
+  - Live `./scripts/smoke.sh` against `./backend/target/debug/hookrelay` + `hookrelay-postgres` -> exit 0 (`[smoke] PASS: All smoke checks succeeded!`), and backend logs confirmed zero `whsec_` or payload leaks.
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 24 unit tests passed, 2 in `tests/endpoints.rs`, 5 in `tests/events.rs`, 1 in `tests/healthz.rs`, 1 in `tests/secret_redaction.rs` (33 passed, 0 failed).
