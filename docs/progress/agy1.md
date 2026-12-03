@@ -211,3 +211,26 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 24 unit tests passed, 2 in `tests/endpoints.rs`, 5 in `tests/events.rs`, 1 in `tests/healthz.rs`, 1 in `tests/secret_redaction.rs` (33 passed, 0 failed).
+
+---
+
+## Task A6: Live Full-Stack Browser Walkthrough (`VITE_USE_MOCK=false`) & Backlog Polish
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — sequenced `main` pull, live full-stack browser walkthrough, backlog tracing/edge-case tests, and verification.
+  - `verification-before-completion` — walked the real React UI in headless Firefox (`VITE_USE_MOCK=false`) against the live Rust backend, Postgres 16, and `tools/receiver/` (`:9000`) with zero console errors, zero Zod contract drift, and zero unexpected HTTP 4xx/5xx responses.
+  - `test-driven-development` — added Postgres integration test `snippet_truncation_and_timeout_persist_within_db_constraints` covering 4 KB -> 2048-byte snippet truncation and 1000 ms timeout persistence.
+- **Dependencies added (`cargo add`)**: None.
+- **Findings**:
+  - Zero contract mismatches or backend/frontend bugs observed across `/healthz`, `POST /v1/endpoints`, one-time `whsec_` secret reveal/dismissal, `GET /v1/endpoints`, `POST /v1/events` fan-out (`200` + `503`), `GET /v1/deliveries` state filtering, `GET /v1/deliveries/{id}/attempts` diagnostics, and `GET /v1/events` `delivery_counts` + jump-to-deliveries filter.
+- **Backlog completed**:
+  - Configured explicit `LatencyUnit::Millis` on `DefaultOnResponse` in `backend/src/lib.rs` for response-time logging consistency.
+  - Added `snippet_truncation_and_timeout_persist_within_db_constraints` in `backend/tests/events.rs` verifying Postgres 2048-byte `response_snippet` check constraint and end-to-end `timeout` classification.
+- **Assumptions**:
+  - Used headless Firefox WebDriver BiDi (`firefox --headless --remote-debugging-port=9223`) with a temporary Node.js BiDi driver in the scratch directory so `frontend/` files and dependencies remained completely untouched.
+- **Verification**:
+  - Live stack (`backend` `:8080` + `hookrelay-receiver` `:9000` + Vite `VITE_USE_MOCK=false` `:5173` + headless Firefox) -> `[browser] PASS: Full live UI walkthrough succeeded with 0 console errors and 0 API errors!`.
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 24 unit tests passed, 2 in `tests/endpoints.rs`, 6 in `tests/events.rs`, 1 in `tests/healthz.rs`, 1 in `tests/secret_redaction.rs` (34 passed, 0 failed).

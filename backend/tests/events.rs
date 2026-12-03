@@ -220,6 +220,29 @@ async fn start_mock_receiver(
                     },
                 ),
             )
+            .route(
+                "/large-body",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/large-body", &headers, &body);
+                        (StatusCode::OK, "Z".repeat(4096))
+                    },
+                ),
+            )
+            .route(
+                "/slow",
+                post(
+                    |AxumState(s): AxumState<MockReceiverState>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        record_request(&s, "/slow", &headers, &body);
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        (StatusCode::OK, "too-late")
+                    },
+                ),
+            )
             .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -861,6 +884,88 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
         assert_eq!(json["error"]["code"], "validation_error");
     }
 
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
+    let (base, db, server) = setup_test_server().await;
+    let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
+    let client = Client::new();
+
+    // Endpoint returning a 4 KB response body (must be truncated to <= 2048 bytes in Postgres).
+    let ep_large =
+        register_endpoint(&client, &base, &format!("{mock_base}/large-body"), vec![]).await;
+
+    // Endpoint with 1000 ms timeout pointing at a 1200 ms slow route (must classify as timeout).
+    let slow_resp = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({
+            "url": format!("{mock_base}/slow"),
+            "timeout_ms": 1000
+        }))
+        .send()
+        .await
+        .expect("create slow endpoint");
+    assert_eq!(slow_resp.status(), StatusCode::CREATED);
+    let slow_ep: Value = slow_resp.json().await.unwrap();
+    let ep_slow = Uuid::parse_str(slow_ep["id"].as_str().unwrap()).unwrap();
+
+    let evt_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({
+            "type": "edge.case",
+            "data": { "check": "snippet_and_timeout" }
+        }))
+        .send()
+        .await
+        .expect("dispatch edge case event");
+    assert_eq!(evt_resp.status(), StatusCode::CREATED);
+    let evt_body: Value = evt_resp.json().await.unwrap();
+    let event_id = evt_body["event"]["id"].as_str().unwrap();
+
+    // Verify large-body delivery attempt snippet is capped at 2048 bytes.
+    let large_del: Value = client
+        .get(format!(
+            "{base}/v1/deliveries?event_id={event_id}&endpoint_id={ep_large}&state=succeeded"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let large_del_id = large_del["data"][0]["id"].as_str().unwrap();
+    let large_attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{large_del_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snippet = large_attempts["data"][0]["response_snippet"]
+        .as_str()
+        .unwrap();
+    assert_eq!(snippet.len(), 2048);
+
+    // Verify slow delivery persisted as failed with error_class = timeout and null http_status.
+    let slow_del: Value = client
+        .get(format!(
+            "{base}/v1/deliveries?event_id={event_id}&endpoint_id={ep_slow}&state=failed"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slow_del["data"].as_array().unwrap().len(), 1);
+    assert_eq!(slow_del["data"][0]["last_error_class"], "timeout");
+    assert_eq!(slow_del["data"][0]["last_http_status"], Value::Null);
+
+    mock_server.abort();
     server.abort();
     db.cleanup().await;
 }

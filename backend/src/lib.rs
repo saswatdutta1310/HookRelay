@@ -8,6 +8,7 @@ use axum::Router;
 use axum::http::{HeaderName, Method, Request};
 use reqwest::redirect::Policy;
 use sqlx::PgPool;
+use tower_http::LatencyUnit;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -50,7 +51,11 @@ pub fn build_app(state: AppState) -> Router {
                 request_id = %request_id,
             )
         })
-        .on_response(DefaultOnResponse::new().level(Level::INFO));
+        .on_response(
+            DefaultOnResponse::new()
+                .level(Level::INFO)
+                .latency_unit(LatencyUnit::Millis),
+        );
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
