@@ -1,9 +1,12 @@
+use std::path::Path;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use reqwest::Client;
+use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use uuid::Uuid;
 
 use hookrelay::{AppState, build_app};
 
@@ -112,4 +115,148 @@ async fn healthz_and_migrations_work() {
         serde_json::json!({ "status": "ok", "redis": "down" })
     );
     down_server.abort();
+}
+
+#[tokio::test]
+async fn migration_0005_upgrades_existing_m1_data_and_migrates_failed_to_dead() {
+    let database_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string());
+    let schema = format!("test_m1_upgrade_{}", Uuid::new_v4().simple());
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&database_url)
+        .await
+        .expect("connect admin pool");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin_pool)
+        .await
+        .expect("create schema");
+
+    let schema_clone = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(Duration::from_secs(5))
+        .after_connect(move |conn, _meta| {
+            let s = schema_clone.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(&s)
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect schema pool");
+
+    // Apply ONLY M1 migrations (0001..0004) first.
+    let m1_files = [
+        include_str!("../migrations/0001_create_endpoints.sql"),
+        include_str!("../migrations/0002_create_events.sql"),
+        include_str!("../migrations/0003_create_deliveries.sql"),
+        include_str!("../migrations/0004_create_delivery_attempts.sql"),
+    ];
+    for sql in m1_files {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("apply M1 SQL");
+    }
+
+    // Seed M1 rows including both 'failed' and 'succeeded' deliveries.
+    let ep_id = Uuid::new_v4();
+    let ev_id = Uuid::new_v4();
+    let del_failed_id = Uuid::new_v4();
+    let del_ok_id = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO endpoints (id, url) VALUES ($1, 'https://example.com/hook')")
+        .bind(ep_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, type, payload) VALUES ($1, 'order.created', '{\"id\":1}'::jsonb)",
+    )
+    .bind(ev_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, last_error_class) \
+         VALUES ($1, $2, $3, 'failed', 1, 'http_5xx'), ($4, $2, $3, 'succeeded', 1, 'none')",
+    )
+    .bind(del_failed_id)
+    .bind(ev_id)
+    .bind(ep_id)
+    .bind(del_ok_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class) \
+         VALUES ($1, $2, 1, now(), 50, 503, 'http_5xx')",
+    )
+    .bind(att_id)
+    .bind(del_failed_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Now apply M2 migration 0005 on top of the M1 database.
+    let m2_sql = include_str!("../migrations/0005_milestone_2.sql");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(m2_sql))
+        .execute(&pool)
+        .await
+        .expect("apply M2 migration 0005 on M1 data");
+
+    // Also verify standard SQLx Migrator parses all 5 migrations cleanly.
+    let migrator = Migrator::new(Path::new("./migrations"))
+        .await
+        .expect("load migrations dir");
+    assert_eq!(migrator.migrations.len(), 5);
+
+    let failed_state: String = sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+        .bind(del_failed_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let failed_max_attempts: i32 =
+        sqlx::query_scalar("SELECT max_attempts FROM deliveries WHERE id = $1")
+            .bind(del_failed_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let ok_state: String = sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+        .bind(del_ok_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(failed_state, "dead");
+    assert_eq!(failed_max_attempts, 8);
+    assert_eq!(ok_state, "succeeded");
+
+    // Verify 'failed' is no longer accepted by the updated CHECK constraint.
+    let invalid_state_insert = sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, last_error_class) \
+         VALUES ($1, $2, $3, 'failed', 0, NULL)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&pool)
+    .await;
+    assert!(invalid_state_insert.is_err());
+
+    pool.close().await;
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE"
+    )))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
 }

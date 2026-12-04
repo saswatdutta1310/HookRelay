@@ -154,3 +154,25 @@
   - Mock lifecycle & idempotency/replay verification (Vite SSR against `src/api/client.ts` + `src/api/mock.ts`) -> passed (`202` new -> `pending` -> `delivering` -> `retrying` with future `next_attempt_at` -> `succeeded`; `fail` to `dead`; `409 invalid_state`; `replayDelivery` & `bulkReplayDeliveries`; `200` idempotent replay, `409 idempotency_conflict`, `422 validation_error`).
   - HTTP client verification (`VITE_USE_MOCK=false` with stubbed `fetch`) -> passed (`202` + `Idempotency-Key`, `200` + `Idempotent-Replayed: true`, `409 idempotency_conflict`, `/v1/stats`, `/v1/deliveries/{id}/replay`, `/v1/deliveries/replay`).
   - `App.tsx` SSR load check -> passed (`App loaded: function`).
+
+## Task D2: Event Composer Idempotency-Key, "Send twice" Demo, Plain-Language 409, and Live Delivery Polling
+- **Status**: Completed
+- **Skills used**: `react-patterns`, `typescript-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/api/validation.ts](file:///home/dutta/hookrelay/frontend/src/api/validation.ts): added `MAX_IDEMPOTENCY_KEY_LENGTH` (`255`) and `validateIdempotencyKeyValue` (optional printable ASCII validation matching `backend/src/services/events.rs`).
+  - Updated [frontend/src/components/SendEventForm.tsx](file:///home/dutta/hookrelay/frontend/src/components/SendEventForm.tsx):
+    - Kept optional `Idempotency-Key` input with `Generate` and `Clear` actions and inline ASCII/length validation.
+    - Added a `"Send twice"` demo button (`handleSendTwice`) that sends the event twice sequentially using the current or auto-generated `Idempotency-Key` and summarizes `#1 HTTP 202 -> #2 HTTP 200`.
+    - Upgraded the `Idempotent-Replayed: true` indicator to a prominent `"Duplicate request: original returned"` badge alongside `HTTP 200` and `Idempotent-Replayed: true`.
+    - Added a plain-language `HTTP 409` (`idempotency_conflict`) explanation banner explaining why the request was rejected and offering one-click `Generate new key` / `Clear key` recovery buttons.
+    - Added live `1500 ms` polling (`apiClient.listDeliveries({ event_id, limit: 200 })`) whenever any returned delivery is `pending`, `delivering`, or `retrying`, stopping automatically once all deliveries settle (`succeeded` or `dead`), and displaying attempt counts and retry timestamps live.
+  - Updated [frontend/src/components/RightInspectorPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/RightInspectorPanel.tsx) and [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx): wired `onDeliveriesUpdated` (`handleEventDeliveriesUpdated`) and `countDeliveryStates` so the main deliveries list, event `delivery_counts`, and sidebar stats stay synced during live polling.
+- **Assumptions**:
+  - Clicking `"Send twice"` when `Idempotency-Key` is blank automatically generates a key and writes it into the input field so the duplicate-protection flow works in one click and remains inspectable/repeatable.
+  - Live polling in `SendEventForm` uses `1500 ms` (within the 1–2s requirement) while any delivery for the displayed event is `pending`, `delivering`, or `retrying`.
+- **Quality gates & verification**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+  - Vite SSR render + mock lifecycle/idempotency verification -> passed (`SendEventForm` static render with `Idempotency-Key`/`Generate`/`Send twice`, `202` pending -> `200` `Idempotent-Replayed: true`, `409 idempotency_conflict`, and settled `succeeded`/`dead` states after mock worker cycle).
