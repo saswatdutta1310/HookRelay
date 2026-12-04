@@ -1,8 +1,8 @@
-import { Activity, Database, Plus, Radio, Send, Webhook } from 'lucide-react';
+import { Activity, Database, Plus, Radio, Send, Skull, Webhook } from 'lucide-react';
 import type { Endpoint, StatsResponse } from '../api/types';
 import { EndpointStatusBadge } from './StatusBadge';
 
-export type NavSection = 'deliveries' | 'events' | 'endpoints';
+export type NavSection = 'deliveries' | 'dead-letters' | 'events' | 'endpoints';
 
 interface LeftNavPanelProps {
   activeSection: NavSection;
@@ -16,6 +16,7 @@ interface LeftNavPanelProps {
   endpoints: Endpoint[];
   counts: {
     deliveries: number;
+    'dead-letters': number;
     events: number;
     endpoints: number;
   };
@@ -29,6 +30,7 @@ const NAV_ITEMS: Array<{
   icon: typeof Activity;
 }> = [
   { id: 'deliveries', label: 'Deliveries', icon: Activity },
+  { id: 'dead-letters', label: 'Dead letters', icon: Skull },
   { id: 'events', label: 'Events', icon: Send },
   { id: 'endpoints', label: 'Endpoints', icon: Webhook },
 ];
@@ -215,7 +217,9 @@ export function LeftNavPanel({
                 type="button"
                 onClick={() => {
                   onSelectEndpointFilter(isSelected ? null : ep.id);
-                  onSelectSection('deliveries');
+                  if (activeSection !== 'deliveries' && activeSection !== 'dead-letters') {
+                    onSelectSection('deliveries');
+                  }
                 }}
                 className={
                   isSelected

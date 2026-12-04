@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
@@ -369,15 +369,6 @@ pub async fn create_event(
     })?;
     let validated = validate_create_event(&req)?;
 
-    if let Some(key) = idempotency_key.as_deref()
-        && let Some(existing) = lookup_idempotent_event(pool, key, &request_hash).await?
-    {
-        return Ok(CreateEventOutcome {
-            response: existing,
-            replayed: true,
-        });
-    }
-
     let event_id = Uuid::new_v4();
     let mut tx = pool.begin().await?;
 
@@ -456,16 +447,18 @@ pub async fn create_event(
         .fetch_all(&mut *tx)
         .await?;
 
-        matched
+        let mut url_by_endpoint: HashMap<Uuid, String> =
+            matched.into_iter().map(|ep| (ep.id, ep.url)).collect();
+
+        inserted
             .into_iter()
-            .zip(inserted)
-            .map(|(ep, ins)| {
-                debug_assert_eq!(ep.id, ins.endpoint_id);
+            .map(|ins| {
+                let endpoint_url = url_by_endpoint.remove(&ins.endpoint_id).unwrap_or_default();
                 DeliveryResponse {
                     id: ins.id,
                     event_id: event.id,
-                    endpoint_id: ep.id,
-                    endpoint_url: ep.url,
+                    endpoint_id: ins.endpoint_id,
+                    endpoint_url,
                     state: "pending".to_string(),
                     attempt_count: 0,
                     max_attempts: DEFAULT_MAX_ATTEMPTS,

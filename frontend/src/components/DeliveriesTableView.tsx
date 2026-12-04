@@ -1,4 +1,5 @@
-import { ChevronRight, FilterX, Inbox, Loader2, RotateCcw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ChevronRight, FilterX, Inbox, Loader2, RotateCcw, Skull } from 'lucide-react';
 import type {
   Delivery,
   DeliveryState,
@@ -6,7 +7,7 @@ import type {
   EventListItem,
   StatsResponse,
 } from '../api/types';
-import { formatTimestamp } from '../utils/format';
+import { formatCountdown, formatTimestamp } from '../utils/format';
 import { DeliveryStateBadge, ErrorClassBadge } from './StatusBadge';
 
 const STATE_OPTIONS: Array<DeliveryState | 'all'> = [
@@ -28,6 +29,8 @@ interface DeliveriesTableViewProps {
   loadingMore: boolean;
   replayingId: string | null;
   bulkReplaying: boolean;
+  preparingBulkReplay?: boolean;
+  deadLettersMode?: boolean;
   stateFilter: DeliveryState | 'all';
   endpointFilter: string | null;
   eventFilter: string | null;
@@ -38,7 +41,7 @@ interface DeliveriesTableViewProps {
   onClearAllFilters: () => void;
   onSelectDelivery: (delivery: Delivery) => void;
   onReplayDelivery: (deliveryId: string) => void;
-  onBulkReplayDead: () => void;
+  onRequestBulkReplayDead: () => void;
   onLoadMore: () => void;
 }
 
@@ -57,6 +60,8 @@ export function DeliveriesTableView({
   loadingMore,
   replayingId,
   bulkReplaying,
+  preparingBulkReplay = false,
+  deadLettersMode = false,
   stateFilter,
   endpointFilter,
   eventFilter,
@@ -67,49 +72,91 @@ export function DeliveriesTableView({
   onClearAllFilters,
   onSelectDelivery,
   onReplayDelivery,
-  onBulkReplayDead,
+  onRequestBulkReplayDead,
   onLoadMore,
 }: DeliveriesTableViewProps) {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const hasCountdownRows = deliveries.some(
+    (d) =>
+      (d.state === 'retrying' || d.state === 'pending') &&
+      d.next_attempt_at !== null,
+  );
+
+  useEffect(() => {
+    if (!hasCountdownRows) return;
+    const syncId = window.setTimeout(() => setNowMs(Date.now()), 0);
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearTimeout(syncId);
+      window.clearInterval(intervalId);
+    };
+  }, [hasCountdownRows, deliveries]);
+
   const eventsById = new Map(events.map((ev) => [ev.id, ev]));
-  const hasActiveFilters =
-    stateFilter !== 'all' || endpointFilter !== null || eventFilter !== null;
+  const selectedEndpoint = endpointFilter
+    ? endpoints.find((ep) => ep.id === endpointFilter)
+    : undefined;
+  const hasActiveFilters = deadLettersMode
+    ? endpointFilter !== null || eventFilter !== null
+    : stateFilter !== 'all' || endpointFilter !== null || eventFilter !== null;
   const eventFilterKnown = eventFilter ? eventsById.has(eventFilter) : true;
-  const deadCount = stats?.deliveries.dead ?? deliveries.filter((d) => d.state === 'dead').length;
+
+  // When deadLettersMode is active and no pagination cursor remains, deliveries.length is exact;
+  // otherwise use global dead count when unfiltered or show the button whenever endpointFilter or deadCount > 0.
+  const loadedDeadCount = deliveries.filter((d) => d.state === 'dead').length;
+  const globalDeadCount = stats?.deliveries.dead ?? loadedDeadCount;
+  const canShowReplayAllDead = endpointFilter
+    ? !deadLettersMode || loadedDeadCount > 0 || nextCursor !== null
+    : globalDeadCount > 0 || loadedDeadCount > 0;
+  const bulkButtonBusy = bulkReplaying || preparingBulkReplay;
 
   return (
     <div className="flex flex-col">
       <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-5 py-2.5">
-        <div
-          role="group"
-          aria-label="Filter deliveries by state"
-          className="inline-flex flex-wrap rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-0.5 text-xs"
-        >
-          {STATE_OPTIONS.map((state) => {
-            const active = stateFilter === state;
-            const count =
-              stats && state !== 'all' ? stats.deliveries[state] : undefined;
-            return (
-              <button
-                key={state}
-                type="button"
-                aria-pressed={active}
-                onClick={() => onChangeStateFilter(state)}
-                className={
-                  active
-                    ? 'inline-flex items-center gap-1 rounded-md bg-[var(--hr-accent-soft)] px-2.5 py-1 font-medium text-[var(--hr-accent-text)]'
-                    : 'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]'
-                }
-              >
-                <span>{state}</span>
-                {count !== undefined && (
-                  <span className="font-mono text-[10px] tabular-nums opacity-75">
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+        {deadLettersMode ? (
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 dark:text-rose-300">
+            <Skull className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Dead letters (state=dead)</span>
+            <span className="font-mono text-[10px] tabular-nums opacity-80">
+              {stats ? stats.deliveries.dead : loadedDeadCount}
+            </span>
+          </div>
+        ) : (
+          <div
+            role="group"
+            aria-label="Filter deliveries by state"
+            className="inline-flex flex-wrap rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-0.5 text-xs"
+          >
+            {STATE_OPTIONS.map((state) => {
+              const active = stateFilter === state;
+              const count =
+                stats && state !== 'all' ? stats.deliveries[state] : undefined;
+              return (
+                <button
+                  key={state}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChangeStateFilter(state)}
+                  className={
+                    active
+                      ? 'inline-flex items-center gap-1 rounded-md bg-[var(--hr-accent-soft)] px-2.5 py-1 font-medium text-[var(--hr-accent-text)]'
+                      : 'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]'
+                  }
+                >
+                  <span>{state}</span>
+                  {count !== undefined && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-75">
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex items-center gap-1.5 text-xs">
           <label htmlFor="delivery-filter-endpoint" className="text-[var(--hr-text-subtle)]">
@@ -153,19 +200,29 @@ export function DeliveriesTableView({
         </div>
 
         <div className="ml-auto flex items-center gap-2">
-          {deadCount > 0 && (
+          {canShowReplayAllDead && (
             <button
               type="button"
-              onClick={onBulkReplayDead}
-              disabled={bulkReplaying}
+              onClick={onRequestBulkReplayDead}
+              disabled={bulkButtonBusy}
+              title={
+                selectedEndpoint
+                  ? `Replay all dead deliveries for ${selectedEndpoint.url}`
+                  : 'Replay all dead deliveries'
+              }
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
             >
-              {bulkReplaying ? (
+              {bulkButtonBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              Replay Dead ({deadCount})
+              Replay all dead
+              {endpointFilter && nextCursor === null && loadedDeadCount > 0
+                ? ` (${loadedDeadCount})`
+                : !endpointFilter && globalDeadCount > 0
+                  ? ` (${globalDeadCount})`
+                  : ''}
             </button>
           )}
 
@@ -194,15 +251,21 @@ export function DeliveriesTableView({
       ) : deliveries.length === 0 ? (
         <div className="flex min-h-56 flex-col items-center justify-center px-6 py-12 text-center">
           <div className="flex h-11 w-11 items-center justify-center rounded-full border border-[var(--hr-border)] bg-[var(--hr-panel)] text-[var(--hr-text-subtle)]">
-            <Inbox className="h-5 w-5" aria-hidden="true" />
+            {deadLettersMode ? (
+              <Skull className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <Inbox className="h-5 w-5" aria-hidden="true" />
+            )}
           </div>
           <h2 className="mt-3 text-sm font-semibold text-[var(--hr-text)]">
-            No deliveries found
+            {deadLettersMode ? 'No dead-lettered deliveries' : 'No deliveries found'}
           </h2>
           <p className="mt-1 max-w-sm text-xs text-[var(--hr-text-subtle)]">
             {hasActiveFilters
-              ? 'No deliveries match the selected state, endpoint, or event filter.'
-              : 'Send an event to active endpoints to queue asynchronous deliveries.'}
+              ? 'No deliveries match the selected filters.'
+              : deadLettersMode
+                ? 'Deliveries only enter dead letters after exhausting all retry attempts.'
+                : 'Send an event to active endpoints to queue asynchronous deliveries.'}
           </p>
           {hasActiveFilters && (
             <button
@@ -217,7 +280,10 @@ export function DeliveriesTableView({
       ) : (
         <div className="p-4">
           <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)]">
-            <table aria-label="Deliveries" className="w-full min-w-[52rem] border-collapse text-left text-xs">
+            <table
+              aria-label={deadLettersMode ? 'Dead letters' : 'Deliveries'}
+              className="w-full min-w-[52rem] border-collapse text-left text-xs"
+            >
               <thead>
                 <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
                   <th scope="col" className="px-3.5 py-2.5">
@@ -254,6 +320,9 @@ export function DeliveriesTableView({
                   const isSelected = selectedDeliveryId === delivery.id;
                   const linkedEvent = eventsById.get(delivery.event_id);
                   const isReplaying = replayingId === delivery.id;
+                  const showCountdown =
+                    (delivery.state === 'retrying' || delivery.state === 'pending') &&
+                    delivery.next_attempt_at !== null;
                   return (
                     <tr
                       key={delivery.id}
@@ -306,14 +375,22 @@ export function DeliveriesTableView({
                           ? `${delivery.last_duration_ms}ms`
                           : '—'}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
-                        {delivery.next_attempt_at ? (
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
+                        {showCountdown && delivery.next_attempt_at ? (
                           <time
                             dateTime={delivery.next_attempt_at}
-                            title={`Next attempt: ${delivery.next_attempt_at}`}
+                            title={`Next attempt at ${delivery.next_attempt_at}`}
+                            className={
+                              delivery.state === 'retrying'
+                                ? 'font-medium text-amber-700 dark:text-amber-300'
+                                : 'text-[var(--hr-text-muted)]'
+                            }
                           >
-                            next {formatTimestamp(delivery.next_attempt_at)}
+                            {delivery.state === 'retrying' ? 'retry ' : 'next '}
+                            {formatCountdown(delivery.next_attempt_at, nowMs)}
                           </time>
+                        ) : delivery.state === 'delivering' ? (
+                          <span className="text-sky-700 dark:text-sky-300">in flight…</span>
                         ) : (
                           <time
                             dateTime={delivery.updated_at}
@@ -358,7 +435,7 @@ export function DeliveriesTableView({
           </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--hr-text-subtle)]">
-            <span className="font-mono">
+            <span className="font-mono tabular-nums">
               Showing {deliveries.length} {deliveries.length === 1 ? 'delivery' : 'deliveries'}
               {nextCursor ? ' · more available' : ' · end of list'}
             </span>

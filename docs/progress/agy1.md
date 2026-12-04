@@ -298,3 +298,21 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 17 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (53 passed, 0 failed).
+
+---
+
+## Task C3: Async `POST /v1/events`, Race-Safe `Idempotency-Key`, & M2 `GET` Shapes (`services/events.rs`)
+
+- **Status**: Complete
+- **Skills used**:
+  - `postgres-best-practices` — eliminated the pre-transaction check-then-insert lookup in `events::create_event` so `Idempotency-Key` relies strictly on atomic `INSERT INTO events ... ON CONFLICT ... DO NOTHING RETURNING ...` followed by `lookup_idempotent_event` on conflict, and mapped `INSERT ... RETURNING` deliveries by `endpoint_id` instead of positional `zip`.
+  - `api-security-best-practices` — verified canonical SHA-256 `request_hash` (`canonical_request_hash`), `Idempotency-Key` printable-ASCII validation (`1..=255`), `409 idempotency_conflict` on payload or `type` mismatch, and no secret/payload leaks.
+  - `rust-testing` & `verification-before-completion` — added `idempotency_replay_conflict_empty_deliveries_and_best_effort_redis` alongside `fifty_concurrent_identical_idempotency_requests_create_exactly_one_event` in `tests/milestone2.rs` and verified all Rust quality gates.
+- **Dependencies added (`cargo add`)**: None (reused `sha2`, `hex`, `sqlx`, `serde_json`, `uuid`).
+- **Assumptions**:
+  - Idempotent replay returns the persisted `EventResponse` and `DeliveryResponse` rows for that `event_id` via `lookup_idempotent_event` (since `0005_milestone_2.sql` stores `events.request_hash` rather than a serialized response column), returning `200 OK` + `Idempotent-Replayed: true`.
+  - When `POST /v1/events` produces `deliveries: []` (no matching active endpoints), the best-effort `RedisBus::publish_wake()` call is skipped.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 18 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (54 passed, 0 failed).
