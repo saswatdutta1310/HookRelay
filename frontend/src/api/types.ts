@@ -22,13 +22,21 @@ export const EndpointStatusSchema = z.enum([
 ]);
 export type EndpointStatus = z.infer<typeof EndpointStatusSchema>;
 
-export const DeliveryStateSchema = z.enum(['succeeded', 'failed']);
+export const DeliveryStateSchema = z.enum([
+  'pending',
+  'delivering',
+  'retrying',
+  'succeeded',
+  'dead',
+]);
 export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 
 export const ApiErrorCodeSchema = z.enum([
   'validation_error',
   'bad_request',
   'not_found',
+  'idempotency_conflict',
+  'invalid_state',
   'internal',
 ]);
 export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
@@ -50,6 +58,7 @@ export type ApiErrorBody = z.infer<typeof ApiErrorBodySchema>;
 
 export const HealthzResponseSchema = z.object({
   status: z.literal('ok'),
+  redis: z.enum(['up', 'down']),
 });
 export type HealthzResponse = z.infer<typeof HealthzResponseSchema>;
 
@@ -86,8 +95,11 @@ export const EventSchema = z.object({
 export type Event = z.infer<typeof EventSchema>;
 
 export const DeliveryCountsSchema = z.object({
+  pending: z.number().int().nonnegative(),
+  delivering: z.number().int().nonnegative(),
+  retrying: z.number().int().nonnegative(),
   succeeded: z.number().int().nonnegative(),
-  failed: z.number().int().nonnegative(),
+  dead: z.number().int().nonnegative(),
 });
 export type DeliveryCounts = z.infer<typeof DeliveryCountsSchema>;
 
@@ -109,9 +121,11 @@ export const DeliverySchema = z.object({
   endpoint_url: z.url(),
   state: DeliveryStateSchema,
   attempt_count: z.number().int().nonnegative(),
+  max_attempts: z.number().int().positive(),
+  next_attempt_at: z.iso.datetime({ offset: true }).nullable(),
   last_http_status: z.number().int().nullable(),
-  last_error_class: ErrorClassSchema,
-  last_duration_ms: z.number().int().nonnegative(),
+  last_error_class: ErrorClassSchema.nullable(),
+  last_duration_ms: z.number().int().nonnegative().nullable(),
   created_at: z.iso.datetime({ offset: true }),
   updated_at: z.iso.datetime({ offset: true }),
 });
@@ -123,6 +137,11 @@ export const CreateEventResponseSchema = z.object({
 });
 export type CreateEventResponse = z.infer<typeof CreateEventResponseSchema>;
 
+export interface CreateEventResult {
+  response: CreateEventResponse;
+  replayed: boolean;
+}
+
 export const AttemptSchema = z.object({
   id: z.uuid(),
   delivery_id: z.uuid(),
@@ -132,8 +151,26 @@ export const AttemptSchema = z.object({
   http_status: z.number().int().nullable(),
   error_class: ErrorClassSchema,
   response_snippet: z.string().nullable(),
+  next_retry_at: z.iso.datetime({ offset: true }).nullable(),
 });
 export type Attempt = z.infer<typeof AttemptSchema>;
+
+export const StatsResponseSchema = z.object({
+  deliveries: DeliveryCountsSchema,
+  oldest_pending_age_secs: z.number().int().nonnegative().nullable(),
+});
+export type StatsResponse = z.infer<typeof StatsResponseSchema>;
+
+export interface BulkReplayRequest {
+  endpoint_id?: string;
+  event_id?: string;
+  created_since?: string;
+}
+
+export const BulkReplayResponseSchema = z.object({
+  replayed: z.number().int().nonnegative(),
+});
+export type BulkReplayResponse = z.infer<typeof BulkReplayResponseSchema>;
 
 export function paginatedResponseSchema<T extends z.ZodTypeAny>(itemSchema: T) {
   return z.object({

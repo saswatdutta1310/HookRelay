@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Clock, Info, Layers, Terminal, X } from 'lucide-react';
+import { Clock, Info, Layers, Loader2, RotateCcw, Terminal, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
   ERROR_CLASS_EXPLANATIONS,
   type Attempt,
   type CreateEndpointResponse,
-  type CreateEventResponse,
+  type CreateEventResult,
   type Delivery,
   type EventListItem,
 } from '../api/types';
@@ -30,11 +30,13 @@ interface RightInspectorPanelProps {
   target: InspectorTarget;
   events: EventListItem[];
   oneTimeSecret: EphemeralSecret | null;
+  replayingId: string | null;
   onCloseDrawer: () => void;
   onInspectDelivery: (delivery: Delivery) => void;
+  onReplayDelivery: (deliveryId: string) => void;
   onFilterDeliveriesByEvent: (eventId: string) => void;
   onEndpointCreated: (response: CreateEndpointResponse) => void;
-  onEventSent: (response: CreateEventResponse) => void;
+  onEventSent: (result: CreateEventResult) => void;
   onCancelComposer: () => void;
   onDismissSecret: () => void;
 }
@@ -43,8 +45,10 @@ export function RightInspectorPanel({
   target,
   events,
   oneTimeSecret,
+  replayingId,
   onCloseDrawer,
   onInspectDelivery,
+  onReplayDelivery,
   onFilterDeliveriesByEvent,
   onEndpointCreated,
   onEventSent,
@@ -63,6 +67,8 @@ export function RightInspectorPanel({
   }>({ eventId: null, data: [] });
 
   const deliveryId = target?.kind === 'delivery' ? target.item.id : null;
+  const deliveryAttemptCount = target?.kind === 'delivery' ? target.item.attempt_count : null;
+  const deliveryState = target?.kind === 'delivery' ? target.item.state : null;
   const eventId = target?.kind === 'event' ? target.item.id : null;
 
   useEffect(() => {
@@ -89,7 +95,7 @@ export function RightInspectorPanel({
     return () => {
       cancelled = true;
     };
-  }, [deliveryId]);
+  }, [deliveryId, deliveryAttemptCount, deliveryState]);
 
   useEffect(() => {
     if (!eventId) return;
@@ -231,9 +237,26 @@ export function RightInspectorPanel({
             {target.kind === 'delivery' && (
               <>
                 <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <DeliveryStateBadge state={target.item.state} />
-                    <ErrorClassBadge errorClass={target.item.last_error_class} />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <DeliveryStateBadge state={target.item.state} />
+                      <ErrorClassBadge errorClass={target.item.last_error_class} />
+                    </div>
+                    {target.item.state === 'dead' && (
+                      <button
+                        type="button"
+                        onClick={() => onReplayDelivery(target.item.id)}
+                        disabled={replayingId === target.item.id}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:text-slate-950"
+                      >
+                        {replayingId === target.item.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        Replay Delivery
+                      </button>
+                    )}
                   </div>
                   <p className="mt-2 break-all font-mono text-xs font-medium text-[var(--hr-text)]">
                     {target.item.endpoint_url}
@@ -252,7 +275,9 @@ export function RightInspectorPanel({
                     Latest Diagnosis
                   </div>
                   <p className="mt-1 text-xs leading-relaxed text-[var(--hr-text-muted)]">
-                    {ERROR_CLASS_EXPLANATIONS[target.item.last_error_class]}
+                    {target.item.last_error_class
+                      ? ERROR_CLASS_EXPLANATIONS[target.item.last_error_class]
+                      : 'Queued for asynchronous worker delivery.'}
                   </p>
                 </div>
 
@@ -266,13 +291,15 @@ export function RightInspectorPanel({
                   <div>
                     <dt className="text-[var(--hr-text-subtle)]">Duration</dt>
                     <dd className="mt-0.5 font-mono font-medium text-[var(--hr-text)]">
-                      {target.item.last_duration_ms} ms
+                      {target.item.last_duration_ms !== null
+                        ? `${target.item.last_duration_ms} ms`
+                        : '—'}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-[var(--hr-text-subtle)]">Attempts</dt>
-                    <dd className="mt-0.5 font-mono font-medium text-[var(--hr-text)]">
-                      {target.item.attempt_count}
+                    <dd className="mt-0.5 font-mono font-medium tabular-nums text-[var(--hr-text)]">
+                      {target.item.attempt_count} / {target.item.max_attempts}
                     </dd>
                   </div>
                   <div>
@@ -290,6 +317,14 @@ export function RightInspectorPanel({
                       </button>
                     </dd>
                   </div>
+                  {target.item.next_attempt_at && (
+                    <div className="col-span-2">
+                      <dt className="text-[var(--hr-text-subtle)]">Next Attempt At</dt>
+                      <dd className="mt-0.5 font-mono text-[11px] font-medium text-[var(--hr-text)]">
+                        {formatIso(target.item.next_attempt_at)}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
 
                 <div>
@@ -345,6 +380,15 @@ export function RightInspectorPanel({
                             </time>
                           </p>
 
+                          {attempt.next_retry_at && (
+                            <p className="mt-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                              Next retry:{' '}
+                              <time dateTime={attempt.next_retry_at}>
+                                {formatIso(attempt.next_retry_at)}
+                              </time>
+                            </p>
+                          )}
+
                           <div className="mt-2.5">
                             <div className="flex items-center gap-1 text-[11px] font-medium text-[var(--hr-text-subtle)]">
                               <Terminal className="h-3 w-3" aria-hidden="true" />
@@ -395,7 +439,10 @@ export function RightInspectorPanel({
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
                       Fan-Out ({target.item.delivery_counts.succeeded} ok ·{' '}
-                      {target.item.delivery_counts.failed} failed)
+                      {target.item.delivery_counts.pending +
+                        target.item.delivery_counts.delivering +
+                        target.item.delivery_counts.retrying}{' '}
+                      active · {target.item.delivery_counts.dead} dead)
                     </h2>
                     <button
                       type="button"
@@ -423,7 +470,9 @@ export function RightInspectorPanel({
                           <div className="flex items-center justify-between gap-2">
                             <DeliveryStateBadge state={del.state} />
                             <span className="font-mono text-[11px] text-[var(--hr-text-subtle)]">
-                              {del.last_duration_ms} ms
+                              {del.last_duration_ms !== null
+                                ? `${del.last_duration_ms} ms`
+                                : 'queued'}
                             </span>
                           </div>
                           <p className="mt-1 truncate font-mono text-[11px] text-[var(--hr-text)]">

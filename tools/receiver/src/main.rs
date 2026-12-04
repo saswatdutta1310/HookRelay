@@ -7,14 +7,16 @@ use axum::{Json, Router};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tower_http::cors::CorsLayer;
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9000";
 const MAX_RECORDED_REQUESTS: usize = 50;
 const MAX_SLOW_MS: u64 = 120_000;
+const MAX_CHAOS_LATENCY_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Serialize)]
 struct RecordedRequest {
@@ -33,14 +35,61 @@ struct ReceivedResponse {
     data: Vec<RecordedRequest>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct ReceiverConfig {
+    failure_rate: f64,
+    fail_status: u16,
+    latency_ms: u64,
+}
+
+impl Default for ReceiverConfig {
+    fn default() -> Self {
+        Self {
+            failure_rate: 0.0,
+            fail_status: 500,
+            latency_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NamedRecordedRequest {
+    received_at: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+    responded_with: u16,
+}
+
+#[derive(Debug, Serialize)]
+struct NamedReceivedResponse {
+    count: usize,
+    data: Vec<NamedRecordedRequest>,
+}
+
+#[derive(Default)]
+struct NamedReceiverSlot {
+    config: ReceiverConfig,
+    received: VecDeque<NamedRecordedRequest>,
+}
+
 #[derive(Default)]
 struct AppState {
     recorded: Mutex<VecDeque<RecordedRequest>>,
+    named: Mutex<HashMap<String, NamedReceiverSlot>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FlakyQuery {
     p: Option<f64>,
+}
+
+fn is_valid_receiver_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -238,6 +287,226 @@ async fn handle_received(State(state): State<Arc<AppState>>) -> Json<ReceivedRes
     Json(ReceivedResponse { count, data })
 }
 
+async fn handle_named_receive(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !is_valid_receiver_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "receiver name must match ^[a-zA-Z0-9._-]{1,64}$" })),
+        )
+            .into_response();
+    }
+
+    let cfg = {
+        let guard = state
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(&name)
+            .map(|slot| slot.config.clone())
+            .unwrap_or_default()
+    };
+
+    if cfg.latency_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(cfg.latency_ms)).await;
+    }
+
+    let should_fail = cfg.failure_rate > 0.0
+        && (cfg.failure_rate >= 1.0 || rand::random::<f64>() < cfg.failure_rate);
+
+    let status = if should_fail {
+        StatusCode::from_u16(cfg.fail_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        StatusCode::OK
+    };
+
+    let received_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let headers_map = headers_to_map(&headers);
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let entry = NamedRecordedRequest {
+        received_at: received_at.clone(),
+        headers: headers_map,
+        body: body_text,
+        responded_with: status.as_u16(),
+    };
+
+    println!(
+        "[{}] [r/{}] {} {} -> {}\n  headers: {}\n  body: {}",
+        entry.received_at,
+        name,
+        method,
+        uri,
+        entry.responded_with,
+        serde_json::to_string(&entry.headers).unwrap_or_else(|_| "{}".to_owned()),
+        if entry.body.is_empty() {
+            "<empty>"
+        } else {
+            &entry.body
+        }
+    );
+
+    {
+        let mut guard = state
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = guard.entry(name.clone()).or_default();
+        slot.received.push_front(entry);
+        while slot.received.len() > MAX_RECORDED_REQUESTS {
+            slot.received.pop_back();
+        }
+    }
+
+    if status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
+        return status.into_response();
+    }
+
+    (
+        status,
+        Json(json!({
+            "receiver": name,
+            "status": status.as_u16(),
+            "failed": should_fail
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_get_named_config(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    if !is_valid_receiver_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "receiver name must match ^[a-zA-Z0-9._-]{1,64}$" })),
+        )
+            .into_response();
+    }
+
+    let cfg = {
+        let guard = state
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(&name)
+            .map(|slot| slot.config.clone())
+            .unwrap_or_default()
+    };
+
+    (StatusCode::OK, Json(cfg)).into_response()
+}
+
+async fn handle_put_named_config(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(cfg): Json<ReceiverConfig>,
+) -> Response {
+    if !is_valid_receiver_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "receiver name must match ^[a-zA-Z0-9._-]{1,64}$" })),
+        )
+            .into_response();
+    }
+
+    if !cfg.failure_rate.is_finite() || !(0.0..=1.0).contains(&cfg.failure_rate) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "failure_rate must be a finite number in 0.0..=1.0" })),
+        )
+            .into_response();
+    }
+
+    if !(100..=599).contains(&cfg.fail_status) || StatusCode::from_u16(cfg.fail_status).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "fail_status must be a valid HTTP status code in 100..=599" })),
+        )
+            .into_response();
+    }
+
+    if cfg.latency_ms > MAX_CHAOS_LATENCY_MS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("latency_ms must be <= {MAX_CHAOS_LATENCY_MS}") })),
+        )
+            .into_response();
+    }
+
+    let mut guard = state
+        .named
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = guard.entry(name).or_default();
+    slot.config = cfg.clone();
+
+    (StatusCode::OK, Json(cfg)).into_response()
+}
+
+async fn handle_get_named_received(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    if !is_valid_receiver_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "receiver name must match ^[a-zA-Z0-9._-]{1,64}$" })),
+        )
+            .into_response();
+    }
+
+    let data: Vec<NamedRecordedRequest> = {
+        let guard = state
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(&name)
+            .map(|slot| slot.received.iter().cloned().collect())
+            .unwrap_or_default()
+    };
+
+    let count = data.len();
+    (StatusCode::OK, Json(NamedReceivedResponse { count, data })).into_response()
+}
+
+async fn handle_delete_named_received(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    if !is_valid_receiver_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "receiver name must match ^[a-zA-Z0-9._-]{1,64}$" })),
+        )
+            .into_response();
+    }
+
+    {
+        let mut guard = state
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.get_mut(&name) {
+            slot.received.clear();
+        }
+    }
+
+    (StatusCode::OK, Json(json!({ "cleared": true }))).into_response()
+}
+
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ok", any(handle_ok))
@@ -245,6 +514,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/slow/{ms}", any(handle_slow))
         .route("/flaky", any(handle_flaky))
         .route("/received", get(handle_received))
+        .route("/r/{name}", any(handle_named_receive))
+        .route(
+            "/r/{name}/config",
+            get(handle_get_named_config).put(handle_put_named_config),
+        )
+        .route(
+            "/r/{name}/received",
+            get(handle_get_named_received).delete(handle_delete_named_received),
+        )
+        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -263,7 +542,9 @@ async fn main() {
     };
 
     println!("HookRelay test receiver listening on http://{bind_addr}");
-    println!("Routes: /ok | /status/{{code}} | /slow/{{ms}} | /flaky?p=0.5 | GET /received");
+    println!(
+        "Routes: /ok | /status/{{code}} | /slow/{{ms}} | /flaky?p=0.5 | GET /received | /r/{{name}} (+ /config, /received)"
+    );
 
     if let Err(err) = axum::serve(listener, app).await {
         eprintln!("server error: {err}");
@@ -471,5 +752,170 @@ mod tests {
         assert_eq!(json["data"].as_array().expect("array").len(), 50);
         assert_eq!(json["data"][0]["body"], "msg-54");
         assert_eq!(json["data"][49]["body"], "msg-5");
+    }
+
+    #[tokio::test]
+    async fn named_chaos_receiver_configures_records_clears_and_allows_cors() {
+        let app = build_router(Arc::new(AppState::default()));
+
+        // Default config
+        let default_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/chaos/config")
+                    .header("origin", "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_cfg.status(), StatusCode::OK);
+        assert_eq!(
+            default_cfg
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let cfg_json: Value =
+            serde_json::from_slice(&to_bytes(default_cfg.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            cfg_json,
+            json!({ "failure_rate": 0.0, "fail_status": 500, "latency_ms": 0 })
+        );
+
+        // Update config to 100% 503 with 30ms latency
+        let put_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/chaos/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"failure_rate":1.0,"fail_status":503,"latency_ms":30}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_cfg.status(), StatusCode::OK);
+
+        // Reject invalid config
+        let bad_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/chaos/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"failure_rate":1.5,"fail_status":500,"latency_ms":0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cfg.status(), StatusCode::BAD_REQUEST);
+
+        // Deliver to /r/chaos -> 503 after ~30ms
+        let start = Instant::now();
+        let fail_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/chaos")
+                    .header("webhook-id", "evt_chaos")
+                    .body(Body::from(r#"{"x":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(start.elapsed().as_millis() >= 25);
+
+        // Flip failure_rate back to 0.0 -> 200
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/chaos/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"failure_rate":0.0,"fail_status":503,"latency_ms":0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/chaos")
+                    .body(Body::from(r#"{"x":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        // Inspect /r/chaos/received
+        let rec_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/chaos/received")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec_res.status(), StatusCode::OK);
+        let rec_json: Value =
+            serde_json::from_slice(&to_bytes(rec_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(rec_json["count"], 2);
+        assert_eq!(rec_json["data"][0]["responded_with"], 200);
+        assert_eq!(rec_json["data"][0]["body"], r#"{"x":2}"#);
+        assert_eq!(rec_json["data"][1]["responded_with"], 503);
+        assert_eq!(rec_json["data"][1]["headers"]["webhook-id"], "evt_chaos");
+
+        // Clear /r/chaos/received
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/r/chaos/received")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        let after_del = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/chaos/received")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json: Value =
+            serde_json::from_slice(&to_bytes(after_del.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(after_json["count"], 0);
     }
 }

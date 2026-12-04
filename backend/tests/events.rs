@@ -11,8 +11,11 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use uuid::Uuid;
 
+use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::worker::{WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
 
 struct IsolatedDb {
@@ -42,7 +45,7 @@ impl IsolatedDb {
 
         let schema_clone = schema.clone();
         let pool = PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(10)
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(move |conn, _meta| {
                 let schema_name = schema_clone.clone();
@@ -89,21 +92,67 @@ impl IsolatedDb {
     }
 }
 
-async fn setup_test_server() -> (String, IsolatedDb, tokio::task::JoinHandle<()>) {
-    let db = IsolatedDb::new().await;
-    let state = AppState::new(db.pool.clone()).expect("build AppState");
-    let app = build_app(state);
+struct TestHarness {
+    base: String,
+    db: IsolatedDb,
+    server: tokio::task::JoinHandle<()>,
+    shutdown_tx: watch::Sender<bool>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
+impl TestHarness {
+    async fn start(with_worker: bool) -> Self {
+        let db = IsolatedDb::new().await;
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let state = AppState::with_redis_url(db.pool.clone(), &redis_url).expect("build AppState");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve app");
-    });
+        let worker = if with_worker {
+            let worker_cfg = WorkerConfig::new(
+                8,
+                Duration::from_millis(40),
+                60,
+                RetryPolicy::new(vec![60, 120], 300),
+            );
+            Some(tokio::spawn(run_worker(
+                db.pool.clone(),
+                state.http.clone(),
+                state.redis.clone(),
+                worker_cfg,
+                shutdown_rx,
+            )))
+        } else {
+            None
+        };
 
-    (format!("http://{addr}"), db, handle)
+        let app = build_app(state);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve app");
+        });
+
+        Self {
+            base: format!("http://{addr}"),
+            db,
+            server,
+            shutdown_tx,
+            worker,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(worker) = self.worker {
+            let _ = worker.await;
+        }
+        self.server.abort();
+        self.db.cleanup().await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +344,38 @@ async fn register_endpoint(client: &Client, base: &str, url: &str, event_types: 
     Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
 }
 
+async fn wait_for_event_deliveries(
+    client: &Client,
+    base: &str,
+    event_id: &str,
+    predicate: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp: Value = client
+            .get(format!("{base}/v1/deliveries?event_id={event_id}&limit=50"))
+            .send()
+            .await
+            .expect("list deliveries")
+            .json()
+            .await
+            .expect("json");
+        let items = resp["data"].as_array().cloned().unwrap_or_default();
+        if predicate(&items) {
+            return items;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for event deliveries: {items:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attempts() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(true).await;
+    let base = harness.base.clone();
     let (mock_base, received, mock_server) = start_mock_receiver(Duration::from_millis(150)).await;
     let client = Client::new();
 
@@ -326,7 +404,7 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
         register_endpoint(&client, &base, &format!("{mock_base}/hook-paused"), vec![]).await;
     sqlx::query("UPDATE endpoints SET status = 'paused' WHERE id = $1")
         .bind(ep_paused)
-        .execute(&db.pool)
+        .execute(&harness.db.pool)
         .await
         .expect("pause endpoint");
 
@@ -340,14 +418,8 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
         .send()
         .await
         .expect("post event");
-    let elapsed = start.elapsed();
 
-    assert_eq!(event_resp.status(), StatusCode::CREATED);
-    // Two 150ms deliveries run concurrently -> well below 300ms sequential time.
-    assert!(
-        elapsed < Duration::from_millis(280),
-        "expected concurrent delivery under 280ms, took {elapsed:?}"
-    );
+    assert_eq!(event_resp.status(), StatusCode::ACCEPTED);
 
     let body: Value = event_resp.json().await.expect("parse event response");
     assert_eq!(
@@ -371,8 +443,8 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
         json!({ "order_id": "ord_1", "amount": 1999 })
     );
 
-    let deliveries = body["deliveries"].as_array().expect("deliveries array");
-    assert_eq!(deliveries.len(), 2);
+    let queued_deliveries = body["deliveries"].as_array().expect("deliveries array");
+    assert_eq!(queued_deliveries.len(), 2);
 
     let expected_delivery_keys: BTreeSet<String> = [
         "id",
@@ -381,6 +453,8 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
         "endpoint_url",
         "state",
         "attempt_count",
+        "max_attempts",
+        "next_attempt_at",
         "last_http_status",
         "last_error_class",
         "last_duration_ms",
@@ -391,8 +465,30 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
     .map(String::from)
     .collect();
 
+    for delivery in queued_deliveries {
+        assert_eq!(keys_of(delivery), expected_delivery_keys);
+        assert_eq!(delivery["state"], "pending");
+        assert_eq!(delivery["attempt_count"], 0);
+        assert_eq!(delivery["max_attempts"], 8);
+        assert_eq!(delivery["last_http_status"], Value::Null);
+        assert_eq!(delivery["last_error_class"], Value::Null);
+        assert_eq!(delivery["last_duration_ms"], Value::Null);
+    }
+
+    let deliveries = wait_for_event_deliveries(&client, &base, &event_id.to_string(), |items| {
+        items.len() == 2 && items.iter().all(|d| d["state"] == "succeeded")
+    })
+    .await;
+    let elapsed = start.elapsed();
+
+    // Two 150ms deliveries run concurrently in the worker -> well below sequential + poll time.
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent delivery under 500ms, took {elapsed:?}"
+    );
+
     let mut delivered_endpoints = BTreeSet::new();
-    for delivery in deliveries {
+    for delivery in &deliveries {
         assert_eq!(keys_of(delivery), expected_delivery_keys);
         assert_eq!(delivery["event_id"], event_id.to_string());
         assert_eq!(delivery["state"], "succeeded");
@@ -404,7 +500,6 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
     }
     assert_eq!(delivered_endpoints, BTreeSet::from([ep_exact, ep_wildcard]));
 
-    // Verify mock receiver saw exact headers and envelope.
     let recorded = received.lock().unwrap().clone();
     assert_eq!(recorded.len(), 2);
     let paths: BTreeSet<String> = recorded.iter().map(|r| r.path.clone()).collect();
@@ -436,7 +531,6 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
             .expect("valid timestamp in webhook body");
     }
 
-    // Verify GET /v1/events/{id}, GET /v1/deliveries/{id}, GET /v1/deliveries/{id}/attempts.
     let fetched_event: Value = client
         .get(format!("{base}/v1/events/{event_id}"))
         .send()
@@ -483,6 +577,7 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
             "http_status",
             "error_class",
             "response_snippet",
+            "next_retry_at",
         ]
         .into_iter()
         .map(String::from)
@@ -490,15 +585,16 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
     );
     assert_eq!(attempts[0]["attempt_no"], 1);
     assert_eq!(attempts[0]["error_class"], "none");
+    assert_eq!(attempts[0]["next_retry_at"], Value::Null);
 
     mock_server.abort();
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }
 
 #[tokio::test]
 async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(false).await;
+    let base = harness.base.clone();
     let client = Client::new();
 
     register_endpoint(
@@ -518,7 +614,7 @@ async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
         .send()
         .await
         .expect("post event");
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let body: Value = resp.json().await.expect("json");
     assert_eq!(body["deliveries"], json!([]));
     let event_id = body["event"]["id"].as_str().unwrap();
@@ -536,20 +632,25 @@ async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
     assert_eq!(items[0]["id"], event_id);
     assert_eq!(
         items[0]["delivery_counts"],
-        json!({ "succeeded": 0, "failed": 0 })
+        json!({
+            "pending": 0,
+            "delivering": 0,
+            "retrying": 0,
+            "succeeded": 0,
+            "dead": 0
+        })
     );
 
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }
 
 #[tokio::test]
 async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(true).await;
+    let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
     let client = Client::new();
 
-    // Ephemeral closed port to produce a deterministic connection-refused failure.
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
@@ -576,11 +677,18 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
         .send()
         .await
         .expect("post event");
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let created: Value = resp.json().await.expect("json");
     let event_id = created["event"]["id"].as_str().unwrap();
-    let deliveries = created["deliveries"].as_array().unwrap();
-    assert_eq!(deliveries.len(), 4);
+    assert_eq!(created["deliveries"].as_array().unwrap().len(), 4);
+
+    let deliveries = wait_for_event_deliveries(&client, &base, event_id, |items| {
+        items.len() == 4
+            && items.iter().all(|d| {
+                d["attempt_count"].as_i64().unwrap_or(0) >= 1 && d["state"] != "delivering"
+            })
+    })
+    .await;
 
     let by_endpoint: HashMap<Uuid, &Value> = deliveries
         .iter()
@@ -596,19 +704,18 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
     assert_eq!(by_endpoint[&ep_ok]["last_http_status"], 200);
     assert_eq!(by_endpoint[&ep_ok]["last_error_class"], "none");
 
-    assert_eq!(by_endpoint[&ep_4xx]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_4xx]["state"], "retrying");
     assert_eq!(by_endpoint[&ep_4xx]["last_http_status"], 422);
     assert_eq!(by_endpoint[&ep_4xx]["last_error_class"], "http_4xx");
 
-    assert_eq!(by_endpoint[&ep_5xx]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_5xx]["state"], "retrying");
     assert_eq!(by_endpoint[&ep_5xx]["last_http_status"], 503);
     assert_eq!(by_endpoint[&ep_5xx]["last_error_class"], "http_5xx");
 
-    assert_eq!(by_endpoint[&ep_conn]["state"], "failed");
+    assert_eq!(by_endpoint[&ep_conn]["state"], "retrying");
     assert_eq!(by_endpoint[&ep_conn]["last_http_status"], Value::Null);
     assert_eq!(by_endpoint[&ep_conn]["last_error_class"], "connect");
 
-    // Check event list delivery_counts.
     let events_list: Value = client
         .get(format!("{base}/v1/events"))
         .send()
@@ -619,23 +726,27 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
         .expect("events json");
     assert_eq!(
         events_list["data"][0]["delivery_counts"],
-        json!({ "succeeded": 1, "failed": 3 })
+        json!({
+            "pending": 0,
+            "delivering": 0,
+            "retrying": 3,
+            "succeeded": 1,
+            "dead": 0
+        })
     );
 
-    // Filter deliveries by event_id + state=failed.
-    let failed_list: Value = client
+    let retrying_list: Value = client
         .get(format!(
-            "{base}/v1/deliveries?event_id={event_id}&state=failed"
+            "{base}/v1/deliveries?event_id={event_id}&state=retrying"
         ))
         .send()
         .await
-        .expect("filter failed")
+        .expect("filter retrying")
         .json()
         .await
-        .expect("failed json");
-    assert_eq!(failed_list["data"].as_array().unwrap().len(), 3);
+        .expect("retrying json");
+    assert_eq!(retrying_list["data"].as_array().unwrap().len(), 3);
 
-    // Filter deliveries by endpoint_id.
     let ep_4xx_list: Value = client
         .get(format!("{base}/v1/deliveries?endpoint_id={ep_4xx}"))
         .send()
@@ -648,7 +759,6 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
     assert_eq!(ep_4xx_items.len(), 1);
     let delivery_4xx_id = ep_4xx_items[0]["id"].as_str().unwrap();
 
-    // Check response_snippet on the 422 attempt.
     let attempts_4xx: Value = client
         .get(format!("{base}/v1/deliveries/{delivery_4xx_id}/attempts"))
         .send()
@@ -658,15 +768,16 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
         .await
         .expect("attempts json");
     assert_eq!(attempts_4xx["data"][0]["response_snippet"], "bad payload");
+    assert!(attempts_4xx["data"][0]["next_retry_at"].is_string());
 
     mock_server.abort();
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }
 
 #[tokio::test]
 async fn events_and_deliveries_pagination_and_error_envelopes() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(true).await;
+    let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
     let client = Client::new();
 
@@ -685,13 +796,12 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
             .send()
             .await
             .expect("create event");
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let body: Value = resp.json().await.expect("json");
         event_ids.push(body["event"]["id"].as_str().unwrap().to_string());
         delivery_ids.push(body["deliveries"][0]["id"].as_str().unwrap().to_string());
     }
 
-    // Events cursor pagination (newest first).
     let ev_page1: Value = client
         .get(format!("{base}/v1/events?limit=2"))
         .send()
@@ -717,7 +827,6 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
     assert_eq!(ev_page2["data"][0]["id"], event_ids[0]);
     assert_eq!(ev_page2["next_cursor"], Value::Null);
 
-    // Deliveries cursor pagination (newest first).
     let del_page1: Value = client
         .get(format!("{base}/v1/deliveries?limit=2"))
         .send()
@@ -743,7 +852,6 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
     assert_eq!(del_page2["data"][0]["id"], delivery_ids[0]);
     assert_eq!(del_page2["next_cursor"], Value::Null);
 
-    // Error envelopes: 422 on POST /v1/events, 400 malformed JSON, 404 not_found, 400 bad uuid, 422 bad query.
     let invalid_event = client
         .post(format!("{base}/v1/events"))
         .json(&json!({ "type": "bad type", "data": "not-an-object" }))
@@ -784,7 +892,7 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
 
     let bad_filter = client
         .get(format!(
-            "{base}/v1/deliveries?state=pending&event_id=nope&limit=999"
+            "{base}/v1/deliveries?state=bogus&event_id=nope&limit=999"
         ))
         .send()
         .await
@@ -792,16 +900,15 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
     assert_eq!(bad_filter.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     mock_server.abort();
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }
 
 #[tokio::test]
 async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(false).await;
+    let base = harness.base.clone();
     let client = Client::new();
 
-    // 1. Exact 256 KB data object is accepted (201).
     let exact_pad = "x".repeat((256 * 1024) - 8);
     let exact_resp = client
         .post(format!("{base}/v1/events"))
@@ -812,9 +919,8 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
         .send()
         .await
         .expect("send exact 256kb");
-    assert_eq!(exact_resp.status(), StatusCode::CREATED);
+    assert_eq!(exact_resp.status(), StatusCode::ACCEPTED);
 
-    // 2. 256 KB + 1 byte data object fails with 422 validation_error on field "data".
     let over_pad = "x".repeat((256 * 1024) - 7);
     let over_resp = client
         .post(format!("{base}/v1/events"))
@@ -830,7 +936,6 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
     assert_eq!(over_body["error"]["code"], "validation_error");
     assert_eq!(over_body["error"]["details"][0]["field"], "data");
 
-    // 3. Body exceeding DefaultBodyLimit (> 2 MiB) returns 400 JSON envelope (never plain-text 413).
     let huge_pad = "x".repeat(2_200_000);
     let huge_resp = client
         .post(format!("{base}/v1/events"))
@@ -845,7 +950,6 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
     let huge_body: Value = huge_resp.json().await.unwrap();
     assert_eq!(huge_body["error"]["code"], "bad_request");
 
-    // 4. Empty body, trailing garbage, and missing JSON content-type return 400 bad_request.
     for (ct, raw_body) in [
         ("application/json", ""),
         ("application/json", r#"{"type":"a","data":{}} trailing"#),
@@ -863,7 +967,6 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
         assert_eq!(json["error"]["code"], "bad_request");
     }
 
-    // 5. Wrong JSON types return 422 validation_error.
     for bad_payload in [
         json!(["not", "an", "object"]),
         json!({ "type": 123, "data": {} }),
@@ -884,21 +987,19 @@ async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
         assert_eq!(json["error"]["code"], "validation_error");
     }
 
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }
 
 #[tokio::test]
 async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
-    let (base, db, server) = setup_test_server().await;
+    let harness = TestHarness::start(true).await;
+    let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
     let client = Client::new();
 
-    // Endpoint returning a 4 KB response body (must be truncated to <= 2048 bytes in Postgres).
     let ep_large =
         register_endpoint(&client, &base, &format!("{mock_base}/large-body"), vec![]).await;
 
-    // Endpoint with 1000 ms timeout pointing at a 1200 ms slow route (must classify as timeout).
     let slow_resp = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({
@@ -921,11 +1022,18 @@ async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
         .send()
         .await
         .expect("dispatch edge case event");
-    assert_eq!(evt_resp.status(), StatusCode::CREATED);
+    assert_eq!(evt_resp.status(), StatusCode::ACCEPTED);
     let evt_body: Value = evt_resp.json().await.unwrap();
     let event_id = evt_body["event"]["id"].as_str().unwrap();
 
-    // Verify large-body delivery attempt snippet is capped at 2048 bytes.
+    wait_for_event_deliveries(&client, &base, event_id, |items| {
+        items.len() == 2
+            && items.iter().all(|d| {
+                d["attempt_count"].as_i64().unwrap_or(0) >= 1 && d["state"] != "delivering"
+            })
+    })
+    .await;
+
     let large_del: Value = client
         .get(format!(
             "{base}/v1/deliveries?event_id={event_id}&endpoint_id={ep_large}&state=succeeded"
@@ -950,10 +1058,9 @@ async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
         .unwrap();
     assert_eq!(snippet.len(), 2048);
 
-    // Verify slow delivery persisted as failed with error_class = timeout and null http_status.
     let slow_del: Value = client
         .get(format!(
-            "{base}/v1/deliveries?event_id={event_id}&endpoint_id={ep_slow}&state=failed"
+            "{base}/v1/deliveries?event_id={event_id}&endpoint_id={ep_slow}&state=retrying"
         ))
         .send()
         .await
@@ -966,6 +1073,5 @@ async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
     assert_eq!(slow_del["data"][0]["last_http_status"], Value::Null);
 
     mock_server.abort();
-    server.abort();
-    db.cleanup().await;
+    harness.stop().await;
 }

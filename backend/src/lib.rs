@@ -14,17 +14,26 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
+use crate::config::DEFAULT_REDIS_URL;
+use crate::services::redis::RedisBus;
+
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
     pub http: reqwest::Client,
+    pub redis: RedisBus,
 }
 
 impl AppState {
     pub fn new(db: PgPool) -> Result<Self, reqwest::Error> {
+        Self::with_redis_url(db, DEFAULT_REDIS_URL)
+    }
+
+    pub fn with_redis_url(db: PgPool, redis_url: &str) -> Result<Self, reqwest::Error> {
         let http = build_http_client()?;
-        Ok(Self { db, http })
+        let redis = RedisBus::new(redis_url);
+        Ok(Self { db, http, redis })
     }
 }
 
@@ -68,7 +77,10 @@ pub fn build_app(state: AppState) -> Router {
             Method::OPTIONS,
         ])
         .allow_headers(Any)
-        .expose_headers([HeaderName::from_static("x-request-id")]);
+        .expose_headers([
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("idempotent-replayed"),
+        ]);
 
     routes::router()
         .layer(PropagateRequestIdLayer::new(x_request_id.clone()))

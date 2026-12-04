@@ -15,6 +15,7 @@ pub const MAX_PAGE_LIMIT: i64 = 200;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HealthResponse {
     pub status: &'static str,
+    pub redis: &'static str,
 }
 
 /// Standard cursor-paginated list response.
@@ -162,11 +163,14 @@ pub struct EventResponse {
     pub created_at: DateTime<Utc>,
 }
 
-/// Aggregated delivery outcome counts for an event list item.
+/// Aggregated delivery state counts for events and `/v1/stats`.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct DeliveryCounts {
+    pub pending: i64,
+    pub delivering: i64,
+    pub retrying: i64,
     pub succeeded: i64,
-    pub failed: i64,
+    pub dead: i64,
 }
 
 /// Event item returned by `GET /v1/events`.
@@ -180,7 +184,8 @@ pub struct EventListItemResponse {
     pub delivery_counts: DeliveryCounts,
 }
 
-/// Delivery representation returned by `POST /v1/events`, `GET /v1/deliveries`, and `GET /v1/deliveries/{id}`.
+/// Delivery representation returned by `POST /v1/events`, `GET /v1/deliveries`,
+/// `GET /v1/deliveries/{id}`, and `POST /v1/deliveries/{id}/replay`.
 #[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
 pub struct DeliveryResponse {
     pub id: Uuid,
@@ -189,9 +194,11 @@ pub struct DeliveryResponse {
     pub endpoint_url: String,
     pub state: String,
     pub attempt_count: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: Option<DateTime<Utc>>,
     pub last_http_status: Option<i32>,
-    pub last_error_class: String,
-    pub last_duration_ms: i32,
+    pub last_error_class: Option<String>,
+    pub last_duration_ms: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -224,4 +231,26 @@ pub struct AttemptResponse {
     pub http_status: Option<i32>,
     pub error_class: String,
     pub response_snippet: Option<String>,
+    pub next_retry_at: Option<DateTime<Utc>>,
+}
+
+/// Request body for `POST /v1/deliveries/replay`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BulkReplayRequest {
+    pub endpoint_id: Option<String>,
+    pub event_id: Option<String>,
+    pub created_since: Option<String>,
+}
+
+/// Response body for `POST /v1/deliveries/replay`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BulkReplayResponse {
+    pub replayed: i64,
+}
+
+/// Response body for `GET /v1/stats`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StatsResponse {
+    pub deliveries: DeliveryCounts,
+    pub oldest_pending_age_secs: Option<i64>,
 }

@@ -1,21 +1,25 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sqlx::{FromRow, PgPool};
-use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::config::DEFAULT_MAX_ATTEMPTS;
 use crate::error::{AppError, ErrorDetail};
 use crate::models::{
-    AttemptResponse, CreateEventRequest, CreateEventResponse, Cursor, DataResponse, DeliveryCounts,
-    DeliveryListQuery, DeliveryResponse, EventListItemResponse, EventResponse, ListQuery,
-    PageResponse, build_page, parse_page_limit,
+    AttemptResponse, BulkReplayRequest, BulkReplayResponse, CreateEventRequest,
+    CreateEventResponse, Cursor, DataResponse, DeliveryCounts, DeliveryListQuery, DeliveryResponse,
+    EventListItemResponse, EventResponse, ListQuery, PageResponse, StatsResponse, build_page,
+    parse_page_limit,
 };
-use crate::services::delivery::{DeliveryAttemptOutcome, DeliveryTarget, deliver_to_endpoint};
 use crate::services::endpoints::is_valid_event_type;
 
 pub const MAX_EVENT_DATA_BYTES: usize = 256 * 1024;
+pub const MAX_BULK_REPLAY_LIMIT: i64 = 1000;
+const NULL_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 macro_rules! delivery_sql {
     ($suffix:literal) => {
@@ -27,9 +31,11 @@ macro_rules! delivery_sql {
                 ep.url AS endpoint_url, \
                 d.state, \
                 d.attempt_count, \
+                d.max_attempts, \
+                d.next_attempt_at, \
                 last_attempt.http_status AS last_http_status, \
                 d.last_error_class, \
-                COALESCE(last_attempt.duration_ms, 0) AS last_duration_ms, \
+                last_attempt.duration_ms AS last_duration_ms, \
                 d.created_at, \
                 d.updated_at \
             FROM deliveries d \
@@ -46,11 +52,18 @@ macro_rules! delivery_sql {
     };
 }
 
-/// Validated input ready for event creation and delivery fan-out.
+/// Validated input ready for event creation and async delivery queueing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedEvent {
     pub event_type: String,
     pub data: Value,
+}
+
+/// Result of `POST /v1/events`, distinguishing initial acceptance from idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateEventOutcome {
+    pub response: CreateEventResponse,
+    pub replayed: bool,
 }
 
 /// Validated filter and pagination parameters for `GET /v1/deliveries`.
@@ -67,22 +80,24 @@ pub struct ValidatedDeliveryQuery {
 struct MatchedEndpoint {
     id: Uuid,
     url: String,
-    timeout_ms: i32,
 }
 
 #[derive(Debug, FromRow)]
 struct InsertedDelivery {
     id: Uuid,
     endpoint_id: Uuid,
+    next_attempt_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
 }
 
-struct PendingDelivery {
-    delivery_id: Uuid,
-    endpoint_id: Uuid,
-    endpoint_url: String,
-    timeout_ms: i32,
+#[derive(Debug, FromRow)]
+struct ExistingEventRow {
+    id: Uuid,
+    event_type: String,
+    data: Value,
     created_at: DateTime<Utc>,
+    request_hash: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -91,11 +106,96 @@ struct EventListRow {
     event_type: String,
     data: Value,
     created_at: DateTime<Utc>,
+    pending: i64,
+    delivering: i64,
+    retrying: i64,
     succeeded: i64,
-    failed: i64,
+    dead: i64,
 }
 
-/// Validate `POST /v1/events` payload against Milestone 1 spec rules.
+#[derive(Debug, FromRow)]
+struct StatsRow {
+    pending: i64,
+    delivering: i64,
+    retrying: i64,
+    succeeded: i64,
+    dead: i64,
+    oldest_pending_age_secs: Option<i64>,
+}
+
+/// Extract and validate the optional `Idempotency-Key` header (1-255 printable ASCII chars).
+pub fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "idempotency_key".to_string(),
+                message: "Multiple Idempotency-Key headers are not allowed".to_string(),
+            }],
+        ));
+    }
+
+    let raw = first.to_str().map_err(|_| {
+        AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "idempotency_key".to_string(),
+                message: "Idempotency-Key must be printable ASCII (1-255 chars)".to_string(),
+            }],
+        )
+    })?;
+
+    if !is_valid_idempotency_key(raw) {
+        return Err(AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "idempotency_key".to_string(),
+                message: "Idempotency-Key must be 1-255 printable ASCII characters".to_string(),
+            }],
+        ));
+    }
+
+    Ok(Some(raw.to_string()))
+}
+
+pub fn is_valid_idempotency_key(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 255 || raw.trim().is_empty() {
+        return false;
+    }
+    raw.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+/// Canonicalize JSON (recursively sorting object keys) and return lowercase hex SHA-256.
+pub fn canonical_request_hash(value: &Value) -> String {
+    let canonical = canonicalize_json(value);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    hex::encode(digest)
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_json(v)))
+                .collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Validate `POST /v1/events` payload against spec rules.
 pub fn validate_create_event(req: &CreateEventRequest) -> Result<ValidatedEvent, AppError> {
     let mut details = Vec::new();
 
@@ -155,24 +255,37 @@ pub fn validate_create_event(req: &CreateEventRequest) -> Result<ValidatedEvent,
     Ok(ValidatedEvent { event_type, data })
 }
 
+fn non_empty_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Validate `GET /v1/deliveries` filters and pagination parameters.
 pub fn validate_delivery_query(
     query: &DeliveryListQuery,
 ) -> Result<ValidatedDeliveryQuery, AppError> {
     let mut details = Vec::new();
 
-    let event_id = parse_optional_uuid(query.event_id.as_deref(), "event_id", &mut details);
-    let endpoint_id =
-        parse_optional_uuid(query.endpoint_id.as_deref(), "endpoint_id", &mut details);
+    let event_id = parse_optional_uuid(
+        non_empty_opt(query.event_id.as_deref()),
+        "event_id",
+        &mut details,
+    );
+    let endpoint_id = parse_optional_uuid(
+        non_empty_opt(query.endpoint_id.as_deref()),
+        "endpoint_id",
+        &mut details,
+    );
 
-    let state = match query.state.as_deref() {
+    let state = match non_empty_opt(query.state.as_deref()) {
         None => None,
-        Some("succeeded") => Some("succeeded".to_string()),
-        Some("failed") => Some("failed".to_string()),
+        Some(s @ ("pending" | "delivering" | "retrying" | "succeeded" | "dead")) => {
+            Some(s.to_string())
+        }
         Some(_) => {
             details.push(ErrorDetail {
                 field: "state".to_string(),
-                message: "state must be succeeded or failed".to_string(),
+                message: "state must be pending, delivering, retrying, succeeded, or dead"
+                    .to_string(),
             });
             None
         }
@@ -190,7 +303,10 @@ pub fn validate_delivery_query(
         Err(other) => return Err(other),
     };
 
-    let cursor = match query.cursor.as_deref().map(Cursor::decode).transpose() {
+    let cursor = match non_empty_opt(query.cursor.as_deref())
+        .map(Cursor::decode)
+        .transpose()
+    {
         Ok(c) => c,
         Err(AppError::Validation {
             details: mut cursor_details,
@@ -235,31 +351,83 @@ fn parse_optional_uuid(
     }
 }
 
-/// Create an event and matching deliveries in one transaction, deliver concurrently,
-/// and record delivery attempts and final delivery states.
+/// Create an event and queue pending deliveries in one transaction, with optional `Idempotency-Key`.
 pub async fn create_event(
     pool: &PgPool,
-    http: &reqwest::Client,
-    req: CreateEventRequest,
-) -> Result<CreateEventResponse, AppError> {
+    raw_body: Value,
+    idempotency_key: Option<String>,
+) -> Result<CreateEventOutcome, AppError> {
+    let request_hash = canonical_request_hash(&raw_body);
+    let req: CreateEventRequest = serde_json::from_value(raw_body).map_err(|err| {
+        AppError::validation(
+            "Invalid request payload",
+            vec![ErrorDetail {
+                field: "body".to_string(),
+                message: err.to_string(),
+            }],
+        )
+    })?;
     let validated = validate_create_event(&req)?;
-    let event_id = Uuid::new_v4();
 
+    if let Some(key) = idempotency_key.as_deref()
+        && let Some(existing) = lookup_idempotent_event(pool, key, &request_hash).await?
+    {
+        return Ok(CreateEventOutcome {
+            response: existing,
+            replayed: true,
+        });
+    }
+
+    let event_id = Uuid::new_v4();
     let mut tx = pool.begin().await?;
 
-    let event = sqlx::query_as::<_, EventResponse>(
-        "INSERT INTO events (id, type, payload) \
-         VALUES ($1, $2, $3) \
-         RETURNING id, type AS event_type, payload AS data, created_at",
-    )
-    .bind(event_id)
-    .bind(&validated.event_type)
-    .bind(&validated.data)
-    .fetch_one(&mut *tx)
-    .await?;
+    let inserted_event = if let Some(key) = idempotency_key.as_deref() {
+        sqlx::query_as::<_, EventResponse>(
+            "INSERT INTO events (id, type, payload, idempotency_key, request_hash) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid), idempotency_key) \
+             WHERE idempotency_key IS NOT NULL \
+             DO NOTHING \
+             RETURNING id, type AS event_type, payload AS data, created_at",
+        )
+        .bind(event_id)
+        .bind(&validated.event_type)
+        .bind(&validated.data)
+        .bind(key)
+        .bind(&request_hash)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        Some(
+            sqlx::query_as::<_, EventResponse>(
+                "INSERT INTO events (id, type, payload) \
+                 VALUES ($1, $2, $3) \
+                 RETURNING id, type AS event_type, payload AS data, created_at",
+            )
+            .bind(event_id)
+            .bind(&validated.event_type)
+            .bind(&validated.data)
+            .fetch_one(&mut *tx)
+            .await?,
+        )
+    };
+
+    let Some(event) = inserted_event else {
+        tx.rollback().await?;
+        let key = idempotency_key.as_deref().unwrap_or_default();
+        let existing = lookup_idempotent_event(pool, key, &request_hash)
+            .await?
+            .ok_or_else(|| {
+                AppError::internal("idempotency conflict detected without existing event")
+            })?;
+        return Ok(CreateEventOutcome {
+            response: existing,
+            replayed: true,
+        });
+    };
 
     let matched = sqlx::query_as::<_, MatchedEndpoint>(
-        "SELECT id, url, timeout_ms \
+        "SELECT id, url \
          FROM endpoints \
          WHERE status = 'active' \
            AND (cardinality(event_types) = 0 OR $1 = ANY(event_types)) \
@@ -269,21 +437,22 @@ pub async fn create_event(
     .fetch_all(&mut *tx)
     .await?;
 
-    let pending_deliveries = if matched.is_empty() {
+    let deliveries = if matched.is_empty() {
         Vec::new()
     } else {
         let delivery_ids: Vec<Uuid> = matched.iter().map(|_| Uuid::new_v4()).collect();
         let endpoint_ids: Vec<Uuid> = matched.iter().map(|ep| ep.id).collect();
 
         let inserted = sqlx::query_as::<_, InsertedDelivery>(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, last_error_class) \
-             SELECT t.id, $2, t.endpoint_id, 'failed', 0, 'other' \
+            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, next_attempt_at, last_error_class) \
+             SELECT t.id, $2, t.endpoint_id, 'pending', 0, $4, now(), NULL \
              FROM UNNEST($1::uuid[], $3::uuid[]) AS t(id, endpoint_id) \
-             RETURNING id, endpoint_id, created_at",
+             RETURNING id, endpoint_id, next_attempt_at, created_at, updated_at",
         )
         .bind(&delivery_ids)
         .bind(event.id)
         .bind(&endpoint_ids)
+        .bind(DEFAULT_MAX_ATTEMPTS)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -292,12 +461,20 @@ pub async fn create_event(
             .zip(inserted)
             .map(|(ep, ins)| {
                 debug_assert_eq!(ep.id, ins.endpoint_id);
-                PendingDelivery {
-                    delivery_id: ins.id,
+                DeliveryResponse {
+                    id: ins.id,
+                    event_id: event.id,
                     endpoint_id: ep.id,
                     endpoint_url: ep.url,
-                    timeout_ms: ep.timeout_ms,
+                    state: "pending".to_string(),
+                    attempt_count: 0,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    next_attempt_at: ins.next_attempt_at,
+                    last_http_status: None,
+                    last_error_class: None,
+                    last_duration_ms: None,
                     created_at: ins.created_at,
+                    updated_at: ins.updated_at,
                 }
             })
             .collect()
@@ -305,135 +482,62 @@ pub async fn create_event(
 
     tx.commit().await?;
 
-    if pending_deliveries.is_empty() {
-        tracing::info!(
-            event_id = %event.id,
-            event_type = %event.event_type,
-            delivery_count = 0,
-            "created event with no matching endpoints"
-        );
-        return Ok(CreateEventResponse {
-            event,
-            deliveries: Vec::new(),
-        });
-    }
-
-    let outcomes = execute_concurrent_deliveries(http, &event, &pending_deliveries).await?;
-
-    let mut tx = pool.begin().await?;
-    let mut deliveries = Vec::with_capacity(pending_deliveries.len());
-
-    for (pending, outcome) in pending_deliveries.into_iter().zip(outcomes) {
-        let attempt_id = Uuid::new_v4();
-        let state = if outcome.is_success() {
-            "succeeded"
-        } else {
-            "failed"
-        };
-        let error_class = outcome.error_class.as_str();
-
-        sqlx::query(
-            "INSERT INTO delivery_attempts \
-             (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet) \
-             VALUES ($1, $2, 1, $3, $4, $5, $6, $7)",
-        )
-        .bind(attempt_id)
-        .bind(pending.delivery_id)
-        .bind(outcome.started_at)
-        .bind(outcome.duration_ms)
-        .bind(outcome.http_status)
-        .bind(error_class)
-        .bind(&outcome.response_snippet)
-        .execute(&mut *tx)
-        .await?;
-
-        let updated_at: DateTime<Utc> = sqlx::query_scalar(
-            "UPDATE deliveries \
-             SET state = $2, attempt_count = 1, last_error_class = $3, updated_at = now() \
-             WHERE id = $1 \
-             RETURNING updated_at",
-        )
-        .bind(pending.delivery_id)
-        .bind(state)
-        .bind(error_class)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        deliveries.push(DeliveryResponse {
-            id: pending.delivery_id,
-            event_id: event.id,
-            endpoint_id: pending.endpoint_id,
-            endpoint_url: pending.endpoint_url,
-            state: state.to_string(),
-            attempt_count: 1,
-            last_http_status: outcome.http_status,
-            last_error_class: error_class.to_string(),
-            last_duration_ms: outcome.duration_ms,
-            created_at: pending.created_at,
-            updated_at,
-        });
-    }
-
-    tx.commit().await?;
-
     tracing::info!(
         event_id = %event.id,
         event_type = %event.event_type,
         delivery_count = deliveries.len(),
-        "created event and completed synchronous deliveries"
+        "queued async event deliveries"
     );
 
-    Ok(CreateEventResponse { event, deliveries })
+    Ok(CreateEventOutcome {
+        response: CreateEventResponse { event, deliveries },
+        replayed: false,
+    })
 }
 
-async fn execute_concurrent_deliveries(
-    http: &reqwest::Client,
-    event: &EventResponse,
-    pending: &[PendingDelivery],
-) -> Result<Vec<DeliveryAttemptOutcome>, AppError> {
-    let event_type = Arc::new(event.event_type.clone());
-    let data = Arc::new(event.data.clone());
-    let mut join_set = JoinSet::new();
+async fn lookup_idempotent_event(
+    pool: &PgPool,
+    key: &str,
+    request_hash: &str,
+) -> Result<Option<CreateEventResponse>, AppError> {
+    let existing = sqlx::query_as::<_, ExistingEventRow>(
+        "SELECT id, type AS event_type, payload AS data, created_at, request_hash \
+         FROM events \
+         WHERE COALESCE(tenant_id, $1::uuid) = $1::uuid \
+           AND idempotency_key = $2",
+    )
+    .bind(Uuid::parse_str(NULL_TENANT_UUID).expect("static nil uuid"))
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
 
-    for (idx, item) in pending.iter().enumerate() {
-        let client = http.clone();
-        let url = item.endpoint_url.clone();
-        let timeout_ms = item.timeout_ms;
-        let event_id = event.id;
-        let event_created_at = event.created_at;
-        let delivery_id = item.delivery_id;
-        let event_type = Arc::clone(&event_type);
-        let data = Arc::clone(&data);
+    let Some(row) = existing else {
+        return Ok(None);
+    };
 
-        join_set.spawn(async move {
-            let target = DeliveryTarget {
-                url: &url,
-                timeout_ms,
-                event_id,
-                event_type: &event_type,
-                event_created_at,
-                data: &data,
-                delivery_id,
-                attempt_no: 1,
-            };
-            let outcome = deliver_to_endpoint(&client, &target).await;
-            (idx, outcome)
-        });
+    if row.request_hash.as_deref() != Some(request_hash) {
+        return Err(AppError::conflict(
+            "idempotency_conflict",
+            "Idempotency-Key has already been used with a different request payload",
+        ));
     }
 
-    let mut ordered: Vec<Option<DeliveryAttemptOutcome>> = vec![None; pending.len()];
-    while let Some(joined) = join_set.join_next().await {
-        let (idx, outcome) =
-            joined.map_err(|err| AppError::internal(format!("delivery task failed: {err}")))?;
-        ordered[idx] = Some(outcome);
-    }
+    let deliveries = sqlx::query_as::<_, DeliveryResponse>(delivery_sql!(
+        "WHERE d.event_id = $1 ORDER BY ep.created_at DESC, ep.id DESC"
+    ))
+    .bind(row.id)
+    .fetch_all(pool)
+    .await?;
 
-    ordered
-        .into_iter()
-        .map(|slot| {
-            slot.ok_or_else(|| AppError::internal("missing delivery attempt outcome".to_string()))
-        })
-        .collect()
+    Ok(Some(CreateEventResponse {
+        event: EventResponse {
+            id: row.id,
+            event_type: row.event_type,
+            data: row.data,
+            created_at: row.created_at,
+        },
+        deliveries,
+    }))
 }
 
 /// List events newest-first with aggregated delivery counts and opaque cursor pagination.
@@ -459,8 +563,11 @@ pub async fn list_events(
                      p.type AS event_type, \
                      p.payload AS data, \
                      p.created_at, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'pending') AS pending, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'delivering') AS delivering, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'retrying') AS retrying, \
                      COUNT(d.id) FILTER (WHERE d.state = 'succeeded') AS succeeded, \
-                     COUNT(d.id) FILTER (WHERE d.state = 'failed') AS failed \
+                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead \
                  FROM page p \
                  LEFT JOIN deliveries d ON d.event_id = p.id \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
@@ -484,8 +591,11 @@ pub async fn list_events(
                      p.type AS event_type, \
                      p.payload AS data, \
                      p.created_at, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'pending') AS pending, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'delivering') AS delivering, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'retrying') AS retrying, \
                      COUNT(d.id) FILTER (WHERE d.state = 'succeeded') AS succeeded, \
-                     COUNT(d.id) FILTER (WHERE d.state = 'failed') AS failed \
+                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead \
                  FROM page p \
                  LEFT JOIN deliveries d ON d.event_id = p.id \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
@@ -507,8 +617,11 @@ pub async fn list_events(
             data: row.data,
             created_at: row.created_at,
             delivery_counts: DeliveryCounts {
+                pending: row.pending,
+                delivering: row.delivering,
+                retrying: row.retrying,
                 succeeded: row.succeeded,
-                failed: row.failed,
+                dead: row.dead,
             },
         })
         .collect();
@@ -591,7 +704,7 @@ pub async fn list_delivery_attempts(
     }
 
     let attempts = sqlx::query_as::<_, AttemptResponse>(
-        "SELECT id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet \
+        "SELECT id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet, next_retry_at \
          FROM delivery_attempts \
          WHERE delivery_id = $1 \
          ORDER BY attempt_no ASC",
@@ -603,10 +716,203 @@ pub async fn list_delivery_attempts(
     Ok(DataResponse { data: attempts })
 }
 
+/// Replay a single dead delivery without mutating attempt history.
+pub async fn replay_delivery(
+    pool: &PgPool,
+    delivery_id: Uuid,
+    default_max_attempts: i32,
+) -> Result<DeliveryResponse, AppError> {
+    let updated: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE deliveries \
+         SET state = 'pending', \
+             next_attempt_at = now(), \
+             max_attempts = attempt_count + $2, \
+             locked_until = NULL, \
+             updated_at = now() \
+         WHERE id = $1 AND state = 'dead' \
+         RETURNING id",
+    )
+    .bind(delivery_id)
+    .bind(default_max_attempts)
+    .fetch_optional(pool)
+    .await?;
+
+    if updated.is_some() {
+        return get_delivery(pool, delivery_id).await;
+    }
+
+    let current_state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_optional(pool)
+            .await?;
+
+    match current_state {
+        None => Err(AppError::not_found("Delivery not found")),
+        Some(state) => Err(AppError::conflict(
+            "invalid_state",
+            format!("Delivery is in '{state}' state; only 'dead' deliveries can be replayed"),
+        )),
+    }
+}
+
+/// Bulk replay dead deliveries matching all given filters (max 1000 per call).
+pub async fn bulk_replay_deliveries(
+    pool: &PgPool,
+    req: BulkReplayRequest,
+    default_max_attempts: i32,
+) -> Result<BulkReplayResponse, AppError> {
+    let mut details = Vec::new();
+    let endpoint_id = parse_optional_uuid(
+        non_empty_opt(req.endpoint_id.as_deref()),
+        "endpoint_id",
+        &mut details,
+    );
+    let event_id = parse_optional_uuid(
+        non_empty_opt(req.event_id.as_deref()),
+        "event_id",
+        &mut details,
+    );
+
+    let created_since = match non_empty_opt(req.created_since.as_deref()) {
+        None => None,
+        Some(raw) => match DateTime::parse_from_rfc3339(raw) {
+            Ok(dt) => Some(dt.with_timezone(&Utc)),
+            Err(_) => {
+                details.push(ErrorDetail {
+                    field: "created_since".to_string(),
+                    message: "created_since must be a valid RFC3339 timestamp".to_string(),
+                });
+                None
+            }
+        },
+    };
+
+    if !details.is_empty() {
+        return Err(AppError::validation("Validation failed", details));
+    }
+
+    let replayed: i64 = sqlx::query_scalar(
+        "WITH candidates AS ( \
+             SELECT id \
+             FROM deliveries \
+             WHERE state = 'dead' \
+               AND ($1::uuid IS NULL OR endpoint_id = $1) \
+               AND ($2::uuid IS NULL OR event_id = $2) \
+               AND ($3::timestamptz IS NULL OR created_at >= $3) \
+             ORDER BY created_at ASC, id ASC \
+             LIMIT $4 \
+             FOR UPDATE SKIP LOCKED \
+         ), \
+         updated AS ( \
+             UPDATE deliveries d \
+             SET state = 'pending', \
+                 next_attempt_at = now(), \
+                 max_attempts = d.attempt_count + $5, \
+                 locked_until = NULL, \
+                 updated_at = now() \
+             FROM candidates c \
+             WHERE d.id = c.id \
+             RETURNING d.id \
+         ) \
+         SELECT COUNT(*)::bigint FROM updated",
+    )
+    .bind(endpoint_id)
+    .bind(event_id)
+    .bind(created_since)
+    .bind(MAX_BULK_REPLAY_LIMIT)
+    .bind(default_max_attempts)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(BulkReplayResponse { replayed })
+}
+
+/// Aggregate delivery state counts and oldest pending age for `GET /v1/stats`.
+pub async fn get_stats(pool: &PgPool) -> Result<StatsResponse, AppError> {
+    let row = sqlx::query_as::<_, StatsRow>(
+        "SELECT \
+             COUNT(*) FILTER (WHERE state = 'pending') AS pending, \
+             COUNT(*) FILTER (WHERE state = 'delivering') AS delivering, \
+             COUNT(*) FILTER (WHERE state = 'retrying') AS retrying, \
+             COUNT(*) FILTER (WHERE state = 'succeeded') AS succeeded, \
+             COUNT(*) FILTER (WHERE state = 'dead') AS dead, \
+             ( \
+                 SELECT CASE \
+                     WHEN MIN(created_at) IS NULL THEN NULL \
+                     ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - MIN(created_at)))))::bigint \
+                 END \
+                 FROM deliveries \
+                 WHERE state = 'pending' \
+             ) AS oldest_pending_age_secs \
+         FROM deliveries",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok(StatsResponse {
+        deliveries: DeliveryCounts {
+            pending: row.pending,
+            delivering: row.delivering,
+            retrying: row.retrying,
+            succeeded: row.succeeded,
+            dead: row.dead,
+        },
+        oldest_pending_age_secs: row.oldest_pending_age_secs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
     use serde_json::json;
+
+    #[test]
+    fn canonical_request_hash_is_order_independent() {
+        let a = json!({
+            "type": "order.created",
+            "data": { "b": 2, "a": 1, "nested": { "z": true, "m": [3, 2, 1] } }
+        });
+        let b = json!({
+            "data": { "nested": { "m": [3, 2, 1], "z": true }, "a": 1, "b": 2 },
+            "type": "order.created"
+        });
+        let c = json!({
+            "type": "order.created",
+            "data": { "nested": { "m": [1, 2, 3], "z": true }, "a": 1, "b": 2 }
+        });
+
+        assert_eq!(canonical_request_hash(&a), canonical_request_hash(&b));
+        assert_ne!(canonical_request_hash(&a), canonical_request_hash(&c));
+    }
+
+    #[test]
+    fn idempotency_key_header_validation_enforces_printable_ascii_1_to_255() {
+        let empty_headers = HeaderMap::new();
+        assert_eq!(parse_idempotency_key(&empty_headers).unwrap(), None);
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert("Idempotency-Key", HeaderValue::from_static("req_abc-123"));
+        assert_eq!(
+            parse_idempotency_key(&ok_headers).unwrap(),
+            Some("req_abc-123".to_string())
+        );
+
+        let mut blank_headers = HeaderMap::new();
+        blank_headers.insert("Idempotency-Key", HeaderValue::from_static(""));
+        assert!(parse_idempotency_key(&blank_headers).is_err());
+
+        let long_key = "k".repeat(256);
+        let mut long_headers = HeaderMap::new();
+        long_headers.insert("Idempotency-Key", HeaderValue::from_str(&long_key).unwrap());
+        assert!(parse_idempotency_key(&long_headers).is_err());
+
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.append("Idempotency-Key", HeaderValue::from_static("k1"));
+        dup_headers.append("Idempotency-Key", HeaderValue::from_static("k2"));
+        assert!(parse_idempotency_key(&dup_headers).is_err());
+    }
 
     #[test]
     fn create_event_validation_accepts_valid_type_and_object() {
@@ -648,7 +954,6 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
 
-        // Exact 256 KB boundary: `{"a":"<padding>"}` -> 8 bytes overhead + 262136 'x' = 262144 bytes.
         let exact_pad = "x".repeat(MAX_EVENT_DATA_BYTES - 8);
         let exact_val = json!({ "a": exact_pad });
         assert_eq!(
@@ -661,7 +966,6 @@ mod tests {
         };
         assert!(validate_create_event(&exact_req).is_ok());
 
-        // 256 KB + 1 byte -> rejected.
         let over_pad = "x".repeat(MAX_EVENT_DATA_BYTES - 7);
         let over_val = json!({ "a": over_pad });
         assert_eq!(
@@ -692,26 +996,37 @@ mod tests {
     }
 
     #[test]
-    fn delivery_query_validation_parses_filters_and_rejects_invalid_values() {
+    fn delivery_query_validation_accepts_all_five_m2_states_and_rejects_invalid_values() {
         let event_id = Uuid::new_v4();
         let endpoint_id = Uuid::new_v4();
-        let valid = validate_delivery_query(&DeliveryListQuery {
-            event_id: Some(event_id.to_string()),
-            endpoint_id: Some(endpoint_id.to_string()),
-            state: Some("succeeded".to_string()),
-            limit: Some(25),
-            cursor: None,
+        for state in ["pending", "delivering", "retrying", "succeeded", "dead"] {
+            let valid = validate_delivery_query(&DeliveryListQuery {
+                event_id: Some(event_id.to_string()),
+                endpoint_id: Some(endpoint_id.to_string()),
+                state: Some(state.to_string()),
+                limit: Some(25),
+                cursor: None,
+            })
+            .expect("valid query");
+            assert_eq!(valid.state.as_deref(), Some(state));
+        }
+
+        let empty_params = validate_delivery_query(&DeliveryListQuery {
+            event_id: Some("".to_string()),
+            endpoint_id: Some("".to_string()),
+            state: Some("".to_string()),
+            limit: None,
+            cursor: Some("".to_string()),
         })
-        .expect("valid query");
-        assert_eq!(valid.event_id, Some(event_id));
-        assert_eq!(valid.endpoint_id, Some(endpoint_id));
-        assert_eq!(valid.state.as_deref(), Some("succeeded"));
-        assert_eq!(valid.limit, 25);
+        .expect("empty query strings treated as unset");
+        assert_eq!(empty_params.state, None);
+        assert_eq!(empty_params.event_id, None);
+        assert_eq!(empty_params.endpoint_id, None);
 
         let invalid = validate_delivery_query(&DeliveryListQuery {
             event_id: Some("bad-uuid".to_string()),
             endpoint_id: Some("also-bad".to_string()),
-            state: Some("pending".to_string()),
+            state: Some("failed".to_string()),
             limit: Some(500),
             cursor: Some("bad-cursor".to_string()),
         })

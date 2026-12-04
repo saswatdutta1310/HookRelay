@@ -74,6 +74,7 @@ pub struct DeliveryAttemptOutcome {
     pub duration_ms: i32,
     pub error_class: ErrorClass,
     pub response_snippet: Option<String>,
+    pub retry_after: Option<String>,
 }
 
 impl DeliveryAttemptOutcome {
@@ -107,6 +108,7 @@ pub async fn deliver_to_endpoint(
             duration_ms: elapsed_ms(timer),
             error_class: ErrorClass::Other,
             response_snippet: Some(truncate_utf8(&reason, MAX_RESPONSE_SNIPPET_BYTES)),
+            retry_after: None,
         };
     }
 
@@ -138,12 +140,18 @@ pub async fn deliver_to_endpoint(
             .await?;
 
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let snippet = read_bounded_snippet(response, MAX_RESPONSE_SNIPPET_BYTES).await?;
-        Ok::<_, reqwest::Error>((status, snippet))
+        Ok::<_, reqwest::Error>((status, retry_after, snippet))
     };
 
     match tokio::time::timeout(timeout, send_future).await {
-        Ok(Ok((status, snippet))) => {
+        Ok(Ok((status, retry_after, snippet))) => {
             let status_code = i32::from(status.as_u16());
             let error_class = classify_http_status(status);
             DeliveryAttemptOutcome {
@@ -152,6 +160,7 @@ pub async fn deliver_to_endpoint(
                 duration_ms: elapsed_ms(timer),
                 error_class,
                 response_snippet: snippet,
+                retry_after,
             }
         }
         Ok(Err(err)) => {
@@ -165,6 +174,7 @@ pub async fn deliver_to_endpoint(
                     &sanitize_transport_error(&err),
                     MAX_RESPONSE_SNIPPET_BYTES,
                 )),
+                retry_after: None,
             }
         }
         Err(_) => DeliveryAttemptOutcome {
@@ -176,6 +186,7 @@ pub async fn deliver_to_endpoint(
                 "Request timed out after {} ms",
                 target.timeout_ms.max(1)
             )),
+            retry_after: None,
         },
     }
 }

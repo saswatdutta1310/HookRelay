@@ -4,6 +4,7 @@ import type {
   DeliveryState,
   Endpoint,
   EventListItem,
+  StatsResponse,
 } from '../api/types';
 import { formatTimestamp } from '../utils/format';
 import { DeliveriesTableView } from './DeliveriesTableView';
@@ -24,6 +25,8 @@ interface CenterStreamPanelProps {
   loading: boolean;
   refreshing: boolean;
   loadingMore: boolean;
+  replayingId: string | null;
+  bulkReplaying: boolean;
   autoRefreshEnabled: boolean;
   onToggleAutoRefresh: () => void;
   lastUpdatedAt: string | null;
@@ -33,7 +36,10 @@ interface CenterStreamPanelProps {
   onOpenSendEvent: () => void;
   deliveries: Delivery[];
   deliveriesCursor: string | null;
+  stats: StatsResponse | null;
   onLoadMoreDeliveries: () => void;
+  onReplayDelivery: (deliveryId: string) => void;
+  onBulkReplayDead: () => void;
   deliveryStateFilter: DeliveryState | 'all';
   onChangeDeliveryStateFilter: (state: DeliveryState | 'all') => void;
   selectedEndpointFilter: string | null;
@@ -57,6 +63,8 @@ export function CenterStreamPanel({
   loading,
   refreshing,
   loadingMore,
+  replayingId,
+  bulkReplaying,
   autoRefreshEnabled,
   onToggleAutoRefresh,
   lastUpdatedAt,
@@ -66,7 +74,10 @@ export function CenterStreamPanel({
   onOpenSendEvent,
   deliveries,
   deliveriesCursor,
+  stats,
   onLoadMoreDeliveries,
+  onReplayDelivery,
+  onBulkReplayDead,
   deliveryStateFilter,
   onChangeDeliveryStateFilter,
   selectedEndpointFilter,
@@ -100,11 +111,11 @@ export function CenterStreamPanel({
           </h1>
           <p className="text-xs text-[var(--hr-text-subtle)]">
             {section === 'deliveries' &&
-              'Filter by state, endpoint, or event; click a row to inspect attempts.'}
+              'Filter by state, endpoint, or event; inspect attempts or replay dead-lettered deliveries.'}
             {section === 'events' &&
-              'Ingested JSON events ordered newest first with delivery outcome counts.'}
+              'Ingested JSON events ordered newest first with delivery state counts.'}
             {section === 'endpoints' &&
-              'Webhook destinations eligible for synchronous event fan-out.'}
+              'Webhook destinations eligible for asynchronous event fan-out.'}
           </p>
         </div>
 
@@ -144,7 +155,7 @@ export function CenterStreamPanel({
             type="button"
             role="switch"
             aria-checked={autoRefreshEnabled}
-            aria-label="Toggle automatic 5-second refresh"
+            aria-label="Toggle automatic 3-second refresh"
             onClick={onToggleAutoRefresh}
             className={
               autoRefreshEnabled
@@ -159,7 +170,7 @@ export function CenterStreamPanel({
                   : 'h-2 w-2 rounded-full bg-slate-400'
               }
             />
-            {autoRefreshEnabled ? 'Auto 5s' : 'Auto off'}
+            {autoRefreshEnabled ? 'Auto 3s' : 'Auto off'}
           </button>
 
           <button
@@ -205,9 +216,12 @@ export function CenterStreamPanel({
             deliveries={deliveries}
             endpoints={endpoints}
             events={events}
+            stats={stats}
             nextCursor={deliveriesCursor}
             loading={loading}
             loadingMore={loadingMore}
+            replayingId={replayingId}
+            bulkReplaying={bulkReplaying}
             stateFilter={deliveryStateFilter}
             endpointFilter={selectedEndpointFilter}
             eventFilter={selectedEventFilter}
@@ -221,6 +235,8 @@ export function CenterStreamPanel({
             onSelectDelivery={(delivery) =>
               onSelectTarget({ kind: 'delivery', item: delivery })
             }
+            onReplayDelivery={onReplayDelivery}
+            onBulkReplayDead={onBulkReplayDead}
             onLoadMore={onLoadMoreDeliveries}
           />
         )}

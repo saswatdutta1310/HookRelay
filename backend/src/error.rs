@@ -36,6 +36,10 @@ pub enum AppError {
     },
     BadRequest(String),
     NotFound(String),
+    Conflict {
+        code: &'static str,
+        message: String,
+    },
     Internal(String),
 }
 
@@ -55,6 +59,13 @@ impl AppError {
         Self::NotFound(message.into())
     }
 
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Conflict {
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn internal(log_context: impl Into<String>) -> Self {
         Self::Internal(log_context.into())
     }
@@ -71,6 +82,7 @@ impl IntoResponse for AppError {
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message, vec![]),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message, vec![]),
+            Self::Conflict { code, message } => (StatusCode::CONFLICT, code, message, vec![]),
             Self::Internal(log_context) => {
                 // Never expose internal/SQL error details to API callers.
                 tracing::error!(error = %log_context, "internal server error");

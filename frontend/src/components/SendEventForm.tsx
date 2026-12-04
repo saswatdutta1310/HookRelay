@@ -4,6 +4,7 @@ import {
   Braces,
   CheckCircle2,
   ChevronRight,
+  KeyRound,
   Loader2,
   Send,
   X,
@@ -12,7 +13,7 @@ import { apiClient } from '../api/client';
 import {
   ApiHttpError,
   ERROR_CLASS_EXPLANATIONS,
-  type CreateEventResponse,
+  type CreateEventResult,
   type Delivery,
 } from '../api/types';
 import {
@@ -52,7 +53,7 @@ const SAMPLE_PAYLOADS: Record<
 };
 
 interface SendEventFormProps {
-  onEventSent: (response: CreateEventResponse) => void;
+  onEventSent: (result: CreateEventResult) => void;
   onInspectDelivery: (delivery: Delivery) => void;
   onCancel: () => void;
 }
@@ -69,11 +70,12 @@ export function SendEventForm({
   const [payloadText, setPayloadText] = useState<string>(() =>
     JSON.stringify(SAMPLE_PAYLOADS['order.created'], null, 2),
   );
+  const [idempotencyKey, setIdempotencyKey] = useState<string>('');
   const [typeTouched, setTypeTouched] = useState(false);
   const [submittedOnce, setSubmittedOnce] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [lastResult, setLastResult] = useState<CreateEventResponse | null>(null);
+  const [lastResult, setLastResult] = useState<CreateEventResult | null>(null);
 
   useEffect(() => {
     typeInputRef.current?.focus();
@@ -98,6 +100,11 @@ export function SendEventForm({
       return;
     }
     setPayloadText(JSON.stringify(parsedPayload.data, null, 2));
+    setSubmitError(null);
+  };
+
+  const handleGenerateKey = () => {
+    setIdempotencyKey(`idem_${crypto.randomUUID().slice(0, 12)}`);
     setSubmitError(null);
   };
 
@@ -131,12 +138,16 @@ export function SendEventForm({
     setSubmitting(true);
 
     try {
-      const response = await apiClient.createEvent({
-        type: eventType.trim(),
-        data: parsedPayload.data,
-      });
-      setLastResult(response);
-      onEventSent(response);
+      const trimmedKey = idempotencyKey.trim();
+      const result = await apiClient.createEvent(
+        {
+          type: eventType.trim(),
+          data: parsedPayload.data,
+        },
+        trimmedKey ? { idempotencyKey: trimmedKey } : undefined,
+      );
+      setLastResult(result);
+      onEventSent(result);
     } catch (err: unknown) {
       if (err instanceof ApiHttpError) {
         const detailMsg = err.details.map((d) => `${d.field}: ${d.message}`).join('; ');
@@ -163,7 +174,7 @@ export function SendEventForm({
               Send Test Event
             </h2>
             <p className="mt-0.5 text-xs text-[var(--hr-text-subtle)]">
-              Dispatches synchronously to all matching active endpoints via POST /v1/events.
+              Queues asynchronous delivery to matching active endpoints via POST /v1/events.
             </p>
           </div>
           <button
@@ -248,6 +259,38 @@ export function SendEventForm({
               Matches active endpoints subscribing to this type or wildcard (*).
             </p>
           )}
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="event-idempotency-key"
+              className="block text-xs font-medium text-[var(--hr-text)]"
+            >
+              Idempotency-Key <span className="font-normal text-[var(--hr-text-subtle)]">(optional)</span>
+            </label>
+            <button
+              type="button"
+              onClick={handleGenerateKey}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2 py-0.5 text-[11px] font-medium text-[var(--hr-text-muted)] hover:bg-[var(--hr-panel-muted)] hover:text-[var(--hr-text)]"
+            >
+              <KeyRound className="h-3 w-3" aria-hidden="true" />
+              Generate
+            </button>
+          </div>
+          <input
+            id="event-idempotency-key"
+            name="idempotencyKey"
+            type="text"
+            maxLength={255}
+            value={idempotencyKey}
+            onChange={(e) => {
+              setIdempotencyKey(e.target.value);
+              setSubmitError(null);
+            }}
+            placeholder="e.g. idem_order_9104"
+            className="mt-1.5 w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-1.5 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
+          />
         </div>
 
         <div>
@@ -350,7 +393,7 @@ export function SendEventForm({
             ) : (
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {submitting ? 'Sending…' : 'Send Event'}
+            {submitting ? 'Queueing…' : 'Send Event'}
           </button>
         </div>
       </form>
@@ -362,23 +405,30 @@ export function SendEventForm({
         >
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
-                Returned Deliveries ({lastResult.deliveries.length})
-              </h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
+                  Queued Deliveries ({lastResult.response.deliveries.length})
+                </h3>
+                {lastResult.replayed && (
+                  <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                    Idempotent-Replayed
+                  </span>
+                )}
+              </div>
               <p className="mt-0.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
-                {lastResult.event.type} · {lastResult.event.id.slice(0, 8)}
+                {lastResult.response.event.type} · {lastResult.response.event.id.slice(0, 8)}
               </p>
             </div>
           </div>
 
-          {lastResult.deliveries.length === 0 ? (
+          {lastResult.response.deliveries.length === 0 ? (
             <div className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3 text-xs text-[var(--hr-text-muted)]">
               Event stored, but no active endpoints matched{' '}
-              <span className="font-mono font-medium">{lastResult.event.type}</span>.
+              <span className="font-mono font-medium">{lastResult.response.event.type}</span>.
             </div>
           ) : (
             <div className="space-y-2.5">
-              {lastResult.deliveries.map((delivery) => (
+              {lastResult.response.deliveries.map((delivery) => (
                 <div
                   key={delivery.id}
                   className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3"
@@ -390,7 +440,11 @@ export function SendEventForm({
                     </div>
                     <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--hr-text-subtle)]">
                       <span>HTTP {delivery.last_http_status ?? '—'}</span>
-                      <span>{delivery.last_duration_ms} ms</span>
+                      <span>
+                        {delivery.last_duration_ms !== null
+                          ? `${delivery.last_duration_ms} ms`
+                          : '—'}
+                      </span>
                     </div>
                   </div>
 
@@ -399,7 +453,9 @@ export function SendEventForm({
                   </p>
 
                   <p className="mt-1 text-xs text-[var(--hr-text-muted)]">
-                    {ERROR_CLASS_EXPLANATIONS[delivery.last_error_class]}
+                    {delivery.last_error_class
+                      ? ERROR_CLASS_EXPLANATIONS[delivery.last_error_class]
+                      : 'Queued for background worker delivery.'}
                   </p>
 
                   <div className="mt-2 flex justify-end">

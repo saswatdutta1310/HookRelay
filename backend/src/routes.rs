@@ -1,15 +1,18 @@
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::{get, post};
+use serde_json::Value;
 
 use crate::AppState;
+use crate::config::DEFAULT_MAX_ATTEMPTS;
 use crate::error::{ApiJson, ApiQuery, AppError, parse_uuid};
 use crate::models::{
-    AttemptResponse, CreateEndpointRequest, CreateEndpointResponse, CreateEventRequest,
-    CreateEventResponse, DataResponse, DeliveryListQuery, DeliveryResponse, EndpointResponse,
-    EventListItemResponse, EventResponse, HealthResponse, ListQuery, PageResponse,
+    AttemptResponse, BulkReplayRequest, BulkReplayResponse, CreateEndpointRequest,
+    CreateEndpointResponse, CreateEventResponse, DataResponse, DeliveryListQuery, DeliveryResponse,
+    EndpointResponse, EventListItemResponse, EventResponse, HealthResponse, ListQuery,
+    PageResponse, StatsResponse,
 };
 use crate::services::{endpoints, events};
 
@@ -22,13 +25,20 @@ pub fn router() -> Router<AppState> {
         .route("/v1/events", post(create_event).get(list_events))
         .route("/v1/events/{id}", get(get_event))
         .route("/v1/deliveries", get(list_deliveries))
+        .route("/v1/deliveries/replay", post(bulk_replay_deliveries))
         .route("/v1/deliveries/{id}", get(get_delivery))
+        .route("/v1/deliveries/{id}/replay", post(replay_delivery))
         .route("/v1/deliveries/{id}/attempts", get(list_delivery_attempts))
+        .route("/v1/stats", get(get_stats))
         .fallback(not_found_fallback)
 }
 
-async fn healthz() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
+async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+    let redis_up = state.redis.ping().await;
+    Json(HealthResponse {
+        status: "ok",
+        redis: if redis_up { "up" } else { "down" },
+    })
 }
 
 async fn create_endpoint(
@@ -58,10 +68,24 @@ async fn get_endpoint(
 
 async fn create_event(
     State(state): State<AppState>,
-    ApiJson(payload): ApiJson<CreateEventRequest>,
-) -> Result<(StatusCode, Json<CreateEventResponse>), AppError> {
-    let created = events::create_event(&state.db, &state.http, payload).await?;
-    Ok((StatusCode::CREATED, Json(created)))
+    headers: HeaderMap,
+    ApiJson(payload): ApiJson<Value>,
+) -> Result<(StatusCode, HeaderMap, Json<CreateEventResponse>), AppError> {
+    let idempotency_key = events::parse_idempotency_key(&headers)?;
+    let outcome = events::create_event(&state.db, payload, idempotency_key).await?;
+
+    let mut resp_headers = HeaderMap::new();
+    let status = if outcome.replayed {
+        resp_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
+        StatusCode::OK
+    } else {
+        if !outcome.response.deliveries.is_empty() {
+            state.redis.publish_wake().await;
+        }
+        StatusCode::ACCEPTED
+    };
+
+    Ok((status, resp_headers, Json(outcome.response)))
 }
 
 async fn list_events(
@@ -105,6 +129,32 @@ async fn list_delivery_attempts(
     let delivery_id = parse_uuid(&id, "delivery")?;
     let attempts = events::list_delivery_attempts(&state.db, delivery_id).await?;
     Ok(Json(attempts))
+}
+
+async fn replay_delivery(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DeliveryResponse>, AppError> {
+    let delivery_id = parse_uuid(&id, "delivery")?;
+    let delivery = events::replay_delivery(&state.db, delivery_id, DEFAULT_MAX_ATTEMPTS).await?;
+    state.redis.publish_wake().await;
+    Ok(Json(delivery))
+}
+
+async fn bulk_replay_deliveries(
+    State(state): State<AppState>,
+    ApiJson(payload): ApiJson<BulkReplayRequest>,
+) -> Result<Json<BulkReplayResponse>, AppError> {
+    let result = events::bulk_replay_deliveries(&state.db, payload, DEFAULT_MAX_ATTEMPTS).await?;
+    if result.replayed > 0 {
+        state.redis.publish_wake().await;
+    }
+    Ok(Json(result))
+}
+
+async fn get_stats(State(state): State<AppState>) -> Result<Json<StatsResponse>, AppError> {
+    let stats = events::get_stats(&state.db).await?;
+    Ok(Json(stats))
 }
 
 async fn not_found_fallback() -> AppError {
