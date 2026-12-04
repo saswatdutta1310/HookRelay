@@ -60,6 +60,8 @@ pub struct ClaimedDelivery {
     pub endpoint_id: Uuid,
     pub attempt_count: i32,
     pub max_attempts: i32,
+    pub previous_state: String,
+    pub recovered_lease: bool,
     pub endpoint_url: String,
     pub timeout_ms: i32,
     pub event_type: String,
@@ -80,9 +82,9 @@ pub async fn claim_deliveries(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let lease_i64 = i64::try_from(lease_secs).unwrap_or(60);
 
-    sqlx::query_as::<_, ClaimedDelivery>(
+    let claimed = sqlx::query_as::<_, ClaimedDelivery>(
         "WITH due AS ( \
-             SELECT id \
+             SELECT id, state AS previous_state, (state = 'delivering') AS recovered_lease \
              FROM deliveries \
              WHERE ( \
                  state IN ('pending', 'retrying') \
@@ -102,7 +104,8 @@ pub async fn claim_deliveries(
                  updated_at = now() \
              FROM due \
              WHERE d.id = due.id \
-             RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts \
+             RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
+                       due.previous_state, due.recovered_lease \
          ) \
          SELECT \
              c.id AS delivery_id, \
@@ -110,6 +113,8 @@ pub async fn claim_deliveries(
              c.endpoint_id, \
              c.attempt_count, \
              c.max_attempts, \
+             c.previous_state, \
+             c.recovered_lease, \
              ep.url AS endpoint_url, \
              ep.timeout_ms, \
              ev.type AS event_type, \
@@ -122,7 +127,22 @@ pub async fn claim_deliveries(
     .bind(limit_i64)
     .bind(lease_i64)
     .fetch_all(pool)
-    .await
+    .await?;
+
+    for item in &claimed {
+        tracing::debug!(
+            delivery_id = %item.delivery_id,
+            event_id = %item.event_id,
+            endpoint_id = %item.endpoint_id,
+            next_attempt_no = item.attempt_count + 1,
+            from_state = %item.previous_state,
+            to_state = "delivering",
+            recovered_lease = item.recovered_lease,
+            "claimed delivery"
+        );
+    }
+
+    Ok(claimed)
 }
 
 /// Execute one claimed delivery and record attempt + state transition in a single transaction.
@@ -144,6 +164,15 @@ pub async fn process_claimed_delivery(
         delivery_id: claimed.delivery_id,
         attempt_no,
     };
+
+    tracing::debug!(
+        delivery_id = %claimed.delivery_id,
+        event_id = %claimed.event_id,
+        endpoint_id = %claimed.endpoint_id,
+        attempt_no,
+        max_attempts = claimed.max_attempts,
+        "starting delivery attempt"
+    );
 
     let outcome = deliver_to_endpoint(http, &target).await;
     let now = Utc::now();
@@ -210,11 +239,16 @@ pub async fn process_claimed_delivery(
 
     tracing::debug!(
         delivery_id = %claimed.delivery_id,
+        event_id = %claimed.event_id,
+        endpoint_id = %claimed.endpoint_id,
         attempt_no,
-        state = next_state,
+        from_state = "delivering",
+        to_state = next_state,
         http_status = ?outcome.http_status,
         error_class,
-        "recorded delivery attempt"
+        duration_ms = outcome.duration_ms,
+        next_retry_at = ?next_retry_at,
+        "recorded delivery attempt and transitioned state"
     );
 
     Ok(())

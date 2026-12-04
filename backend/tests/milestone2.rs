@@ -1079,3 +1079,227 @@ async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
     server.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn failing_receiver_walks_pending_retrying_to_dead_with_retry_schedule_1_1_1() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let mock_app = Router::new().route(
+        "/always-fail",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::SERVICE_UNAVAILABLE, "still down")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    register_endpoint(&client, &base, &format!("http://{mock_addr}/always-fail")).await;
+
+    // Parse RETRY_SCHEDULE_SECS=1,1,1 and dispatch an event first so initial 'pending' is observed.
+    let schedule = hookrelay::config::parse_retry_schedule("1,1,1").unwrap();
+    assert_eq!(schedule, vec![1, 1, 1]);
+
+    let ev_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "schedule.walk", "data": { "seq": 1 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
+    let ev_body: Value = ev_resp.json().await.unwrap();
+    let delivery_id = Uuid::parse_str(ev_body["deliveries"][0]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(ev_body["deliveries"][0]["state"], "pending");
+
+    // 1 initial attempt + 3 retries (schedule 1,1,1) = 4 attempts to dead.
+    sqlx::query("UPDATE deliveries SET max_attempts = 4 WHERE id = $1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(50),
+        60,
+        RetryPolicy::new(schedule, 60),
+    )
+    .with_rng_factory(min_rng_factory());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let mut saw_retrying = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let final_delivery = loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "retrying" {
+            saw_retrying = true;
+            assert!(d["next_attempt_at"].is_string());
+        } else if d["state"] == "dead" {
+            break d;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "delivery did not reach dead in time: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert!(
+        saw_retrying,
+        "expected to observe intermediate retrying state"
+    );
+    assert_eq!(final_delivery["attempt_count"], 4);
+    assert_eq!(final_delivery["max_attempts"], 4);
+    assert_eq!(final_delivery["last_http_status"], 503);
+    assert_eq!(final_delivery["last_error_class"], "http_5xx");
+    assert_eq!(final_delivery["next_attempt_at"], Value::Null);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    let attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = attempts["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 4);
+    for (idx, item) in arr.iter().enumerate() {
+        assert_eq!(item["attempt_no"], (idx + 1) as i64);
+        assert_eq!(item["http_status"], 503);
+        assert_eq!(item["error_class"], "http_5xx");
+        if idx < 3 {
+            assert!(item["next_retry_at"].is_string());
+        } else {
+            assert_eq!(item["next_retry_at"], Value::Null);
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_concurrency_semaphore_bounds_in_flight_deliveries() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_clone = Arc::clone(&active);
+    let max_clone = Arc::clone(&max_active);
+
+    let mock_app = Router::new().route(
+        "/bounded",
+        post(move || {
+            let cur = Arc::clone(&active_clone);
+            let peak = Arc::clone(&max_clone);
+            async move {
+                let now_active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+                (StatusCode::OK, "ok")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    for _ in 0..5 {
+        register_endpoint(&client, &base, &format!("http://{mock_addr}/bounded")).await;
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        2,
+        Duration::from_millis(40),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    );
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let ev_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "concurrency.bound", "data": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
+    let ev_body: Value = ev_resp.json().await.unwrap();
+    let event_id = ev_body["event"]["id"].as_str().unwrap();
+    assert_eq!(ev_body["deliveries"].as_array().unwrap().len(), 5);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d_list: Value = client
+            .get(format!(
+                "{base}/v1/deliveries?event_id={event_id}&state=succeeded"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_list["data"].as_array().unwrap().len() == 5 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let observed_peak = max_active.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&observed_peak),
+        "expected peak concurrent deliveries in 1..=2, got {observed_peak}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}

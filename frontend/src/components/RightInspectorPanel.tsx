@@ -11,6 +11,7 @@ import {
 } from '../api/types';
 import { formatIso } from '../utils/format';
 import type { InspectorTarget } from './CenterStreamPanel';
+import { DeliveryTimelineWaterfall } from './DeliveryTimelineWaterfall';
 import { OneTimeSecretCard } from './OneTimeSecretCard';
 import { RegisterEndpointForm } from './RegisterEndpointForm';
 import { SendEventForm } from './SendEventForm';
@@ -68,10 +69,18 @@ export function RightInspectorPanel({
     data: Delivery[];
   }>({ eventId: null, data: [] });
 
+  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+
   const deliveryId = target?.kind === 'delivery' ? target.item.id : null;
   const deliveryAttemptCount = target?.kind === 'delivery' ? target.item.attempt_count : null;
   const deliveryState = target?.kind === 'delivery' ? target.item.state : null;
   const eventId = target?.kind === 'event' ? target.item.id : null;
+
+  const handleSelectWaterfallAttempt = (attemptId: string) => {
+    setSelectedAttemptId(attemptId);
+    const element = document.getElementById(`attempt-detail-${attemptId}`);
+    element?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
 
   useEffect(() => {
     if (!deliveryId) return;
@@ -330,6 +339,16 @@ export function RightInspectorPanel({
                   )}
                 </dl>
 
+                <DeliveryTimelineWaterfall
+                  delivery={target.item}
+                  attempts={attempts}
+                  loading={attemptsLoading}
+                  replayingId={replayingId}
+                  selectedAttemptId={selectedAttemptId}
+                  onSelectAttempt={handleSelectWaterfallAttempt}
+                  onReplayDelivery={onReplayDelivery}
+                />
+
                 <div>
                   <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
                     <Clock className="h-3.5 w-3.5" aria-hidden="true" />
@@ -351,7 +370,12 @@ export function RightInspectorPanel({
                       {attempts.map((attempt) => (
                         <li
                           key={attempt.id}
-                          className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3.5"
+                          id={`attempt-detail-${attempt.id}`}
+                          className={
+                            selectedAttemptId === attempt.id
+                              ? 'rounded-lg border border-[var(--hr-accent)] bg-[var(--hr-panel-muted)] p-3.5 transition-colors'
+                              : 'rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3.5 transition-colors'
+                          }
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span className="font-mono font-semibold text-[var(--hr-text)]">
