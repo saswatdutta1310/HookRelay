@@ -196,3 +196,24 @@
   - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
   - Vite SSR render + mock Task D3 verification -> passed (`StatsBar` 6 metrics, `LeftNavPanel` `Dead letters` tab, `DeliveriesTableView` live `retry in ...` countdown + `Replay all dead`, `ConfirmDialog` `alertdialog`, `ToastRegion`, `replayDelivery` -> `409 invalid_state`, and endpoint-scoped `bulkReplayDeliveries`).
+
+## Task D4: Delivery Drawer Timeline / Waterfall, Backoff Gaps, Scheduled Marker, Dead End State, and Text Alternative
+- **Status**: Completed
+- **Skills used**: `react-patterns`, `typescript-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/api/mock.ts](file:///home/dutta/hookrelay/frontend/src/api/mock.ts): expanded seeded dead delivery `del4Id` (`attempt_count: 8`) to a full 8-attempt retry chain across `connect`, `http_5xx`, and `timeout` with increasing `next_retry_at` backoff gaps, and set seeded retrying delivery `del3Id` to `Date.now() + 252_000` (`4m 12s`) so both long retry chains and live scheduled retry markers are immediately inspectable on the mock.
+  - Created [frontend/src/components/DeliveryTimelineWaterfall.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveryTimelineWaterfall.tsx):
+    - Renders one keyboard-focusable bar per attempt sized proportionally to `duration_ms` (clamped minimum width for small durations), colored by `error_class`, and paired with plain-language outcome labels + `ERROR_CLASS_EXPLANATIONS`.
+    - Computes and labels backoff gaps between attempts from `next_retry_at` (`Backoff gap: …`).
+    - Renders a live-updating dashed marker (`next attempt in …`) for scheduled `retrying`/`pending` deliveries and a `"dead: attempts exhausted"` end-state card with an inline `Replay` button for `dead` deliveries.
+    - Provides both a keyboard-accessible `Waterfall` / `Text list` view toggle and an `sr-only` (when in waterfall mode) semantic `<ol aria-label="Delivery timeline text alternative">` for screen readers, stacked cleanly for small screens.
+  - Updated [frontend/src/components/RightInspectorPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/RightInspectorPanel.tsx): integrated `DeliveryTimelineWaterfall` above the detailed Attempts list so activating any waterfall bar highlights and scrolls to the corresponding attempt card and response snippet.
+- **Assumptions**:
+  - Stacked attempt bars vertically rather than along a horizontal time axis so 8+ attempt chains remain readable inside narrow mobile/drawer viewports (`<= 448px`) without horizontal scrolling.
+  - Backoff gaps use `next_retry_at - (started_at + duration_ms)` (falling back to `next_retry_at - started_at` when negative, or `nextAttempt.started_at` when `next_retry_at` is null) so both sub-second mock retries and multi-hour backoffs display accurate durations.
+- **Quality gates & verification**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+  - Vite SSR render + mock Task D4 verification -> passed (`del3Id` 3-attempt retrying chain with `Backoff gap:`, `next attempt in 4m ...`, and `Delivery timeline text alternative`; `del4Id` 8-attempt long retry chain across `connect`/`http_5xx`/`timeout` ending in `dead: attempts exhausted` + `Replay` button; `RightInspectorPanel` SSR render check).

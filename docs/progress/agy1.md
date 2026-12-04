@@ -316,3 +316,22 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 18 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (54 passed, 0 failed).
+
+---
+
+## Task C4: Tokio Delivery Worker, Lease Recovery, Redis Wake/Postgres Fallback, & Graceful Shutdown (`services/worker.rs`)
+
+- **Status**: Complete
+- **Skills used**:
+  - `rust-async-patterns` & `graceful-shutdown` — verified `Semaphore`-bounded `WORKER_CONCURRENCY` `JoinSet`, Redis `hookrelay:wake` pub/sub subscriber with automatic reconnect + Postgres polling fallback, and `SIGTERM`/`SIGINT` graceful drain up to 30s (`main.rs` + `worker.rs`).
+  - `postgres-best-practices` — `claim_deliveries` atomically claims due/lease-expired deliveries via `FOR UPDATE SKIP LOCKED`, sets `locked_until`, captures `previous_state` and `recovered_lease`, and `process_claimed_delivery` persists `delivery_attempts` + `deliveries` transitions in one transaction via `retry::RetryPolicy::decide`.
+  - `api-security-best-practices` — added structured tracing for every claim, attempt start, and attempt outcome/state transition (`from_state`, `to_state`, `recovered_lease`, `http_status`, `error_class`, `duration_ms`, `next_retry_at`) without logging secrets, payloads, or response bodies.
+  - `rust-testing` & `verification-before-completion` — added `failing_receiver_walks_pending_retrying_to_dead_with_retry_schedule_1_1_1` and `worker_concurrency_semaphore_bounds_in_flight_deliveries` in `tests/milestone2.rs` and verified all Rust quality gates.
+- **Dependencies added (`cargo add`)**: None (reused `tokio`, `sqlx`, `tracing`, `chrono`, `uuid`).
+- **Assumptions**:
+  - Claim, attempt-start, and state-transition worker events log at `tracing::debug!` (enabled by default under `RUST_LOG=info,hookrelay=debug`) to keep `info` logs high-level while preserving full observability without payloads or secrets.
+  - `failing_receiver_walks_pending_retrying_to_dead_with_retry_schedule_1_1_1` uses `parse_retry_schedule("1,1,1")` with `max_attempts = 4` (1 initial attempt + 3 retries) so the full `pending -> retrying -> ... -> dead` walk completes deterministically in ~3 seconds.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 20 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (56 passed, 0 failed).
