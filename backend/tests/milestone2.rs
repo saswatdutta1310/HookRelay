@@ -920,3 +920,162 @@ async fn retry_after_header_on_429_sets_bounded_next_retry_at_in_db() {
     server.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
+    let db = IsolatedDb::new().await;
+
+    // Bind and drop an ephemeral port so Redis is guaranteed unreachable (best-effort publish).
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let dead_redis_url = format!("redis://127.0.0.1:{closed_port}");
+
+    let (base, _state, server) = start_api(db.pool.clone(), &dead_redis_url).await;
+    let client = Client::new();
+
+    // Register one endpoint matching only "order.created".
+    let ep_id = register_endpoint(&client, &base, "https://example.com/orders").await;
+    sqlx::query("UPDATE endpoints SET event_types = ARRAY['order.created'] WHERE id = $1")
+        .bind(ep_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // 1. First POST with Idempotency-Key succeeds with 202 even when Redis is down.
+    let key = format!("idem-seq-{}", Uuid::new_v4());
+    let first_resp = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &key)
+        .json(&json!({
+            "type": "order.created",
+            "data": { "b": 2, "a": 1 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_resp.status(), StatusCode::ACCEPTED);
+    assert!(first_resp.headers().get("idempotent-replayed").is_none());
+    let first_body: Value = first_resp.json().await.unwrap();
+    assert_eq!(first_body["deliveries"].as_array().unwrap().len(), 1);
+    let delivery = &first_body["deliveries"][0];
+    assert_eq!(delivery["state"], "pending");
+    assert_eq!(delivery["attempt_count"], 0);
+    assert_eq!(delivery["max_attempts"], 8);
+    assert!(delivery["next_attempt_at"].is_string());
+    assert_eq!(delivery["last_http_status"], Value::Null);
+    assert_eq!(delivery["last_error_class"], Value::Null);
+    assert_eq!(delivery["last_duration_ms"], Value::Null);
+
+    // 2. Sequential replay with reordered JSON keys returns 200 + Idempotent-Replayed: true and exact body.
+    let replay_resp = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &key)
+        .header("content-type", "application/json")
+        .body(r#"{"data":{"a":1,"b":2},"type":"order.created"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    assert_eq!(
+        replay_resp
+            .headers()
+            .get("idempotent-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let replay_body: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replay_body, first_body);
+
+    // 3. Same Idempotency-Key with different event type returns 409 idempotency_conflict.
+    let type_conflict = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &key)
+        .json(&json!({
+            "type": "order.cancelled",
+            "data": { "b": 2, "a": 1 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(type_conflict.status(), StatusCode::CONFLICT);
+    let type_conflict_body: Value = type_conflict.json().await.unwrap();
+    assert_eq!(type_conflict_body["error"]["code"], "idempotency_conflict");
+
+    // 4. GET /v1/events reflects pending=1 in delivery_counts and only 1 event exists.
+    let events_list: Value = client
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ev_items = events_list["data"].as_array().unwrap();
+    assert_eq!(ev_items.len(), 1);
+    assert_eq!(
+        ev_items[0]["delivery_counts"],
+        json!({
+            "pending": 1,
+            "delivering": 0,
+            "retrying": 0,
+            "succeeded": 0,
+            "dead": 0
+        })
+    );
+
+    // 5. Idempotency replay with 0 matching endpoints still returns 202 then 200 + empty deliveries.
+    let empty_key = format!("idem-empty-{}", Uuid::new_v4());
+    let empty_first = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &empty_key)
+        .json(&json!({ "type": "unmatched.event", "data": { "x": 1 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_first.status(), StatusCode::ACCEPTED);
+    let empty_first_body: Value = empty_first.json().await.unwrap();
+    assert_eq!(empty_first_body["deliveries"], json!([]));
+
+    let empty_replay = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &empty_key)
+        .json(&json!({ "type": "unmatched.event", "data": { "x": 1 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_replay.status(), StatusCode::OK);
+    assert_eq!(
+        empty_replay
+            .headers()
+            .get("idempotent-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let empty_replay_body: Value = empty_replay.json().await.unwrap();
+    assert_eq!(empty_replay_body, empty_first_body);
+
+    // 6. Without Idempotency-Key, identical POSTs create distinct events.
+    let no_key_1: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "unmatched.event", "data": { "x": 1 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let no_key_2: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "unmatched.event", "data": { "x": 1 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(no_key_1["event"]["id"], no_key_2["event"]["id"]);
+
+    server.abort();
+    db.cleanup().await;
+}

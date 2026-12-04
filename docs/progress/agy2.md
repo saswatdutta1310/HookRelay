@@ -176,3 +176,23 @@
   - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
   - Vite SSR render + mock lifecycle/idempotency verification -> passed (`SendEventForm` static render with `Idempotency-Key`/`Generate`/`Send twice`, `202` pending -> `200` `Idempotent-Replayed: true`, `409 idempotency_conflict`, and settled `succeeded`/`dead` states after mock worker cycle).
+
+## Task D3: Stats Bar, Live Countdowns, 2s In-Flight Auto-Poll, Dead Letters Tab, Confirm Dialog, and Toasts
+- **Status**: Completed
+- **Skills used**: `react-patterns`, `typescript-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/utils/format.ts](file:///home/dutta/hookrelay/frontend/src/utils/format.ts): added `formatDurationSecs` (for `oldest_pending_age_secs`) and `formatCountdown` (for live `next_attempt_at` countdowns on `retrying`/`pending` rows).
+  - Created [frontend/src/components/StatsBar.tsx](file:///home/dutta/hookrelay/frontend/src/components/StatsBar.tsx): displays `pending`, `delivering`, `retrying`, `succeeded`, `dead`, and `oldest pending age` from `GET /v1/stats` with clickable state tiles that filter Deliveries or open Dead letters.
+  - Created [frontend/src/components/ConfirmDialog.tsx](file:///home/dutta/hookrelay/frontend/src/components/ConfirmDialog.tsx): accessible `alertdialog` modal with `Escape` support and loading state for confirming `"Replay all dead"` with the exact target endpoint/filter and delivery count.
+  - Created [frontend/src/components/ToastRegion.tsx](file:///home/dutta/hookrelay/frontend/src/components/ToastRegion.tsx): accessible bottom-right toast notifications (`success`, `info`, `warning`, `error`) with auto-dismiss and manual dismiss.
+  - Updated [frontend/src/components/DeliveriesTableView.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.tsx): added 1-second live `next_attempt_at` countdowns (`retry in …` / `next in …` / `due now`) on `retrying` and `pending` rows, `deadLettersMode` (`state=dead`), per-row `Replay` buttons, and `"Replay all dead"` action wired to the confirmation dialog.
+  - Updated [frontend/src/components/LeftNavPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LeftNavPanel.tsx), [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx), and [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx): added the `"Dead letters"` navigation tab (`state=dead`), mounted `StatsBar`, switched auto-poll to `2000 ms` (`IN_FLIGHT_POLL_INTERVAL_MS`) active while work is in flight (`pending`/`delivering`/`retrying`), added exact dead-count resolution for `"Replay all dead"` behind `ConfirmDialog`, and handled `409 invalid_state` gracefully with a warning toast + automatic list refresh.
+- **Assumptions**:
+  - When `"Dead letters"` is active and all pages are loaded (`next_cursor === null`), the confirmation dialog uses `deliveries.length` directly; otherwise it queries `GET /v1/deliveries?state=dead` (capped at `1000`, matching backend `MAX_BULK_REPLAY_LIMIT`) to show the exact count for the selected endpoint/filters.
+  - Auto-polling runs at `2000 ms` while `Auto 2s` is enabled and any delivery is `pending`, `delivering`, or `retrying`, and pauses automatically once all work settles.
+- **Quality gates & verification**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+  - Vite SSR render + mock Task D3 verification -> passed (`StatsBar` 6 metrics, `LeftNavPanel` `Dead letters` tab, `DeliveriesTableView` live `retry in ...` countdown + `Replay all dead`, `ConfirmDialog` `alertdialog`, `ToastRegion`, `replayDelivery` -> `409 invalid_state`, and endpoint-scoped `bulkReplayDeliveries`).

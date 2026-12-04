@@ -10,6 +10,7 @@ import { formatTimestamp } from '../utils/format';
 import { DeliveriesTableView } from './DeliveriesTableView';
 import { EventsListView } from './EventsListView';
 import type { NavSection } from './LeftNavPanel';
+import { StatsBar } from './StatsBar';
 import { EndpointStatusBadge } from './StatusBadge';
 
 export type InspectorTarget =
@@ -27,7 +28,9 @@ interface CenterStreamPanelProps {
   loadingMore: boolean;
   replayingId: string | null;
   bulkReplaying: boolean;
+  preparingBulkReplay: boolean;
   autoRefreshEnabled: boolean;
+  hasWorkInFlight: boolean;
   onToggleAutoRefresh: () => void;
   lastUpdatedAt: string | null;
   error: string | null;
@@ -37,9 +40,10 @@ interface CenterStreamPanelProps {
   deliveries: Delivery[];
   deliveriesCursor: string | null;
   stats: StatsResponse | null;
+  onSelectStatsState: (state: DeliveryState) => void;
   onLoadMoreDeliveries: () => void;
   onReplayDelivery: (deliveryId: string) => void;
-  onBulkReplayDead: () => void;
+  onRequestBulkReplayDead: () => void;
   deliveryStateFilter: DeliveryState | 'all';
   onChangeDeliveryStateFilter: (state: DeliveryState | 'all') => void;
   selectedEndpointFilter: string | null;
@@ -65,7 +69,9 @@ export function CenterStreamPanel({
   loadingMore,
   replayingId,
   bulkReplaying,
+  preparingBulkReplay,
   autoRefreshEnabled,
+  hasWorkInFlight,
   onToggleAutoRefresh,
   lastUpdatedAt,
   error,
@@ -75,9 +81,10 @@ export function CenterStreamPanel({
   deliveries,
   deliveriesCursor,
   stats,
+  onSelectStatsState,
   onLoadMoreDeliveries,
   onReplayDelivery,
-  onBulkReplayDead,
+  onRequestBulkReplayDead,
   deliveryStateFilter,
   onChangeDeliveryStateFilter,
   selectedEndpointFilter,
@@ -98,9 +105,11 @@ export function CenterStreamPanel({
   const sectionTitle =
     section === 'deliveries'
       ? 'Deliveries'
-      : section === 'events'
-        ? 'Events'
-        : 'Registered Endpoints';
+      : section === 'dead-letters'
+        ? 'Dead Letters'
+        : section === 'events'
+          ? 'Events'
+          : 'Registered Endpoints';
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)]">
@@ -112,6 +121,8 @@ export function CenterStreamPanel({
           <p className="text-xs text-[var(--hr-text-subtle)]">
             {section === 'deliveries' &&
               'Filter by state, endpoint, or event; inspect attempts or replay dead-lettered deliveries.'}
+            {section === 'dead-letters' &&
+              'Exhausted deliveries (state=dead). Replay individual rows or all dead deliveries for the selected endpoint.'}
             {section === 'events' &&
               'Ingested JSON events ordered newest first with delivery state counts.'}
             {section === 'endpoints' &&
@@ -155,7 +166,7 @@ export function CenterStreamPanel({
             type="button"
             role="switch"
             aria-checked={autoRefreshEnabled}
-            aria-label="Toggle automatic 3-second refresh"
+            aria-label="Toggle automatic 2-second polling while work is in flight"
             onClick={onToggleAutoRefresh}
             className={
               autoRefreshEnabled
@@ -165,12 +176,18 @@ export function CenterStreamPanel({
           >
             <span
               className={
-                autoRefreshEnabled
+                autoRefreshEnabled && hasWorkInFlight
                   ? 'h-2 w-2 animate-pulse rounded-full bg-emerald-500'
-                  : 'h-2 w-2 rounded-full bg-slate-400'
+                  : autoRefreshEnabled
+                    ? 'h-2 w-2 rounded-full bg-emerald-500/60'
+                    : 'h-2 w-2 rounded-full bg-slate-400'
               }
             />
-            {autoRefreshEnabled ? 'Auto 3s' : 'Auto off'}
+            {autoRefreshEnabled
+              ? hasWorkInFlight
+                ? 'Live 2s'
+                : 'Auto 2s (idle)'
+              : 'Auto off'}
           </button>
 
           <button
@@ -187,6 +204,12 @@ export function CenterStreamPanel({
           </button>
         </div>
       </header>
+
+      <StatsBar
+        stats={stats}
+        loading={loading}
+        onSelectState={onSelectStatsState}
+      />
 
       {error && (
         <div
@@ -211,7 +234,7 @@ export function CenterStreamPanel({
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {section === 'deliveries' && (
+        {(section === 'deliveries' || section === 'dead-letters') && (
           <DeliveriesTableView
             deliveries={deliveries}
             endpoints={endpoints}
@@ -222,7 +245,9 @@ export function CenterStreamPanel({
             loadingMore={loadingMore}
             replayingId={replayingId}
             bulkReplaying={bulkReplaying}
-            stateFilter={deliveryStateFilter}
+            preparingBulkReplay={preparingBulkReplay}
+            deadLettersMode={section === 'dead-letters'}
+            stateFilter={section === 'dead-letters' ? 'dead' : deliveryStateFilter}
             endpointFilter={selectedEndpointFilter}
             eventFilter={selectedEventFilter}
             selectedDeliveryId={
@@ -236,7 +261,7 @@ export function CenterStreamPanel({
               onSelectTarget({ kind: 'delivery', item: delivery })
             }
             onReplayDelivery={onReplayDelivery}
-            onBulkReplayDead={onBulkReplayDead}
+            onRequestBulkReplayDead={onRequestBulkReplayDead}
             onLoadMore={onLoadMoreDeliveries}
           />
         )}

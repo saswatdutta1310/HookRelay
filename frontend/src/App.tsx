@@ -1,27 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
-import type {
-  CreateEndpointResponse,
-  CreateEventResult,
-  Delivery,
-  DeliveryCounts,
-  DeliveryState,
-  Endpoint,
-  EventListItem,
-  StatsResponse,
+import {
+  ApiHttpError,
+  type CreateEndpointResponse,
+  type CreateEventResult,
+  type Delivery,
+  type DeliveryCounts,
+  type DeliveryState,
+  type Endpoint,
+  type EventListItem,
+  type StatsResponse,
 } from './api/types';
 import {
   CenterStreamPanel,
   type InspectorTarget,
 } from './components/CenterStreamPanel';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { LeftNavPanel, type NavSection } from './components/LeftNavPanel';
 import {
   RightInspectorPanel,
   type EphemeralSecret,
 } from './components/RightInspectorPanel';
+import { ToastRegion, type ToastItem, type ToastVariant } from './components/ToastRegion';
 
 const PAGE_LIMIT = 20;
-const AUTO_REFRESH_INTERVAL_MS = 3000;
+const IN_FLIGHT_POLL_INTERVAL_MS = 2000;
+const TOAST_TTL_MS = 5000;
+const MAX_BULK_REPLAY_LIMIT = 1000;
 
 function countDeliveryStates(deliveries: Delivery[]): DeliveryCounts {
   const counts: DeliveryCounts = {
@@ -73,6 +78,15 @@ export function App() {
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [replayingId, setReplayingId] = useState<string | null>(null);
   const [bulkReplaying, setBulkReplaying] = useState<boolean>(false);
+  const [preparingBulkReplay, setPreparingBulkReplay] = useState<boolean>(false);
+  const [bulkReplayPrompt, setBulkReplayPrompt] = useState<{
+    count: number;
+    capped: boolean;
+    endpointId: string | null;
+    endpointLabel: string;
+    eventId: string | null;
+  } | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +94,59 @@ export function App() {
   const [oneTimeSecret, setOneTimeSecret] = useState<EphemeralSecret | null>(null);
 
   const refreshInFlightRef = useRef<boolean>(false);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    const timerId = toastTimersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (variant: ToastVariant, title: string, message?: string) => {
+      const id = crypto.randomUUID();
+      setToasts((prev) => [...prev.slice(-3), { id, variant, title, message }]);
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, TOAST_TTL_MS);
+      toastTimersRef.current.set(id, timerId);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timerId of timers.values()) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const effectiveDeliveryState: DeliveryState | undefined =
+    section === 'dead-letters'
+      ? 'dead'
+      : deliveryStateFilter === 'all'
+        ? undefined
+        : deliveryStateFilter;
+
+  const hasWorkInFlight = Boolean(
+    (stats &&
+      (stats.deliveries.pending > 0 ||
+        stats.deliveries.delivering > 0 ||
+        stats.deliveries.retrying > 0)) ||
+      deliveries.some(
+        (d) =>
+          d.state === 'pending' ||
+          d.state === 'delivering' ||
+          d.state === 'retrying',
+      ),
+  );
 
   const selectTarget = useCallback((next: InspectorTarget) => {
     setOneTimeSecret(null);
@@ -135,7 +202,7 @@ export function App() {
         if (selectedEventFilter && del.event_id !== selectedEventFilter) {
           return false;
         }
-        if (deliveryStateFilter !== 'all' && del.state !== deliveryStateFilter) {
+        if (effectiveDeliveryState && del.state !== effectiveDeliveryState) {
           return false;
         }
         return true;
@@ -146,7 +213,7 @@ export function App() {
       }
       void apiClient.getStats().then(setStats).catch(() => {});
     },
-    [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter],
+    [effectiveDeliveryState, selectedEndpointFilter, selectedEventFilter],
   );
 
   const handleEventDeliveriesUpdated = useCallback(
@@ -172,6 +239,32 @@ export function App() {
           : null,
     );
   }, [deliveries, endpoints]);
+
+  const handleSelectSection = useCallback(
+    (nextSection: NavSection) => {
+      if (
+        (nextSection === 'deliveries' || nextSection === 'dead-letters') &&
+        nextSection !== section
+      ) {
+        setRefreshing(true);
+      }
+      setSection(nextSection);
+    },
+    [section],
+  );
+
+  const handleSelectStatsState = useCallback(
+    (state: DeliveryState) => {
+      setRefreshing(true);
+      if (state === 'dead') {
+        setSection('dead-letters');
+        return;
+      }
+      setDeliveryStateFilter(state);
+      setSection('deliveries');
+    },
+    [],
+  );
 
   const handleFilterDeliveriesByEvent = useCallback((eventId: string) => {
     setRefreshing(true);
@@ -211,11 +304,11 @@ export function App() {
         limit: PAGE_LIMIT,
         endpoint_id: selectedEndpointFilter ?? undefined,
         event_id: selectedEventFilter ?? undefined,
-        state: deliveryStateFilter === 'all' ? undefined : deliveryStateFilter,
+        state: effectiveDeliveryState,
       }),
     ]);
     return { healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes };
-  }, [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter]);
+  }, [effectiveDeliveryState, selectedEndpointFilter, selectedEventFilter]);
 
   const applyConsolePayload = useCallback(
     ({
@@ -286,43 +379,171 @@ export function App() {
     async (deliveryId: string) => {
       if (replayingId) return;
       setReplayingId(deliveryId);
-      setError(null);
       try {
         const updated = await apiClient.replayDelivery(deliveryId);
         setDeliveries((prev) =>
-          prev.map((d) => (d.id === deliveryId ? updated : d)),
+          section === 'dead-letters'
+            ? prev.filter((d) => d.id !== deliveryId)
+            : prev.map((d) => (d.id === deliveryId ? updated : d)),
         );
         setSelectedTarget((prev) =>
           prev?.kind === 'delivery' && prev.item.id === deliveryId
             ? { kind: 'delivery', item: updated }
             : prev,
         );
+        pushToast(
+          'success',
+          'Delivery queued for replay',
+          `${updated.endpoint_url.replace(/^https?:\/\//, '')} reset to pending.`,
+        );
         void runRefresh(true);
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : 'Failed to replay delivery');
+        if (err instanceof ApiHttpError && (err.status === 409 || err.code === 'invalid_state')) {
+          pushToast(
+            'warning',
+            'Delivery cannot be replayed',
+            'Only dead deliveries can be replayed. This delivery may have already changed state — refreshing list.',
+          );
+          void runRefresh(true);
+          return;
+        }
+        pushToast(
+          'error',
+          'Replay failed',
+          err instanceof Error ? err.message : 'Failed to replay delivery.',
+        );
       } finally {
         setReplayingId(null);
       }
     },
-    [replayingId, runRefresh],
+    [pushToast, replayingId, runRefresh, section],
   );
 
-  const handleBulkReplayDead = useCallback(async () => {
-    if (bulkReplaying) return;
+  const handleRequestBulkReplayDead = useCallback(async () => {
+    if (preparingBulkReplay || bulkReplaying) return;
+    const endpointId = selectedEndpointFilter;
+    const eventId = selectedEventFilter;
+    const endpointObj = endpointId
+      ? endpoints.find((ep) => ep.id === endpointId)
+      : undefined;
+    const endpointLabel = endpointObj
+      ? endpointObj.url.replace(/^https?:\/\//, '')
+      : endpointId
+        ? endpointId.slice(0, 8)
+        : 'all endpoints';
+
+    let count = 0;
+    let capped = false;
+
+    if (section === 'dead-letters' && deliveriesCursor === null) {
+      count = deliveries.filter((d) => d.state === 'dead').length;
+    } else {
+      setPreparingBulkReplay(true);
+      try {
+        let cursor: string | undefined;
+        do {
+          const page = await apiClient.listDeliveries({
+            state: 'dead',
+            endpoint_id: endpointId ?? undefined,
+            event_id: eventId ?? undefined,
+            limit: 200,
+            cursor,
+          });
+          count += page.data.length;
+          if (count >= MAX_BULK_REPLAY_LIMIT) {
+            count = MAX_BULK_REPLAY_LIMIT;
+            capped = true;
+            break;
+          }
+          cursor = page.next_cursor ?? undefined;
+        } while (cursor);
+      } catch (err: unknown) {
+        pushToast(
+          'error',
+          'Could not count dead deliveries',
+          err instanceof Error ? err.message : 'Failed to query dead deliveries.',
+        );
+        setPreparingBulkReplay(false);
+        return;
+      } finally {
+        setPreparingBulkReplay(false);
+      }
+    }
+
+    if (count === 0) {
+      pushToast(
+        'info',
+        'No dead deliveries to replay',
+        `There are no dead deliveries matching ${endpointLabel}.`,
+      );
+      void runRefresh(true);
+      return;
+    }
+
+    setBulkReplayPrompt({
+      count,
+      capped,
+      endpointId,
+      endpointLabel,
+      eventId,
+    });
+  }, [
+    bulkReplaying,
+    deliveries,
+    deliveriesCursor,
+    endpoints,
+    preparingBulkReplay,
+    pushToast,
+    runRefresh,
+    section,
+    selectedEndpointFilter,
+    selectedEventFilter,
+  ]);
+
+  const handleConfirmBulkReplayDead = useCallback(async () => {
+    if (!bulkReplayPrompt || bulkReplaying) return;
     setBulkReplaying(true);
-    setError(null);
     try {
-      await apiClient.bulkReplayDeliveries({
-        endpoint_id: selectedEndpointFilter ?? undefined,
-        event_id: selectedEventFilter ?? undefined,
+      const res = await apiClient.bulkReplayDeliveries({
+        endpoint_id: bulkReplayPrompt.endpointId ?? undefined,
+        event_id: bulkReplayPrompt.eventId ?? undefined,
       });
+      const label = bulkReplayPrompt.endpointLabel;
+      setBulkReplayPrompt(null);
+      if (res.replayed > 0) {
+        pushToast(
+          'success',
+          `Replayed ${res.replayed} dead ${res.replayed === 1 ? 'delivery' : 'deliveries'}`,
+          `Queued for ${label}.`,
+        );
+      } else {
+        pushToast(
+          'info',
+          'No dead deliveries were replayed',
+          'Matching deliveries may have already changed state.',
+        );
+      }
       await runRefresh(true);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to bulk replay dead deliveries');
+      setBulkReplayPrompt(null);
+      if (err instanceof ApiHttpError && (err.status === 409 || err.code === 'invalid_state')) {
+        pushToast(
+          'warning',
+          'Bulk replay skipped',
+          `${err.message} Refreshing list.`,
+        );
+        void runRefresh(true);
+        return;
+      }
+      pushToast(
+        'error',
+        'Bulk replay failed',
+        err instanceof Error ? err.message : 'Failed to replay dead deliveries.',
+      );
     } finally {
       setBulkReplaying(false);
     }
-  }, [bulkReplaying, runRefresh, selectedEndpointFilter, selectedEventFilter]);
+  }, [bulkReplayPrompt, bulkReplaying, pushToast, runRefresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -350,15 +571,15 @@ export function App() {
   }, [applyConsolePayload, fetchConsolePayload]);
 
   useEffect(() => {
-    if (!autoRefreshEnabled) return;
+    if (!autoRefreshEnabled || !hasWorkInFlight) return;
     const timerId = window.setInterval(() => {
       void runRefresh(true);
-    }, AUTO_REFRESH_INTERVAL_MS);
+    }, IN_FLIGHT_POLL_INTERVAL_MS);
 
     return () => {
       window.clearInterval(timerId);
     };
-  }, [autoRefreshEnabled, runRefresh]);
+  }, [autoRefreshEnabled, hasWorkInFlight, runRefresh]);
 
   const handleLoadMoreDeliveries = async () => {
     if (!deliveriesCursor || loadingMore) return;
@@ -369,7 +590,7 @@ export function App() {
         cursor: deliveriesCursor,
         endpoint_id: selectedEndpointFilter ?? undefined,
         event_id: selectedEventFilter ?? undefined,
-        state: deliveryStateFilter === 'all' ? undefined : deliveryStateFilter,
+        state: effectiveDeliveryState,
       });
       setDeliveries((prev) => mergeUniqueById(prev, res.data));
       setDeliveriesCursor(res.next_cursor);
@@ -415,7 +636,7 @@ export function App() {
     <div className="flex min-h-screen flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-screen lg:flex-row lg:overflow-hidden">
       <LeftNavPanel
         activeSection={section}
-        onSelectSection={setSection}
+        onSelectSection={handleSelectSection}
         onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
         onOpenSendEvent={handleOpenSendEvent}
         healthStatus={healthStatus}
@@ -425,6 +646,9 @@ export function App() {
         endpoints={endpoints}
         counts={{
           deliveries: deliveries.length,
+          'dead-letters':
+            stats?.deliveries.dead ??
+            deliveries.filter((d) => d.state === 'dead').length,
           events: events.length,
           endpoints: endpoints.length,
         }}
@@ -439,7 +663,9 @@ export function App() {
         loadingMore={loadingMore}
         replayingId={replayingId}
         bulkReplaying={bulkReplaying}
+        preparingBulkReplay={preparingBulkReplay}
         autoRefreshEnabled={autoRefreshEnabled}
+        hasWorkInFlight={hasWorkInFlight}
         onToggleAutoRefresh={() => setAutoRefreshEnabled((prev) => !prev)}
         lastUpdatedAt={lastUpdatedAt}
         error={error}
@@ -449,9 +675,10 @@ export function App() {
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
         stats={stats}
+        onSelectStatsState={handleSelectStatsState}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}
         onReplayDelivery={(id) => void handleReplayDelivery(id)}
-        onBulkReplayDead={() => void handleBulkReplayDead()}
+        onRequestBulkReplayDead={() => void handleRequestBulkReplayDead()}
         deliveryStateFilter={deliveryStateFilter}
         onChangeDeliveryStateFilter={handleChangeDeliveryStateFilter}
         selectedEndpointFilter={selectedEndpointFilter}
@@ -487,6 +714,51 @@ export function App() {
         onCancelComposer={handleCancelComposer}
         onDismissSecret={() => setOneTimeSecret(null)}
       />
+
+      <ConfirmDialog
+        open={bulkReplayPrompt !== null}
+        title="Replay all dead deliveries?"
+        description={
+          bulkReplayPrompt ? (
+            <>
+              <p>
+                This will re-queue{' '}
+                <strong className="font-mono tabular-nums text-[var(--hr-text)]">
+                  {bulkReplayPrompt.count}
+                  {bulkReplayPrompt.capped ? '+' : ''}
+                </strong>{' '}
+                dead{' '}
+                {bulkReplayPrompt.count === 1 ? 'delivery' : 'deliveries'} for{' '}
+                <code className="rounded bg-[var(--hr-panel-muted)] px-1 py-0.5 font-mono text-[11px] text-[var(--hr-text)]">
+                  {bulkReplayPrompt.endpointLabel}
+                </code>
+                {bulkReplayPrompt.eventId
+                  ? ` (filtered to event ${bulkReplayPrompt.eventId.slice(0, 8)})`
+                  : ''}{' '}
+                back to <code className="font-mono">pending</code>.
+              </p>
+              <p>
+                Existing attempt history is preserved and workers will immediately begin
+                retrying.
+              </p>
+            </>
+          ) : null
+        }
+        confirmLabel={
+          bulkReplayPrompt
+            ? `Replay ${bulkReplayPrompt.count}${bulkReplayPrompt.capped ? '+' : ''} ${
+                bulkReplayPrompt.count === 1 ? 'delivery' : 'deliveries'
+              }`
+            : 'Replay'
+        }
+        confirming={bulkReplaying}
+        onConfirm={() => void handleConfirmBulkReplayDead()}
+        onCancel={() => {
+          if (!bulkReplaying) setBulkReplayPrompt(null);
+        }}
+      />
+
+      <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
