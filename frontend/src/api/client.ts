@@ -70,7 +70,7 @@ async function requestJsonWithHeaders<T>(
   path: string,
   schema: z.ZodType<T>,
   init?: RequestInit,
-): Promise<{ data: T; headers: Headers }> {
+): Promise<{ data: T; headers: Headers; status: number }> {
   const response = await fetch(path, {
     ...init,
     headers: {
@@ -113,6 +113,7 @@ async function requestJsonWithHeaders<T>(
   return {
     data: validateResponse(schema, json, path),
     headers: response.headers,
+    status: response.status,
   };
 }
 
@@ -182,15 +183,16 @@ export const apiClient = {
       return {
         response: validateResponse(CreateEventResponseSchema, res.response, 'POST /v1/events'),
         replayed: res.replayed,
+        status: res.status,
       };
     }
 
     const headers: Record<string, string> = {};
-    if (options?.idempotencyKey) {
+    if (options?.idempotencyKey !== undefined) {
       headers['Idempotency-Key'] = options.idempotencyKey;
     }
 
-    const { data, headers: respHeaders } = await requestJsonWithHeaders(
+    const { data, headers: respHeaders, status } = await requestJsonWithHeaders(
       '/v1/events',
       CreateEventResponseSchema,
       {
@@ -199,9 +201,24 @@ export const apiClient = {
         body: JSON.stringify(input),
       },
     );
+    const replayed = respHeaders.get('idempotent-replayed')?.toLowerCase() === 'true';
+    const expectedStatus: 200 | 202 = replayed ? 200 : 202;
+    if (import.meta.env.DEV && status !== expectedStatus) {
+      console.error(
+        `[HookRelay Contract Drift] POST /v1/events expected HTTP ${expectedStatus} (replayed=${replayed}), got ${status}`,
+      );
+      throw new ContractDriftError('POST /v1/events', [
+        {
+          code: 'custom',
+          path: ['status'],
+          message: `Expected HTTP ${expectedStatus} (replayed=${replayed}), got ${status}`,
+        },
+      ]);
+    }
     return {
       response: validateResponse(CreateEventResponseSchema, data, 'POST /v1/events'),
-      replayed: respHeaders.get('idempotent-replayed')?.toLowerCase() === 'true',
+      replayed,
+      status: expectedStatus,
     };
   },
 

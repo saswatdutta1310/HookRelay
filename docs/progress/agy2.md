@@ -121,3 +121,36 @@
   - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (5/5); `cargo build --offline` -> passed
   - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test --offline` -> passed (33/33)
   - Live `VITE_USE_MOCK=false` + backend + receiver + Postgres E2E check -> passed with zero Zod contract drift.
+
+
+---
+
+## Milestone 2 Alignment & Skills Check (AGY-2)
+
+- **Anti-Skills path**: `/home/dutta/agent-skills/Anti-Skills`
+- **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Git state observed**: `origin/main` is at `9dfceb1`; local `main` is ahead at `df30d7d` (`second milestone`). `m1-complete` tag, updated `AGENTS.md`, and `docs/MILESTONE_2.md` were not present on disk, so M2 API contract details were cross-checked directly against `backend/src/models.rs`, `backend/src/routes.rs`, `backend/src/error.rs`, and `backend/src/services/events.rs`.
+- **Applicable Anti-Skills for M2 (data-heavy UI, timelines, accessibility, tooling)**:
+  - `baseline-ui` & `ui-a11y` / `accessibility` — WCAG 2.2 AA contrast, keyboard navigation, accessible tables/drawers/live status updates, and `tabular-nums` data density.
+  - `uxui-principles` & `ui-review` — clear delivery state hierarchy, timeline readability (`next_attempt_at`, attempt durations, retry history), and non-destructive controls.
+  - `react-patterns` & `typescript-expert` — strict Zod contract validation, timer cleanup, and controllable mock simulation.
+  - `concise-planning`, `lint-and-validate`, & `verification-before-completion` — incremental validation and verified quality gates before reporting.
+
+## Task D1: M2 Types, Zod Schemas, Client, and Timer-Driven Controllable Mock
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `typescript-expert`, `react-patterns`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/api/types.ts](file:///home/dutta/hookrelay/frontend/src/api/types.ts): added `BulkReplayRequestSchema` (`z.infer<typeof BulkReplayRequestSchema>`) and added `status: 200 | 202` to `CreateEventResult` alongside M2 schemas (`DeliveryStateSchema`, `ApiErrorCodeSchema` with `idempotency_conflict` / `invalid_state`, `HealthzResponseSchema` with `redis`, `DeliveryCountsSchema`, `DeliverySchema` with `max_attempts`/`next_attempt_at`, `AttemptSchema` with `next_retry_at`, `StatsResponseSchema`, `BulkReplayResponseSchema`).
+  - Updated [frontend/src/api/client.ts](file:///home/dutta/hookrelay/frontend/src/api/client.ts): exposed HTTP `status` from `requestJsonWithHeaders`, ensured `Idempotency-Key` is forwarded whenever provided (including invalid/blank values so `422` validation triggers), verified `202` (new) vs `200` (`Idempotent-Replayed: true`) in DEV contract checks, and exposed `replayed` + `status` on `CreateEventResult`.
+  - Upgraded [frontend/src/api/mock.ts](file:///home/dutta/hookrelay/frontend/src/api/mock.ts): implemented full timer-driven async worker simulation (`pending -> delivering -> retrying` with computed future `next_attempt_at` and `next_retry_at` -> `succeeded` or `dead`), tracked active timers and cycle attempts cleanly across `resetMockStore()`, added `BulkReplayRequestSchema` validation + oldest-first ordering in `bulkReplayDeliveries`, enforced `Idempotency-Key` (`202` vs `200` replay vs `409 idempotency_conflict` vs `422 validation_error`) and `409 invalid_state` on non-dead replay, and exported controllable mock failure/timing helpers (`setMockFailureConfig`, `setMockGlobalFailureRule`, `setMockEndpointRule`, `setMockTiming`, `getMockBehaviorConfig`, `resetMockBehaviorConfig`) supporting `auto`, `succeed`, `fail`, `fail_then_succeed`, and `flaky` modes.
+- **Assumptions**:
+  - Seeded initial mock deliveries (`pending`, `delivering`, `retrying`, `succeeded`, `dead`) remain static until a new event is sent or a `dead` delivery is replayed so first-load UI snapshots consistently display all 5 states, while all newly created or replayed deliveries progress through the live timer lifecycle.
+  - Default mock retry schedule uses short realistic bounds (`[1500, 3000, 6000, ...]` ms with jitter) and `maxAttempts: 8`, both configurable via `setMockTiming()` for fast tests or UI demos.
+- **Quality gates & verification**:
+  - `npm run lint` -> passed (0 errors, 0 warnings)
+  - `npm run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm run build` -> passed (`vite build` exit 0)
+  - Mock lifecycle & idempotency/replay verification (Vite SSR against `src/api/client.ts` + `src/api/mock.ts`) -> passed (`202` new -> `pending` -> `delivering` -> `retrying` with future `next_attempt_at` -> `succeeded`; `fail` to `dead`; `409 invalid_state`; `replayDelivery` & `bulkReplayDeliveries`; `200` idempotent replay, `409 idempotency_conflict`, `422 validation_error`).
+  - HTTP client verification (`VITE_USE_MOCK=false` with stubbed `fetch`) -> passed (`202` + `Idempotency-Key`, `200` + `Idempotent-Replayed: true`, `409 idempotency_conflict`, `/v1/stats`, `/v1/deliveries/{id}/replay`, `/v1/deliveries/replay`).
+  - `App.tsx` SSR load check -> passed (`App loaded: function`).
