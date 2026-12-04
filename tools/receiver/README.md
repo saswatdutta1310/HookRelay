@@ -1,6 +1,6 @@
 # HookRelay Test Receiver
 
-A standalone local webhook test receiver listening on `:9000` (override with `RECEIVER_BIND_ADDR`).
+A standalone local webhook test receiver listening on `:9000` (override with `RECEIVER_BIND_ADDR`), with permissive CORS enabled for all origins.
 Prints every incoming request to stdout and keeps the last 50 requests in memory for inspection.
 
 ## Run
@@ -10,7 +10,7 @@ cd tools/receiver
 cargo run
 ```
 
-## Routes
+## Milestone 1 Routes
 
 - `ANY /ok` — Always returns `200 OK`.
 - `ANY /status/{code}` — Returns the requested HTTP status code (`100..=599`).
@@ -18,12 +18,20 @@ cargo run
 - `ANY /flaky?p=0.5` — Randomly returns `500` with probability `p` (default `0.5`), otherwise `200 OK`.
 - `GET /received` — Returns JSON with the last 50 recorded requests (newest first), including headers and body.
 
+## Named Chaos Receivers (Milestone 2)
+
+- `ANY /r/{name}` — Behaves according to `{name}`'s current runtime config and records `{received_at, headers, body, responded_with}` (last 50, newest first).
+- `GET /r/{name}/config` — Returns `{"failure_rate":0.0,"fail_status":500,"latency_ms":0}`.
+- `PUT /r/{name}/config` — Updates `{name}`'s config (`failure_rate` `0..1`, `fail_status` `100..599`, `latency_ms` `0..30000`).
+- `GET /r/{name}/received` — Returns `{"count":n,"data":[{received_at,headers,body,responded_with}]}` for `{name}`.
+- `DELETE /r/{name}/received` — Clears recorded requests for `{name}`.
+
 ## Quick `curl` Examples
 
 ```bash
 curl -i -X POST http://localhost:9000/ok -H 'content-type: application/json' -d '{"type":"order.created"}'
-curl -i -X POST http://localhost:9000/status/503
-curl -i -X POST http://localhost:9000/slow/250
-curl -i -X POST 'http://localhost:9000/flaky?p=0.5'
-curl -s http://localhost:9000/received | jq .
+curl -i -X PUT http://localhost:9000/r/demo/config -H 'content-type: application/json' \
+  -d '{"failure_rate":1.0,"fail_status":503,"latency_ms":0}'
+curl -s http://localhost:9000/r/demo/received | jq .
+curl -i -X DELETE http://localhost:9000/r/demo/received
 ```

@@ -1,20 +1,33 @@
-import { ChevronRight, FilterX, Inbox } from 'lucide-react';
+import { ChevronRight, FilterX, Inbox, Loader2, RotateCcw } from 'lucide-react';
 import type {
   Delivery,
   DeliveryState,
   Endpoint,
   EventListItem,
+  StatsResponse,
 } from '../api/types';
 import { formatTimestamp } from '../utils/format';
 import { DeliveryStateBadge, ErrorClassBadge } from './StatusBadge';
+
+const STATE_OPTIONS: Array<DeliveryState | 'all'> = [
+  'all',
+  'pending',
+  'delivering',
+  'retrying',
+  'succeeded',
+  'dead',
+];
 
 interface DeliveriesTableViewProps {
   deliveries: Delivery[];
   endpoints: Endpoint[];
   events: EventListItem[];
+  stats: StatsResponse | null;
   nextCursor: string | null;
   loading: boolean;
   loadingMore: boolean;
+  replayingId: string | null;
+  bulkReplaying: boolean;
   stateFilter: DeliveryState | 'all';
   endpointFilter: string | null;
   eventFilter: string | null;
@@ -24,6 +37,8 @@ interface DeliveriesTableViewProps {
   onChangeEventFilter: (eventId: string | null) => void;
   onClearAllFilters: () => void;
   onSelectDelivery: (delivery: Delivery) => void;
+  onReplayDelivery: (deliveryId: string) => void;
+  onBulkReplayDead: () => void;
   onLoadMore: () => void;
 }
 
@@ -36,9 +51,12 @@ export function DeliveriesTableView({
   deliveries,
   endpoints,
   events,
+  stats,
   nextCursor,
   loading,
   loadingMore,
+  replayingId,
+  bulkReplaying,
   stateFilter,
   endpointFilter,
   eventFilter,
@@ -48,12 +66,15 @@ export function DeliveriesTableView({
   onChangeEventFilter,
   onClearAllFilters,
   onSelectDelivery,
+  onReplayDelivery,
+  onBulkReplayDead,
   onLoadMore,
 }: DeliveriesTableViewProps) {
   const eventsById = new Map(events.map((ev) => [ev.id, ev]));
   const hasActiveFilters =
     stateFilter !== 'all' || endpointFilter !== null || eventFilter !== null;
   const eventFilterKnown = eventFilter ? eventsById.has(eventFilter) : true;
+  const deadCount = stats?.deliveries.dead ?? deliveries.filter((d) => d.state === 'dead').length;
 
   return (
     <div className="flex flex-col">
@@ -61,10 +82,12 @@ export function DeliveriesTableView({
         <div
           role="group"
           aria-label="Filter deliveries by state"
-          className="inline-flex rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-0.5 text-xs"
+          className="inline-flex flex-wrap rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-0.5 text-xs"
         >
-          {(['all', 'succeeded', 'failed'] as const).map((state) => {
+          {STATE_OPTIONS.map((state) => {
             const active = stateFilter === state;
+            const count =
+              stats && state !== 'all' ? stats.deliveries[state] : undefined;
             return (
               <button
                 key={state}
@@ -73,11 +96,16 @@ export function DeliveriesTableView({
                 onClick={() => onChangeStateFilter(state)}
                 className={
                   active
-                    ? 'rounded-md bg-[var(--hr-accent-soft)] px-2.5 py-1 font-medium text-[var(--hr-accent-text)]'
-                    : 'rounded-md px-2.5 py-1 font-medium text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]'
+                    ? 'inline-flex items-center gap-1 rounded-md bg-[var(--hr-accent-soft)] px-2.5 py-1 font-medium text-[var(--hr-accent-text)]'
+                    : 'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]'
                 }
               >
-                {state}
+                <span>{state}</span>
+                {count !== undefined && (
+                  <span className="font-mono text-[10px] tabular-nums opacity-75">
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -91,7 +119,7 @@ export function DeliveriesTableView({
             id="delivery-filter-endpoint"
             value={endpointFilter ?? ''}
             onChange={(e) => onChangeEndpointFilter(e.target.value || null)}
-            className="max-w-56 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
+            className="max-w-52 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
           >
             <option value="">All endpoints</option>
             {endpoints.map((ep) => (
@@ -110,7 +138,7 @@ export function DeliveriesTableView({
             id="delivery-filter-event"
             value={eventFilter ?? ''}
             onChange={(e) => onChangeEventFilter(e.target.value || null)}
-            className="max-w-56 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
+            className="max-w-52 truncate rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
           >
             <option value="">All events</option>
             {!eventFilterKnown && eventFilter && (
@@ -124,16 +152,34 @@ export function DeliveriesTableView({
           </select>
         </div>
 
-        {hasActiveFilters && (
-          <button
-            type="button"
-            onClick={onClearAllFilters}
-            className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1 text-xs font-medium text-[var(--hr-text-muted)] transition-colors hover:text-[var(--hr-text)]"
-          >
-            <FilterX className="h-3.5 w-3.5" aria-hidden="true" />
-            Clear filters
-          </button>
-        )}
+        <div className="ml-auto flex items-center gap-2">
+          {deadCount > 0 && (
+            <button
+              type="button"
+              onClick={onBulkReplayDead}
+              disabled={bulkReplaying}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+            >
+              {bulkReplaying ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Replay Dead ({deadCount})
+            </button>
+          )}
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onClearAllFilters}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1 text-xs font-medium text-[var(--hr-text-muted)] transition-colors hover:text-[var(--hr-text)]"
+            >
+              <FilterX className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear filters
+            </button>
+          )}
+        </div>
       </div>
 
       {loading && deliveries.length === 0 ? (
@@ -156,7 +202,7 @@ export function DeliveriesTableView({
           <p className="mt-1 max-w-sm text-xs text-[var(--hr-text-subtle)]">
             {hasActiveFilters
               ? 'No deliveries match the selected state, endpoint, or event filter.'
-              : 'Send an event to active endpoints to see delivery attempts here.'}
+              : 'Send an event to active endpoints to queue asynchronous deliveries.'}
           </p>
           {hasActiveFilters && (
             <button
@@ -171,7 +217,7 @@ export function DeliveriesTableView({
       ) : (
         <div className="p-4">
           <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)]">
-            <table aria-label="Deliveries" className="w-full min-w-[46rem] border-collapse text-left text-xs">
+            <table aria-label="Deliveries" className="w-full min-w-[52rem] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
                   <th scope="col" className="px-3.5 py-2.5">
@@ -196,10 +242,10 @@ export function DeliveriesTableView({
                     Duration
                   </th>
                   <th scope="col" className="px-3.5 py-2.5">
-                    Created
+                    Next / Updated
                   </th>
-                  <th scope="col" className="w-8 px-2 py-2.5">
-                    <span className="sr-only">Inspect</span>
+                  <th scope="col" className="px-3.5 py-2.5 text-right">
+                    Actions
                   </th>
                 </tr>
               </thead>
@@ -207,6 +253,7 @@ export function DeliveriesTableView({
                 {deliveries.map((delivery) => {
                   const isSelected = selectedDeliveryId === delivery.id;
                   const linkedEvent = eventsById.get(delivery.event_id);
+                  const isReplaying = replayingId === delivery.id;
                   return (
                     <tr
                       key={delivery.id}
@@ -228,7 +275,7 @@ export function DeliveriesTableView({
                       <td className="whitespace-nowrap px-3.5 py-2.5">
                         <DeliveryStateBadge state={delivery.state} />
                       </td>
-                      <td className="max-w-56 truncate px-3.5 py-2.5 font-mono font-medium text-[var(--hr-text)]">
+                      <td className="max-w-52 truncate px-3.5 py-2.5 font-mono font-medium text-[var(--hr-text)]">
                         <span title={delivery.endpoint_url}>
                           {delivery.endpoint_url.replace(/^https?:\/\//, '')}
                         </span>
@@ -245,31 +292,63 @@ export function DeliveriesTableView({
                           delivery.event_id.slice(0, 8)
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[var(--hr-text-muted)]">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono tabular-nums text-[var(--hr-text-muted)]">
                         {delivery.last_http_status ?? '—'}
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5">
                         <ErrorClassBadge errorClass={delivery.last_error_class} />
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[var(--hr-text-muted)]">
-                        {delivery.attempt_count}
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono tabular-nums text-[var(--hr-text-muted)]">
+                        {delivery.attempt_count}/{delivery.max_attempts}
                       </td>
-                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[var(--hr-text-muted)]">
-                        {delivery.last_duration_ms}ms
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono tabular-nums text-[var(--hr-text-muted)]">
+                        {delivery.last_duration_ms !== null
+                          ? `${delivery.last_duration_ms}ms`
+                          : '—'}
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
-                        <time
-                          dateTime={delivery.created_at}
-                          title={delivery.created_at}
-                        >
-                          {formatTimestamp(delivery.created_at)}
-                        </time>
+                        {delivery.next_attempt_at ? (
+                          <time
+                            dateTime={delivery.next_attempt_at}
+                            title={`Next attempt: ${delivery.next_attempt_at}`}
+                          >
+                            next {formatTimestamp(delivery.next_attempt_at)}
+                          </time>
+                        ) : (
+                          <time
+                            dateTime={delivery.updated_at}
+                            title={delivery.updated_at}
+                          >
+                            {formatTimestamp(delivery.updated_at)}
+                          </time>
+                        )}
                       </td>
-                      <td className="px-2 py-2.5 text-right">
-                        <ChevronRight
-                          className="h-4 w-4 text-[var(--hr-text-subtle)]"
-                          aria-hidden="true"
-                        />
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          {delivery.state === 'dead' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onReplayDelivery(delivery.id);
+                              }}
+                              disabled={isReplaying}
+                              aria-label={`Replay delivery ${delivery.id}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text)] transition-colors hover:border-[var(--hr-accent)] hover:text-[var(--hr-accent-text)] disabled:opacity-50"
+                            >
+                              {isReplaying ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              Replay
+                            </button>
+                          )}
+                          <ChevronRight
+                            className="h-4 w-4 text-[var(--hr-text-subtle)]"
+                            aria-hidden="true"
+                          />
+                        </div>
                       </td>
                     </tr>
                   );

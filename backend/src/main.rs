@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use hookrelay::config::Config;
+use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::worker::{WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
 
 #[tokio::main]
@@ -17,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("connecting to PostgreSQL");
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(20)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
         .await?;
@@ -25,15 +28,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("running database migrations");
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let state = AppState::new(pool)?;
-    let app = build_app(state);
+    let state = AppState::with_redis_url(pool.clone(), &config.redis_url)?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let worker_handle = if config.worker_enabled {
+        let retry_policy = RetryPolicy::new(
+            config.retry_schedule_secs.clone(),
+            config.retry_after_cap_secs,
+        );
+        let worker_cfg = WorkerConfig::new(
+            config.worker_concurrency,
+            Duration::from_millis(config.worker_poll_ms),
+            config.lease_secs,
+            retry_policy,
+        );
+        tracing::info!(
+            concurrency = config.worker_concurrency,
+            poll_ms = config.worker_poll_ms,
+            lease_secs = config.lease_secs,
+            "starting background delivery worker"
+        );
+        Some(tokio::spawn(run_worker(
+            pool,
+            state.http.clone(),
+            state.redis.clone(),
+            worker_cfg,
+            shutdown_rx,
+        )))
+    } else {
+        tracing::info!("background delivery worker disabled (WORKER_ENABLED=false)");
+        None
+    };
+
+    let app = build_app(state);
     let listener = TcpListener::bind(config.bind_addr).await?;
     tracing::info!(bind_addr = %config.bind_addr, "HookRelay backend listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await?;
+
+    if let Some(handle) = worker_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "worker task join error during shutdown");
+    }
 
     Ok(())
 }

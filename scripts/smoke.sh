@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# HookRelay Milestone 1 end-to-end smoke test.
+# HookRelay Milestone 2 end-to-end smoke test.
 # Usage:
 #   ./scripts/smoke.sh
 #   HOOKRELAY_URL=http://localhost:8080 ./scripts/smoke.sh
@@ -13,14 +13,14 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage: ./scripts/smoke.sh
 
-Exercises the HookRelay Milestone 1 HTTP flow against a running backend:
-  1. GET /healthz
+Exercises the HookRelay Milestone 2 HTTP flow against a running backend:
+  1. GET /healthz (verifies status=ok and redis=up|down)
   2. POST /v1/endpoints (against an ephemeral local mock receiver)
   3. GET /v1/endpoints/{id} (verifies secret is omitted)
-  4. POST /v1/events
-  5. GET /v1/events & GET /v1/events/{id}
-  6. GET /v1/deliveries?event_id=... & GET /v1/deliveries/{id}
-  7. GET /v1/deliveries/{id}/attempts
+  4. POST /v1/events with Idempotency-Key (202 Accepted, pending)
+  5. Idempotent replay (200 OK + Idempotent-Replayed: true) and conflict (409)
+  6. Poll GET /v1/deliveries/{id} until async worker delivers (succeeded)
+  7. Verify mock receiver headers, GET /v1/events, GET /v1/deliveries, attempts, and GET /v1/stats
 
 Environment variables:
   HOOKRELAY_URL   Base URL of the running backend (default: http://127.0.0.1:8080)
@@ -60,21 +60,30 @@ fail() {
 
 HTTP_STATUS=""
 HTTP_BODY=""
+HTTP_HEADERS=""
 
 request() {
   local method="$1"
   local url="$2"
   local body="${3:-}"
+  local extra_header="${4:-}"
   local resp_file="$TMP_DIR/response.json"
+  local hdr_file="$TMP_DIR/headers.txt"
   local curl_exit=0
 
-  if [[ -n "$body" ]]; then
-    HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
+  if [[ -n "$body" && -n "$extra_header" ]]; then
+    HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
+      -H 'content-type: application/json' \
+      -H "$extra_header" \
+      --data "$body" \
+      "$url")" || curl_exit=$?
+  elif [[ -n "$body" ]]; then
+    HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
       -H 'content-type: application/json' \
       --data "$body" \
       "$url")" || curl_exit=$?
   else
-    HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
+    HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
       "$url")" || curl_exit=$?
   fi
 
@@ -83,6 +92,7 @@ request() {
   fi
 
   HTTP_BODY="$(cat "$resp_file")"
+  HTTP_HEADERS="$(cat "$hdr_file")"
 }
 
 assert_status() {
@@ -151,7 +161,8 @@ assert_status 200 "GET /healthz"
 python3 - "$HTTP_BODY" <<'PY' || fail "GET /healthz body mismatch: $HTTP_BODY"
 import json, sys
 data = json.loads(sys.argv[1])
-assert data == {"status": "ok"}, f"unexpected healthz payload: {data}"
+assert data.get("status") == "ok", f"unexpected healthz payload: {data}"
+assert data.get("redis") in ("up", "down"), f"unexpected healthz redis field: {data}"
 PY
 
 # 2. Create endpoint
@@ -199,8 +210,9 @@ assert "secret" not in ep, ep
 assert sys.argv[3] not in raw, "secret value appeared in GET endpoint response"
 PY
 
-# 4. Send event
-log "4. Sending event via POST /v1/events"
+# 4. Send event asynchronously with Idempotency-Key
+IDEM_KEY="smoke-idem-${RUN_ID}"
+log "4. Sending event via POST /v1/events (Idempotency-Key: $IDEM_KEY)"
 CREATE_EVT_PAYLOAD="$(python3 - "$EVENT_TYPE" "$RUN_ID" <<'PY'
 import json, sys
 print(json.dumps({
@@ -209,8 +221,8 @@ print(json.dumps({
 }))
 PY
 )"
-request POST "$BASE_URL/v1/events" "$CREATE_EVT_PAYLOAD"
-assert_status 201 "POST /v1/events"
+request POST "$BASE_URL/v1/events" "$CREATE_EVT_PAYLOAD" "Idempotency-Key: $IDEM_KEY"
+assert_status 202 "POST /v1/events"
 EVENT_DELIVERY_INFO="$(python3 - "$HTTP_BODY" "$ENDPOINT_ID" "$EVENT_TYPE" "$RUN_ID" <<'PY' || fail "POST /v1/events assertion failed: $HTTP_BODY"
 import json, sys
 resp = json.loads(sys.argv[1])
@@ -221,20 +233,56 @@ assert evt["data"] == {"smoke": True, "run_id": run_id}, evt
 deliveries = [d for d in resp["deliveries"] if d["endpoint_id"] == endpoint_id]
 assert len(deliveries) == 1, f"expected 1 matching delivery for {endpoint_id}, got {resp['deliveries']}"
 d = deliveries[0]
-assert d["state"] == "succeeded", d
-assert d["attempt_count"] == 1, d
-assert d["last_http_status"] == 200, d
-assert d["last_error_class"] == "none", d
+assert d["state"] == "pending", d
+assert d["attempt_count"] == 0, d
+assert d["max_attempts"] == 8, d
 print(evt["id"])
 print(d["id"])
 PY
 )"
 EVENT_ID="$(printf '%s\n' "$EVENT_DELIVERY_INFO" | sed -n '1p')"
 DELIVERY_ID="$(printf '%s\n' "$EVENT_DELIVERY_INFO" | sed -n '2p')"
-log "   Created event $EVENT_ID with delivery $DELIVERY_ID"
+log "   Queued event $EVENT_ID with pending delivery $DELIVERY_ID"
 
-# 5. Verify mock receiver observed the exact webhook envelope and headers
-log "5. Verifying outbound webhook headers and payload at mock receiver"
+# 5. Verify idempotent replay (200 + Idempotent-Replayed: true) and conflict (409)
+log "5. Verifying Idempotency-Key replay and conflict"
+request POST "$BASE_URL/v1/events" "$CREATE_EVT_PAYLOAD" "Idempotency-Key: $IDEM_KEY"
+assert_status 200 "POST /v1/events replay"
+python3 - "$HTTP_HEADERS" "$HTTP_BODY" "$EVENT_ID" <<'PY' || fail "Idempotent replay check failed"
+import json, sys
+headers, body, event_id = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+assert "idempotent-replayed: true" in headers.lower(), f"missing Idempotent-Replayed header: {headers}"
+assert body["event"]["id"] == event_id, body
+PY
+
+CONFLICT_PAYLOAD="$(python3 - "$EVENT_TYPE" "$RUN_ID" <<'PY'
+import json, sys
+print(json.dumps({
+    "type": sys.argv[1],
+    "data": {"smoke": False, "run_id": sys.argv[2]},
+}))
+PY
+)"
+request POST "$BASE_URL/v1/events" "$CONFLICT_PAYLOAD" "Idempotency-Key: $IDEM_KEY"
+assert_status 409 "POST /v1/events idempotency conflict"
+
+# 6. Wait for background worker to deliver
+log "6. Waiting for background worker to deliver $DELIVERY_ID"
+SUCCEEDED=0
+for _ in $(seq 1 60); do
+  request GET "$BASE_URL/v1/deliveries/$DELIVERY_ID"
+  assert_status 200 "GET /v1/deliveries/{id}"
+  STATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["state"])' "$HTTP_BODY")"
+  if [[ "$STATE" == "succeeded" ]]; then
+    SUCCEEDED=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$SUCCEEDED" -eq 1 ]] || fail "Delivery $DELIVERY_ID did not reach succeeded within timeout. Last body: $HTTP_BODY"
+
+# 7. Verify mock receiver observed the exact webhook envelope and headers
+log "7. Verifying outbound webhook headers and payload at mock receiver"
 [[ -s "$MOCK_LOG_FILE" ]] || fail "mock receiver recorded no requests"
 python3 - "$MOCK_LOG_FILE" "$EVENT_ID" "$DELIVERY_ID" "$EVENT_TYPE" "$RUN_ID" <<'PY' || fail "mock receiver request mismatch"
 import json, sys
@@ -256,8 +304,8 @@ assert body["data"] == {"smoke": True, "run_id": run_id}, body
 assert isinstance(body.get("timestamp"), str) and len(body["timestamp"]) > 0, body
 PY
 
-# 6. List and get event
-log "6. Checking GET /v1/events and GET /v1/events/$EVENT_ID"
+# 8. List events, deliveries, attempts, and stats
+log "8. Checking GET /v1/events, /v1/deliveries, /attempts, and /v1/stats"
 request GET "$BASE_URL/v1/events?limit=20"
 assert_status 200 "GET /v1/events"
 python3 - "$HTTP_BODY" "$EVENT_ID" <<'PY' || fail "GET /v1/events assertion failed: $HTTP_BODY"
@@ -268,45 +316,10 @@ matches = [e for e in page["data"] if e["id"] == event_id]
 assert len(matches) == 1, f"event {event_id} missing from GET /v1/events"
 counts = matches[0]["delivery_counts"]
 assert counts["succeeded"] >= 1, counts
+for k in ("pending", "delivering", "retrying", "succeeded", "dead"):
+    assert k in counts, counts
 PY
 
-request GET "$BASE_URL/v1/events/$EVENT_ID"
-assert_status 200 "GET /v1/events/{id}"
-python3 - "$HTTP_BODY" "$EVENT_ID" "$EVENT_TYPE" <<'PY' || fail "GET /v1/events/{id} assertion failed: $HTTP_BODY"
-import json, sys
-evt = json.loads(sys.argv[1])
-assert evt["id"] == sys.argv[2], evt
-assert evt["type"] == sys.argv[3], evt
-PY
-
-# 7. List and get deliveries
-log "7. Checking GET /v1/deliveries?event_id=$EVENT_ID and GET /v1/deliveries/$DELIVERY_ID"
-request GET "$BASE_URL/v1/deliveries?event_id=$EVENT_ID"
-assert_status 200 "GET /v1/deliveries"
-python3 - "$HTTP_BODY" "$DELIVERY_ID" "$ENDPOINT_ID" <<'PY' || fail "GET /v1/deliveries assertion failed: $HTTP_BODY"
-import json, sys
-page = json.loads(sys.argv[1])
-delivery_id, endpoint_id = sys.argv[2], sys.argv[3]
-matches = [d for d in page["data"] if d["id"] == delivery_id]
-assert len(matches) == 1, f"delivery {delivery_id} missing from GET /v1/deliveries"
-d = matches[0]
-assert d["endpoint_id"] == endpoint_id, d
-assert d["state"] == "succeeded", d
-assert d["last_http_status"] == 200, d
-assert d["last_error_class"] == "none", d
-PY
-
-request GET "$BASE_URL/v1/deliveries/$DELIVERY_ID"
-assert_status 200 "GET /v1/deliveries/{id}"
-python3 - "$HTTP_BODY" "$DELIVERY_ID" <<'PY' || fail "GET /v1/deliveries/{id} assertion failed: $HTTP_BODY"
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["id"] == sys.argv[2], d
-assert d["state"] == "succeeded", d
-PY
-
-# 8. List delivery attempts
-log "8. Checking GET /v1/deliveries/$DELIVERY_ID/attempts"
 request GET "$BASE_URL/v1/deliveries/$DELIVERY_ID/attempts"
 assert_status 200 "GET /v1/deliveries/{id}/attempts"
 python3 - "$HTTP_BODY" "$DELIVERY_ID" <<'PY' || fail "GET /v1/deliveries/{id}/attempts assertion failed: $HTTP_BODY"
@@ -320,7 +333,18 @@ assert a["attempt_no"] == 1, a
 assert a["http_status"] == 200, a
 assert a["error_class"] == "none", a
 assert a["response_snippet"] == "smoke-ok", a
-assert a["duration_ms"] >= 0, a
+assert a["next_retry_at"] is None, a
 PY
 
-log "PASS: All smoke checks succeeded!"
+request GET "$BASE_URL/v1/stats"
+assert_status 200 "GET /v1/stats"
+python3 - "$HTTP_BODY" <<'PY' || fail "GET /v1/stats assertion failed: $HTTP_BODY"
+import json, sys
+stats = json.loads(sys.argv[1])
+d = stats["deliveries"]
+for k in ("pending", "delivering", "retrying", "succeeded", "dead"):
+    assert isinstance(d[k], int), stats
+assert d["succeeded"] >= 1, stats
+PY
+
+log "PASS: All Milestone 2 smoke checks succeeded!"

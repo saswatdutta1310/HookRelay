@@ -1,21 +1,53 @@
-import { CheckCircle2, AlertTriangle, PauseCircle, Ban, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  PauseCircle,
+  RotateCcw,
+  Skull,
+} from 'lucide-react';
 import type { DeliveryState, EndpointStatus, ErrorClass } from '../api/types';
 
 export function DeliveryStateBadge({ state }: { state: DeliveryState }) {
-  if (state === 'succeeded') {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-        succeeded
-      </span>
-    );
+  switch (state) {
+    case 'succeeded':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+          succeeded
+        </span>
+      );
+    case 'pending':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-slate-500/25 bg-slate-500/10 px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+          pending
+        </span>
+      );
+    case 'delivering':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          delivering
+        </span>
+      );
+    case 'retrying':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+          retrying
+        </span>
+      );
+    case 'dead':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-300">
+          <Skull className="h-3.5 w-3.5" aria-hidden="true" />
+          dead
+        </span>
+      );
   }
-  return (
-    <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-300">
-      <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-      failed
-    </span>
-  );
 }
 
 export function EndpointStatusBadge({ status }: { status: EndpointStatus }) {
@@ -51,7 +83,14 @@ export function EndpointStatusBadge({ status }: { status: EndpointStatus }) {
   }
 }
 
-export function ErrorClassBadge({ errorClass }: { errorClass: ErrorClass }) {
+export function ErrorClassBadge({ errorClass }: { errorClass: ErrorClass | null }) {
+  if (errorClass === null) {
+    return (
+      <span className="inline-flex items-center rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--hr-text-subtle)]">
+        —
+      </span>
+    );
+  }
   const isOk = errorClass === 'none';
   return (
     <span

@@ -4,6 +4,7 @@ import {
   ApiErrorBodySchema,
   ApiHttpError,
   AttemptListResponseSchema,
+  BulkReplayResponseSchema,
   ContractDriftError,
   CreateEndpointResponseSchema,
   CreateEventResponseSchema,
@@ -14,11 +15,14 @@ import {
   EventListResponseSchema,
   EventSchema,
   HealthzResponseSchema,
+  StatsResponseSchema,
   type AttemptListResponse,
+  type BulkReplayRequest,
+  type BulkReplayResponse,
   type CreateEndpointRequest,
   type CreateEndpointResponse,
   type CreateEventRequest,
-  type CreateEventResponse,
+  type CreateEventResult,
   type Delivery,
   type DeliveryListParams,
   type DeliveryListResponse,
@@ -28,6 +32,7 @@ import {
   type EventListResponse,
   type HealthzResponse,
   type PaginationParams,
+  type StatsResponse,
 } from './types';
 
 export const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
@@ -61,11 +66,11 @@ function buildQueryString(params?: Record<string, string | number | undefined>):
   return encoded ? `?${encoded}` : '';
 }
 
-async function requestJson<T>(
+async function requestJsonWithHeaders<T>(
   path: string,
   schema: z.ZodType<T>,
   init?: RequestInit,
-): Promise<T> {
+): Promise<{ data: T; headers: Headers }> {
   const response = await fetch(path, {
     ...init,
     headers: {
@@ -105,7 +110,19 @@ async function requestJson<T>(
     );
   }
 
-  return validateResponse(schema, json, path);
+  return {
+    data: validateResponse(schema, json, path),
+    headers: response.headers,
+  };
+}
+
+async function requestJson<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init?: RequestInit,
+): Promise<T> {
+  const { data } = await requestJsonWithHeaders(path, schema, init);
+  return data;
 }
 
 export const apiClient = {
@@ -156,14 +173,36 @@ export const apiClient = {
     return validateResponse(EventSchema, data, `GET /v1/events/${id}`);
   },
 
-  async createEvent(input: CreateEventRequest): Promise<CreateEventResponse> {
-    const data = USE_MOCK
-      ? await mockApi.createEvent(input)
-      : await requestJson('/v1/events', CreateEventResponseSchema, {
-          method: 'POST',
-          body: JSON.stringify(input),
-        });
-    return validateResponse(CreateEventResponseSchema, data, 'POST /v1/events');
+  async createEvent(
+    input: CreateEventRequest,
+    options?: { idempotencyKey?: string },
+  ): Promise<CreateEventResult> {
+    if (USE_MOCK) {
+      const res = await mockApi.createEvent(input, options);
+      return {
+        response: validateResponse(CreateEventResponseSchema, res.response, 'POST /v1/events'),
+        replayed: res.replayed,
+      };
+    }
+
+    const headers: Record<string, string> = {};
+    if (options?.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey;
+    }
+
+    const { data, headers: respHeaders } = await requestJsonWithHeaders(
+      '/v1/events',
+      CreateEventResponseSchema,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(input),
+      },
+    );
+    return {
+      response: validateResponse(CreateEventResponseSchema, data, 'POST /v1/events'),
+      replayed: respHeaders.get('idempotent-replayed')?.toLowerCase() === 'true',
+    };
   },
 
   async listDeliveries(params?: DeliveryListParams): Promise<DeliveryListResponse> {
@@ -199,5 +238,33 @@ export const apiClient = {
       data,
       `GET /v1/deliveries/${deliveryId}/attempts`,
     );
+  },
+
+  async replayDelivery(deliveryId: string): Promise<Delivery> {
+    const data = USE_MOCK
+      ? await mockApi.replayDelivery(deliveryId)
+      : await requestJson(
+          `/v1/deliveries/${encodeURIComponent(deliveryId)}/replay`,
+          DeliverySchema,
+          { method: 'POST' },
+        );
+    return validateResponse(DeliverySchema, data, `POST /v1/deliveries/${deliveryId}/replay`);
+  },
+
+  async bulkReplayDeliveries(filter: BulkReplayRequest): Promise<BulkReplayResponse> {
+    const data = USE_MOCK
+      ? await mockApi.bulkReplayDeliveries(filter)
+      : await requestJson('/v1/deliveries/replay', BulkReplayResponseSchema, {
+          method: 'POST',
+          body: JSON.stringify(filter),
+        });
+    return validateResponse(BulkReplayResponseSchema, data, 'POST /v1/deliveries/replay');
+  },
+
+  async getStats(): Promise<StatsResponse> {
+    const data = USE_MOCK
+      ? await mockApi.getStats()
+      : await requestJson('/v1/stats', StatsResponseSchema);
+    return validateResponse(StatsResponseSchema, data, 'GET /v1/stats');
   },
 };

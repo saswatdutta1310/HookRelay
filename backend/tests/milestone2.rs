@@ -1,0 +1,922 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use chrono::Utc;
+use redis::AsyncCommands as _;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use hookrelay::services::retry::{RetryPolicy, RetryRng};
+use hookrelay::services::worker::{RngFactory, WorkerConfig, run_worker};
+use hookrelay::{AppState, build_app};
+
+struct IsolatedDb {
+    pool: PgPool,
+    schema: String,
+    admin_url: String,
+}
+
+impl IsolatedDb {
+    async fn new() -> Self {
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string()
+        });
+        let schema = format!("test_m2_{}", Uuid::new_v4().simple());
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+            .expect("connect to Postgres admin pool");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+        admin_pool.close().await;
+
+        let schema_clone = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(25)
+            .acquire_timeout(Duration::from_secs(5))
+            .after_connect(move |conn, _meta| {
+                let schema_name = schema_clone.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(&schema_name)
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url)
+            .await
+            .expect("connect to isolated schema pool");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations in isolated schema");
+
+        Self {
+            pool,
+            schema,
+            admin_url: database_url,
+        }
+    }
+
+    async fn cleanup(self) {
+        self.pool.close().await;
+        if let Ok(admin_pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&self.admin_url)
+            .await
+        {
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&admin_pool)
+            .await;
+            admin_pool.close().await;
+        }
+    }
+}
+
+struct MinDelayRng;
+impl RetryRng for MinDelayRng {
+    fn gen_range_inclusive(&mut self, low: u64, _high: u64) -> u64 {
+        low
+    }
+}
+
+fn min_rng_factory() -> RngFactory {
+    Arc::new(|| Box::new(MinDelayRng))
+}
+
+async fn start_api(
+    pool: PgPool,
+    redis_url: &str,
+) -> (String, AppState, tokio::task::JoinHandle<()>) {
+    let state = AppState::with_redis_url(pool, redis_url).expect("build AppState");
+    let app = build_app(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state, server)
+}
+
+async fn register_endpoint(client: &Client, base: &str, url: &str) -> Uuid {
+    let resp = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": url, "timeout_ms": 5000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: Value = resp.json().await.unwrap();
+    Uuid::parse_str(body["id"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn retries_dead_letter_replay_and_bulk_replay_flow() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fail_flag = Arc::clone(&should_fail);
+    let hits_clone = Arc::clone(&hits);
+
+    let mock_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let fail = Arc::clone(&fail_flag);
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    (StatusCode::SERVICE_UNAVAILABLE, "chaos-down").into_response()
+                } else {
+                    (StatusCode::OK, "chaos-ok").into_response()
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    // Fast deterministic worker: 1s min jitter via MinDelayRng, schedule [1, 1], max_attempts lowered to 3.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(50),
+        60,
+        RetryPolicy::new(vec![1, 1], 60),
+    )
+    .with_rng_factory(min_rng_factory());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let ep_id = register_endpoint(&client, &base, &format!("http://{mock_addr}/hook")).await;
+
+    let ev_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.created", "data": { "id": 1 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
+    let ev_body: Value = ev_resp.json().await.unwrap();
+    let delivery_id = Uuid::parse_str(ev_body["deliveries"][0]["id"].as_str().unwrap()).unwrap();
+    let event_id = Uuid::parse_str(ev_body["event"]["id"].as_str().unwrap()).unwrap();
+
+    // Lower max_attempts to 3 so the delivery reaches 'dead' in ~2s instead of 20h.
+    sqlx::query("UPDATE deliveries SET max_attempts = 3 WHERE id = $1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Cannot replay before dead -> 409 invalid_state (if checked early) or wait for dead.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "dead" {
+            assert_eq!(d["attempt_count"], 3);
+            assert_eq!(d["last_error_class"], "http_5xx");
+            assert_eq!(d["next_attempt_at"], Value::Null);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "delivery did not reach dead in time: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Attempt history must have 3 attempts; attempts 1 & 2 have next_retry_at, attempt 3 has null.
+    let attempts_before: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = attempts_before["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert!(arr[0]["next_retry_at"].is_string());
+    assert!(arr[1]["next_retry_at"].is_string());
+    assert_eq!(arr[2]["next_retry_at"], Value::Null);
+
+    // Verify /v1/stats counts dead=1.
+    let stats_dead: Value = client
+        .get(format!("{base}/v1/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats_dead["deliveries"]["dead"], 1);
+    assert_eq!(stats_dead["oldest_pending_age_secs"], Value::Null);
+
+    // Flip receiver to healthy, then replay single delivery.
+    should_fail.store(false, Ordering::SeqCst);
+    let replay_resp = client
+        .post(format!("{base}/v1/deliveries/{delivery_id}/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replayed: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replayed["state"], "pending");
+    assert_eq!(replayed["attempt_count"], 3);
+    assert_eq!(replayed["max_attempts"], 11); // 3 + default 8
+
+    // Wait for worker to deliver attempt #4 and mark succeeded.
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "succeeded" {
+            assert_eq!(d["attempt_count"], 4);
+            assert_eq!(d["last_error_class"], "none");
+            assert_eq!(d["last_http_status"], 200);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "replayed delivery did not succeed: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Attempt history preserved (4 total attempts: 3 failed + 1 succeeded).
+    let attempts_after: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(attempts_after["data"].as_array().unwrap().len(), 4);
+
+    // Replaying a succeeded delivery returns 409 invalid_state; unknown returns 404.
+    let invalid_replay = client
+        .post(format!("{base}/v1/deliveries/{delivery_id}/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_replay.status(), StatusCode::CONFLICT);
+    let inv_body: Value = invalid_replay.json().await.unwrap();
+    assert_eq!(inv_body["error"]["code"], "invalid_state");
+
+    let missing_replay = client
+        .post(format!("{base}/v1/deliveries/{}/replay", Uuid::new_v4()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_replay.status(), StatusCode::NOT_FOUND);
+
+    // Test bulk replay filters with two synthetic dead deliveries.
+    let other_ep = register_endpoint(&client, &base, &format!("http://{mock_addr}/hook")).await;
+    let d_match = Uuid::new_v4();
+    let d_other = Uuid::new_v4();
+    for (did, eid) in [(d_match, ep_id), (d_other, other_ep)] {
+        sqlx::query(
+            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+             VALUES ($1, $2, $3, 'dead', 8, 8, 'http_5xx')",
+        )
+        .bind(did)
+        .bind(event_id)
+        .bind(eid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let bulk_resp = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({
+            "endpoint_id": ep_id,
+            "event_id": event_id,
+            "created_since": (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bulk_resp.status(), StatusCode::OK);
+    let bulk_body: Value = bulk_resp.json().await.unwrap();
+    assert_eq!(bulk_body["replayed"], 1);
+
+    // Wait for d_match to be delivered while d_other remains dead.
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let dm: Value = client
+            .get(format!("{base}/v1/deliveries/{d_match}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if dm["state"] == "succeeded" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let do_val: Value = client
+        .get(format!("{base}/v1/deliveries/{d_other}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(do_val["state"], "dead");
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn fifty_concurrent_identical_idempotency_requests_create_exactly_one_event() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    register_endpoint(&client, &base, "https://example.com/hook").await;
+
+    let idem_key = format!("idem-concurrent-{}", Uuid::new_v4());
+    let mut handles = Vec::with_capacity(50);
+
+    for idx in 0..50 {
+        let c = client.clone();
+        let url = format!("{base}/v1/events");
+        let k = idem_key.clone();
+        // Alternate key order to also test canonical JSON hashing under concurrency.
+        let body = if idx % 2 == 0 {
+            r#"{"type":"order.created","data":{"b":2,"a":1}}"#.to_string()
+        } else {
+            r#"{ "data": { "a": 1, "b": 2 }, "type": "order.created" }"#.to_string()
+        };
+        handles.push(tokio::spawn(async move {
+            let resp = c
+                .post(url)
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", k)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let replayed_hdr = resp
+                .headers()
+                .get("idempotent-replayed")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let json: Value = resp.json().await.unwrap();
+            (status, replayed_hdr, json)
+        }));
+    }
+
+    let mut accepted_count = 0usize;
+    let mut replayed_count = 0usize;
+    let mut event_ids = BTreeSet::new();
+
+    for h in handles {
+        let (status, replayed_hdr, json) = h.await.unwrap();
+        let ev_id = json["event"]["id"].as_str().unwrap().to_string();
+        event_ids.insert(ev_id);
+        assert_eq!(json["deliveries"].as_array().unwrap().len(), 1);
+        if status == StatusCode::ACCEPTED {
+            accepted_count += 1;
+            assert_eq!(replayed_hdr, None);
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(replayed_hdr.as_deref(), Some("true"));
+            replayed_count += 1;
+        }
+    }
+
+    assert_eq!(accepted_count, 1);
+    assert_eq!(replayed_count, 49);
+    assert_eq!(event_ids.len(), 1);
+
+    let db_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE idempotency_key = $1")
+            .bind(&idem_key)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_count, 1);
+
+    // Same key with different body returns 409 idempotency_conflict.
+    let conflict = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &idem_key)
+        .json(&json!({ "type": "order.created", "data": { "a": 999, "b": 2 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: Value = conflict.json().await.unwrap();
+    assert_eq!(conflict_body["error"]["code"], "idempotency_conflict");
+
+    // Invalid Idempotency-Key returns 422.
+    let bad_key = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", "")
+        .json(&json!({ "type": "order.created", "data": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_key.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn kill_worker_mid_delivery_loses_nothing_via_lease_recovery() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hit_count);
+    let mock_app = Router::new().route(
+        "/slow-then-fast",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First attempt stalls longer than worker lease / kill timing.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                (StatusCode::OK, "recovered")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    register_endpoint(
+        &client,
+        &base,
+        &format!("http://{mock_addr}/slow-then-fast"),
+    )
+    .await;
+
+    // Start worker #1 with a 1-second lease for crash-recovery testing.
+    let (_shutdown_tx1, shutdown_rx1) = watch::channel(false);
+    let worker1_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(50),
+        1,
+        RetryPolicy::new(vec![1], 10),
+    );
+    let worker1 = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker1_cfg,
+        shutdown_rx1,
+    ));
+
+    let ev_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "crash.test", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
+    let ev_body: Value = ev_resp.json().await.unwrap();
+    let delivery_id = Uuid::parse_str(ev_body["deliveries"][0]["id"].as_str().unwrap()).unwrap();
+
+    // Wait until worker #1 has claimed it ('delivering') and started the HTTP request.
+    let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "delivering" && hit_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < claim_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Kill worker #1 mid-delivery!
+    worker1.abort();
+    let _ = worker1.await;
+
+    // Wait for the 1s lease to expire, then start worker #2.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+
+    let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let worker2_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(50),
+        60,
+        RetryPolicy::new(vec![1], 10),
+    );
+    let worker2 = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker2_cfg,
+        shutdown_rx2,
+    ));
+
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "succeeded" {
+            assert_eq!(d["attempt_count"], 1);
+            assert_eq!(d["last_http_status"], 200);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recover_deadline,
+            "worker2 did not recover expired lease delivery: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx2.send(true);
+    let _ = worker2.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn redis_down_and_flushed_loses_nothing() {
+    let db = IsolatedDb::new().await;
+
+    // Part A: Redis completely unreachable -> Postgres polling delivers everything.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let dead_redis_url = format!("redis://127.0.0.1:{closed_port}");
+
+    let (base, state, server) = start_api(db.pool.clone(), &dead_redis_url).await;
+
+    let mock_app = Router::new().route("/ok", post(|| async { (StatusCode::OK, "ok") }));
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        WorkerConfig::new(
+            4,
+            Duration::from_millis(80),
+            60,
+            RetryPolicy::new(vec![1], 10),
+        ),
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let hz: Value = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz, json!({ "status": "ok", "redis": "down" }));
+
+    register_endpoint(&client, &base, &format!("http://{mock_addr}/ok")).await;
+    let ev: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "redis.down", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = ev["deliveries"][0]["id"].as_str().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{del_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "succeeded" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    server.abort();
+
+    // Part B: If real Redis is reachable, FLUSHALL loses nothing.
+    let live_redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    if let Ok(r_client) = redis::Client::open(live_redis_url.as_str())
+        && let Ok(mut conn) = r_client.get_multiplexed_async_connection().await
+    {
+        let _: Result<String, _> = conn.flushall().await;
+
+        let (base2, state2, server2) = start_api(db.pool.clone(), &live_redis_url).await;
+        let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+        let worker2 = tokio::spawn(run_worker(
+            db.pool.clone(),
+            state2.http.clone(),
+            state2.redis.clone(),
+            WorkerConfig::new(
+                4,
+                Duration::from_millis(80),
+                60,
+                RetryPolicy::new(vec![1], 10),
+            ),
+            shutdown_rx2,
+        ));
+
+        let ev2: Value = client
+            .post(format!("{base2}/v1/events"))
+            .json(&json!({ "type": "redis.flushed", "data": { "ok": true } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let _: Result<String, _> = conn.flushall().await;
+        let del_id2 = ev2["deliveries"][0]["id"].as_str().unwrap();
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let d: Value = client
+                .get(format!("{base2}/v1/deliveries/{del_id2}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = shutdown_tx2.send(true);
+        let _ = worker2.await;
+        server2.abort();
+    }
+
+    mock_server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn graceful_shutdown_finishes_in_flight_delivery_before_exit() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let started = Arc::new(AtomicBool::new(false));
+    let started_clone = Arc::clone(&started);
+    let mock_app = Router::new().route(
+        "/inflight",
+        post(move || {
+            let s = Arc::clone(&started_clone);
+            async move {
+                s.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                (StatusCode::OK, "finished-gracefully")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    register_endpoint(&client, &base, &format!("http://{mock_addr}/inflight")).await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        WorkerConfig::new(
+            4,
+            Duration::from_millis(40),
+            60,
+            RetryPolicy::new(vec![1], 10),
+        ),
+        shutdown_rx,
+    ));
+
+    let ev: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "shutdown.test", "data": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = ev["deliveries"][0]["id"].as_str().unwrap();
+
+    // Wait until HTTP call has started, then signal shutdown immediately.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !started.load(Ordering::SeqCst) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    worker.await.expect("worker exits cleanly");
+
+    let d: Value = client
+        .get(format!("{base}/v1/deliveries/{del_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["state"], "succeeded");
+    assert_eq!(d["attempt_count"], 1);
+
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retry_after_header_on_429_sets_bounded_next_retry_at_in_db() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let mock_app = Router::new().route(
+        "/rate-limited",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "30")],
+                "slow down",
+            )
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    register_endpoint(&client, &base, &format!("http://{mock_addr}/rate-limited")).await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        2,
+        Duration::from_millis(40),
+        60,
+        RetryPolicy::new(vec![5], 20), // cap = 20s, Retry-After = 30s -> capped at 20s
+    )
+    .with_rng_factory(min_rng_factory());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let ev: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "rate.limit", "data": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = ev["deliveries"][0]["id"].as_str().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let d: Value = loop {
+        let cur: Value = client
+            .get(format!("{base}/v1/deliveries/{del_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur["state"] == "retrying" {
+            break cur;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(d["last_http_status"], 429);
+    let next_at = chrono::DateTime::parse_from_rfc3339(d["next_attempt_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let delta_secs = (next_at - Utc::now()).num_seconds();
+    assert!(
+        (17..=21).contains(&delta_secs),
+        "expected Retry-After capped at 20s, got delta {delta_secs}s"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}

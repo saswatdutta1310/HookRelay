@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
 import type {
   CreateEndpointResponse,
-  CreateEventResponse,
+  CreateEventResult,
   Delivery,
+  DeliveryCounts,
   DeliveryState,
   Endpoint,
   EventListItem,
+  StatsResponse,
 } from './api/types';
 import {
   CenterStreamPanel,
@@ -19,7 +21,7 @@ import {
 } from './components/RightInspectorPanel';
 
 const PAGE_LIMIT = 20;
-const AUTO_REFRESH_INTERVAL_MS = 5000;
+const AUTO_REFRESH_INTERVAL_MS = 3000;
 
 function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
   const seen = new Set(existing.map((item) => item.id));
@@ -36,6 +38,8 @@ function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[])
 export function App() {
   const [section, setSection] = useState<NavSection>('deliveries');
   const [healthStatus, setHealthStatus] = useState<'loading' | 'ok' | 'error'>('loading');
+  const [redisStatus, setRedisStatus] = useState<'up' | 'down' | null>(null);
+  const [stats, setStats] = useState<StatsResponse | null>(null);
 
   const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
   const [endpointsCursor, setEndpointsCursor] = useState<string | null>(null);
@@ -53,7 +57,9 @@ export function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
-  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(false);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
+  const [bulkReplaying, setBulkReplaying] = useState<boolean>(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
@@ -96,22 +102,28 @@ export function App() {
   }, []);
 
   const handleEventSent = useCallback(
-    (response: CreateEventResponse) => {
-      let succeeded = 0;
-      let failed = 0;
-      for (const del of response.deliveries) {
-        if (del.state === 'succeeded') succeeded += 1;
-        else failed += 1;
+    (result: CreateEventResult) => {
+      if (result.replayed) return;
+
+      const counts: DeliveryCounts = {
+        pending: 0,
+        delivering: 0,
+        retrying: 0,
+        succeeded: 0,
+        dead: 0,
+      };
+      for (const del of result.response.deliveries) {
+        counts[del.state] += 1;
       }
 
       const listItem: EventListItem = {
-        ...response.event,
-        delivery_counts: { succeeded, failed },
+        ...result.response.event,
+        delivery_counts: counts,
       };
 
-      setEvents((prev) => [listItem, ...prev]);
+      setEvents((prev) => mergeUniqueById([listItem], prev));
 
-      const matchingNewDeliveries = response.deliveries.filter((del) => {
+      const matchingNewDeliveries = result.response.deliveries.filter((del) => {
         if (selectedEndpointFilter && del.endpoint_id !== selectedEndpointFilter) {
           return false;
         }
@@ -125,7 +137,7 @@ export function App() {
       });
 
       if (matchingNewDeliveries.length > 0) {
-        setDeliveries((prev) => [...matchingNewDeliveries, ...prev]);
+        setDeliveries((prev) => mergeUniqueById(matchingNewDeliveries, prev));
       }
     },
     [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter],
@@ -170,8 +182,9 @@ export function App() {
   }, []);
 
   const fetchConsolePayload = useCallback(async () => {
-    const [healthRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
+    const [healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
       apiClient.getHealthz(),
+      apiClient.getStats(),
       apiClient.listEndpoints({ limit: PAGE_LIMIT }),
       apiClient.listEvents({ limit: PAGE_LIMIT }),
       apiClient.listDeliveries({
@@ -181,17 +194,20 @@ export function App() {
         state: deliveryStateFilter === 'all' ? undefined : deliveryStateFilter,
       }),
     ]);
-    return { healthRes, endpointsRes, eventsRes, deliveriesRes };
+    return { healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes };
   }, [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter]);
 
   const applyConsolePayload = useCallback(
     ({
       healthRes,
+      statsRes,
       endpointsRes,
       eventsRes,
       deliveriesRes,
     }: Awaited<ReturnType<typeof fetchConsolePayload>>) => {
       setHealthStatus(healthRes.status === 'ok' ? 'ok' : 'error');
+      setRedisStatus(healthRes.redis);
+      setStats(statsRes);
       setEndpoints(endpointsRes.data);
       setEndpointsCursor(endpointsRes.next_cursor);
       setEvents(eventsRes.data);
@@ -201,11 +217,21 @@ export function App() {
       setLastUpdatedAt(new Date().toISOString());
 
       setSelectedTarget((prev) => {
-        if (prev) return prev;
-        if (deliveriesRes.data.length > 0) {
-          return { kind: 'delivery', item: deliveriesRes.data[0] };
+        if (!prev) {
+          if (deliveriesRes.data.length > 0) {
+            return { kind: 'delivery', item: deliveriesRes.data[0] };
+          }
+          return null;
         }
-        return null;
+        if (prev.kind === 'delivery') {
+          const updated = deliveriesRes.data.find((d) => d.id === prev.item.id);
+          return updated ? { kind: 'delivery', item: updated } : prev;
+        }
+        if (prev.kind === 'event') {
+          const updated = eventsRes.data.find((ev) => ev.id === prev.item.id);
+          return updated ? { kind: 'event', item: updated } : prev;
+        }
+        return prev;
       });
     },
     [],
@@ -235,6 +261,48 @@ export function App() {
     },
     [applyConsolePayload, fetchConsolePayload],
   );
+
+  const handleReplayDelivery = useCallback(
+    async (deliveryId: string) => {
+      if (replayingId) return;
+      setReplayingId(deliveryId);
+      setError(null);
+      try {
+        const updated = await apiClient.replayDelivery(deliveryId);
+        setDeliveries((prev) =>
+          prev.map((d) => (d.id === deliveryId ? updated : d)),
+        );
+        setSelectedTarget((prev) =>
+          prev?.kind === 'delivery' && prev.item.id === deliveryId
+            ? { kind: 'delivery', item: updated }
+            : prev,
+        );
+        void runRefresh(true);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to replay delivery');
+      } finally {
+        setReplayingId(null);
+      }
+    },
+    [replayingId, runRefresh],
+  );
+
+  const handleBulkReplayDead = useCallback(async () => {
+    if (bulkReplaying) return;
+    setBulkReplaying(true);
+    setError(null);
+    try {
+      await apiClient.bulkReplayDeliveries({
+        endpoint_id: selectedEndpointFilter ?? undefined,
+        event_id: selectedEventFilter ?? undefined,
+      });
+      await runRefresh(true);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to bulk replay dead deliveries');
+    } finally {
+      setBulkReplaying(false);
+    }
+  }, [bulkReplaying, runRefresh, selectedEndpointFilter, selectedEventFilter]);
 
   useEffect(() => {
     let cancelled = false;
@@ -331,6 +399,8 @@ export function App() {
         onOpenRegisterEndpoint={handleOpenRegisterEndpoint}
         onOpenSendEvent={handleOpenSendEvent}
         healthStatus={healthStatus}
+        redisStatus={redisStatus}
+        stats={stats}
         useMock={USE_MOCK}
         endpoints={endpoints}
         counts={{
@@ -347,6 +417,8 @@ export function App() {
         loading={loading}
         refreshing={refreshing}
         loadingMore={loadingMore}
+        replayingId={replayingId}
+        bulkReplaying={bulkReplaying}
         autoRefreshEnabled={autoRefreshEnabled}
         onToggleAutoRefresh={() => setAutoRefreshEnabled((prev) => !prev)}
         lastUpdatedAt={lastUpdatedAt}
@@ -356,7 +428,10 @@ export function App() {
         onOpenSendEvent={handleOpenSendEvent}
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
+        stats={stats}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}
+        onReplayDelivery={(id) => void handleReplayDelivery(id)}
+        onBulkReplayDead={() => void handleBulkReplayDead()}
         deliveryStateFilter={deliveryStateFilter}
         onChangeDeliveryStateFilter={handleChangeDeliveryStateFilter}
         selectedEndpointFilter={selectedEndpointFilter}
@@ -379,10 +454,12 @@ export function App() {
         target={selectedTarget}
         events={events}
         oneTimeSecret={oneTimeSecret}
+        replayingId={replayingId}
         onCloseDrawer={handleCloseDrawer}
         onInspectDelivery={(delivery) =>
           selectTarget({ kind: 'delivery', item: delivery })
         }
+        onReplayDelivery={(id) => void handleReplayDelivery(id)}
         onFilterDeliveriesByEvent={handleFilterDeliveriesByEvent}
         onEndpointCreated={handleEndpointCreated}
         onEventSent={handleEventSent}

@@ -1,9 +1,9 @@
 # HookRelay
 
 HookRelay is a self-hosted webhook delivery gateway and observability console.
-Producers `POST` JSON events to HookRelay; the gateway delivers them to registered HTTP/HTTPS endpoints (at-least-once delivery), records every attempt with plain-language failure diagnostics, and surfaces deliveries, attempts, events, and endpoints in a React console.
+Producers `POST` JSON events to HookRelay; the gateway delivers them asynchronously to registered HTTP/HTTPS endpoints (at-least-once delivery), retries failures with exponential backoff and full jitter, routes exhausted deliveries to a dead-letter state (`dead`) with one-click or bulk replay, and surfaces deliveries, attempts, and queue stats in a React console.
 
-> **Milestone 1 (Synchronous MVP)**: `POST /v1/events` creates the event and matching deliveries in one PostgreSQL transaction, executes one delivery attempt per active matching endpoint concurrently, and records attempt status, duration, error class (`none`, `dns`, `connect`, `tls`, `timeout`, `http_4xx`, `http_5xx`, `other`), and a 2 KB response snippet.
+> **Milestone 2 (Reliable Async Delivery)**: `POST /v1/events` returns `202 Accepted` (with optional `Idempotency-Key` deduplication), PostgreSQL acts as source of truth and work scheduler (`FOR UPDATE SKIP LOCKED` + lease recovery), Redis (`hookrelay:wake`) acts strictly as an optional wake-up accelerator, and a Tokio background worker executes deliveries with jittered exponential backoff and `Retry-After` handling.
 
 ## Prerequisites
 
@@ -14,13 +14,13 @@ Producers `POST` JSON events to HookRelay; the gateway delivers them to register
 
 ## Quickstart
 
-### 1. Start PostgreSQL 16
+### 1. Start PostgreSQL 16 and Redis 7
 
 ```bash
 docker compose up -d --wait
 ```
 
-This starts `hookrelay-postgres` (`postgres:16-alpine`) on port `5432` with user/password/database `hookrelay`.
+This starts `hookrelay-postgres` (`postgres:16-alpine` on `:5432`) and `hookrelay-redis` (`redis:7` on `:6379`).
 
 ### 2. Configure environment variables
 
@@ -33,37 +33,46 @@ Defaults in `.env.example`:
 - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay`
 - `BIND_ADDR=0.0.0.0:8080`
 - `RUST_LOG=info,hookrelay=debug`
+- `REDIS_URL=redis://localhost:6379`
+- `WORKER_ENABLED=true`
+- `WORKER_CONCURRENCY=16`
+- `WORKER_POLL_MS=1000`
+- `LEASE_SECS=60`
+- `RETRY_SCHEDULE_SECS=10,60,300,1800,7200,21600,43200`
+- `RETRY_AFTER_CAP_SECS=21600`
 
-### 3. Start the Rust backend (`:8080`)
+### 3. Start the Rust backend + worker (`:8080`)
 
-SQLx migrations (`backend/migrations/0001..0004`) run automatically at startup:
+SQLx migrations (`backend/migrations/0001..0005`) run automatically at startup:
 
 ```bash
 cd backend
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo run
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo run
 ```
 
 Verify health:
 
 ```bash
 curl -i http://localhost:8080/healthz
-# -> 200 OK {"status":"ok"}
+# -> 200 OK {"status":"ok","redis":"up"}
 ```
 
-### 4. Start the local test receiver (`:9000`, optional)
+### 4. Start the local test receiver (`:9000`)
 
 ```bash
 cd tools/receiver
 cargo run
 ```
 
-Routes on `http://localhost:9000`:
+M1 routes:
 
-- `/ok` (`200 OK`)
-- `/status/{code}` (arbitrary HTTP status `100..=599`)
-- `/slow/{ms}` (delay then `200 OK`)
-- `/flaky?p=0.5` (random `500`s with probability `p`)
-- `GET /received` (last 50 received requests with headers and body)
+- `/ok`, `/status/{code}`, `/slow/{ms}`, `/flaky?p=0.5`, `GET /received`
+
+M2 chaos receiver routes (CORS enabled):
+
+- `ANY /r/{name}` — behaves per `/r/{name}/config` and records the last 50 requests
+- `GET /r/{name}/config` / `PUT /r/{name}/config` — `{"failure_rate":0.0,"fail_status":500,"latency_ms":0}`
+- `GET /r/{name}/received` / `DELETE /r/{name}/received`
 
 ### 5. Start the React console (`:5173`)
 
@@ -83,11 +92,11 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`, register an endpoint (for example `http://127.0.0.1:9000/ok` or `http://127.0.0.1:9000/status/503`), copy the one-time `whsec_` secret, send a test event, and inspect attempt diagnostics in the detail drawer.
+Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:9000/r/demo`, toggle failures on `/r/demo/config`, send an event (optionally with an `Idempotency-Key`), watch jittered retries transition to `dead`, flip `failure_rate` back to `0`, and replay from the console.
 
 ## End-to-End Smoke Test
 
-With PostgreSQL and the backend running on `:8080`:
+With PostgreSQL, Redis, and the backend running on `:8080`:
 
 ```bash
 ./scripts/smoke.sh
@@ -101,7 +110,7 @@ With PostgreSQL and the backend running on `:8080`:
 cd backend
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test
 ```
 
 ### Frontend (`frontend/`)
@@ -122,9 +131,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-## Stopping PostgreSQL
+## Stopping Services
 
 ```bash
-docker compose down     # stop container, preserve hookrelay_pgdata volume
-docker compose down -v  # stop container and wipe database volume
+docker compose down     # stop containers, preserve hookrelay_pgdata volume
+docker compose down -v  # stop containers and wipe database volume
 ```

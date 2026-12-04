@@ -1,4 +1,12 @@
-import { ArrowUpRight, CheckCircle2, ChevronRight, Inbox, Send, XCircle } from 'lucide-react';
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  Inbox,
+  Send,
+  Skull,
+} from 'lucide-react';
 import type { EventListItem } from '../api/types';
 import { formatTimestamp } from '../utils/format';
 
@@ -65,7 +73,7 @@ export function EventsListView({
   return (
     <div className="p-4">
       <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)]">
-        <table aria-label="Events" className="w-full min-w-[42rem] border-collapse text-left text-xs">
+        <table aria-label="Events" className="w-full min-w-[44rem] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
               <th scope="col" className="px-3.5 py-2.5">
@@ -91,8 +99,9 @@ export function EventsListView({
           <tbody className="divide-y divide-[var(--hr-border)]">
             {events.map((event) => {
               const isSelected = selectedEventId === event.id;
-              const totalDeliveries =
-                event.delivery_counts.succeeded + event.delivery_counts.failed;
+              const counts = event.delivery_counts;
+              const inFlight = counts.pending + counts.delivering + counts.retrying;
+              const totalDeliveries = inFlight + counts.succeeded + counts.dead;
 
               return (
                 <tr
@@ -129,20 +138,26 @@ export function EventsListView({
                         0 deliveries
                       </span>
                     ) : (
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                           <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                          {event.delivery_counts.succeeded} succeeded
+                          {counts.succeeded} ok
                         </span>
+                        {inFlight > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            <Clock className="h-3 w-3" aria-hidden="true" />
+                            {inFlight} active
+                          </span>
+                        )}
                         <span
                           className={
-                            event.delivery_counts.failed > 0
+                            counts.dead > 0
                               ? 'inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-rose-700 dark:text-rose-300'
                               : 'inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--hr-text-subtle)]'
                           }
                         >
-                          <XCircle className="h-3 w-3" aria-hidden="true" />
-                          {event.delivery_counts.failed} failed
+                          <Skull className="h-3 w-3" aria-hidden="true" />
+                          {counts.dead} dead
                         </span>
                       </div>
                     )}

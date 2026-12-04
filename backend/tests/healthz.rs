@@ -24,7 +24,6 @@ async fn healthz_and_migrations_work() {
         .await
         .expect("run migrations");
 
-    // Verify all five tables exist after running the four migrations.
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name::text FROM information_schema.tables \
          WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \
@@ -47,7 +46,9 @@ async fn healthz_and_migrations_work() {
         );
     }
 
-    let state = AppState::new(pool).expect("build AppState");
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let state = AppState::with_redis_url(pool.clone(), &redis_url).expect("build AppState");
     let app = build_app(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -78,7 +79,37 @@ async fn healthz_and_migrations_work() {
     );
 
     let body: serde_json::Value = resp.json().await.expect("parse json");
-    assert_eq!(body, serde_json::json!({ "status": "ok" }));
-
+    assert_eq!(body["status"], "ok");
+    assert!(
+        matches!(body["redis"].as_str(), Some("up" | "down")),
+        "unexpected redis field: {body}"
+    );
     server.abort();
+
+    // Also verify /healthz stays 200 and reports redis="down" when Redis is unreachable.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let down_state =
+        AppState::with_redis_url(pool, &format!("redis://127.0.0.1:{closed_port}")).unwrap();
+    let down_app = build_app(down_state);
+    let down_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down_addr = down_listener.local_addr().unwrap();
+    let down_server = tokio::spawn(async move {
+        axum::serve(down_listener, down_app).await.unwrap();
+    });
+
+    let down_resp = client
+        .get(format!("http://{down_addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(down_resp.status(), StatusCode::OK);
+    let down_body: serde_json::Value = down_resp.json().await.unwrap();
+    assert_eq!(
+        down_body,
+        serde_json::json!({ "status": "ok", "redis": "down" })
+    );
+    down_server.abort();
 }

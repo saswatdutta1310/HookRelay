@@ -1,5 +1,5 @@
-import { Activity, Radio, Send, Webhook, Database, Plus } from 'lucide-react';
-import type { Endpoint } from '../api/types';
+import { Activity, Database, Plus, Radio, Send, Webhook } from 'lucide-react';
+import type { Endpoint, StatsResponse } from '../api/types';
 import { EndpointStatusBadge } from './StatusBadge';
 
 export type NavSection = 'deliveries' | 'events' | 'endpoints';
@@ -10,6 +10,8 @@ interface LeftNavPanelProps {
   onOpenRegisterEndpoint: () => void;
   onOpenSendEvent: () => void;
   healthStatus: 'loading' | 'ok' | 'error';
+  redisStatus: 'up' | 'down' | null;
+  stats: StatsResponse | null;
   useMock: boolean;
   endpoints: Endpoint[];
   counts: {
@@ -37,6 +39,8 @@ export function LeftNavPanel({
   onOpenRegisterEndpoint,
   onOpenSendEvent,
   healthStatus,
+  redisStatus,
+  stats,
   useMock,
   endpoints,
   counts,
@@ -59,7 +63,7 @@ export function LeftNavPanel({
                 HookRelay
               </span>
               <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
-                M1
+                M2
               </span>
             </div>
             <p className="text-[11px] text-[var(--hr-text-subtle)]">
@@ -69,7 +73,7 @@ export function LeftNavPanel({
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs">
         <span className="inline-flex items-center gap-1.5 font-medium text-[var(--hr-text-muted)]">
           <span
             className={
@@ -86,18 +90,59 @@ export function LeftNavPanel({
               ? 'API Unreachable'
               : 'Checking /healthz'}
         </span>
-        <span
-          className="inline-flex items-center gap-1 rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--hr-text-subtle)]"
-          title={
-            useMock
-              ? 'Running against in-memory contract mock (VITE_USE_MOCK=true)'
-              : 'Proxying /v1 and /healthz to http://localhost:8080'
-          }
-        >
-          <Database className="h-2.5 w-2.5" aria-hidden="true" />
-          {useMock ? 'MOCK' : 'LIVE'}
-        </span>
+        <div className="flex items-center gap-1.5">
+          {redisStatus && (
+            <span
+              className={
+                redisStatus === 'up'
+                  ? 'inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300'
+                  : 'inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300'
+              }
+              title={
+                redisStatus === 'up'
+                  ? 'Redis wake-up channel connected'
+                  : 'Redis unavailable; worker polling Postgres'
+              }
+            >
+              Redis {redisStatus}
+            </span>
+          )}
+          <span
+            className="inline-flex items-center gap-1 rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--hr-text-subtle)]"
+            title={
+              useMock
+                ? 'Running against in-memory contract mock (VITE_USE_MOCK=true)'
+                : 'Proxying /v1 and /healthz to http://localhost:8080'
+            }
+          >
+            <Database className="h-2.5 w-2.5" aria-hidden="true" />
+            {useMock ? 'MOCK' : 'LIVE'}
+          </span>
+        </div>
       </div>
+
+      {stats && (
+        <div className="grid grid-cols-3 gap-1.5 border-b border-[var(--hr-border)] px-3 py-2 text-center font-mono text-[10px]">
+          <div className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-1">
+            <div className="text-[var(--hr-text-subtle)]">PENDING</div>
+            <div className="font-semibold tabular-nums text-[var(--hr-text)]">
+              {stats.deliveries.pending + stats.deliveries.delivering}
+            </div>
+          </div>
+          <div className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-1">
+            <div className="text-[var(--hr-text-subtle)]">RETRYING</div>
+            <div className="font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+              {stats.deliveries.retrying}
+            </div>
+          </div>
+          <div className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-1">
+            <div className="text-[var(--hr-text-subtle)]">DEAD</div>
+            <div className="font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+              {stats.deliveries.dead}
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-2 px-3 pt-3 lg:grid-cols-1">
         <button
@@ -138,7 +183,7 @@ export function LeftNavPanel({
                 <Icon className="h-4 w-4" aria-hidden="true" />
                 {label}
               </span>
-              <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
+              <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
                 {count}
               </span>
             </button>

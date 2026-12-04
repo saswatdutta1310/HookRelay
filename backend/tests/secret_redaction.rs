@@ -10,9 +10,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
+use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::worker::{WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
 
 #[derive(Clone, Default)]
@@ -125,6 +128,19 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
 
     let db = IsolatedDb::new().await;
     let state = AppState::new(db.pool.clone()).expect("build AppState");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        WorkerConfig::new(
+            4,
+            Duration::from_millis(50),
+            60,
+            RetryPolicy::new(vec![1], 60),
+        ),
+        shutdown_rx,
+    ));
     let app = build_app(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -216,6 +232,27 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
     let created_evt: Value = serde_json::from_str(&create_evt_text).unwrap();
     let delivery_id = created_evt["deliveries"][0]["id"].as_str().unwrap();
 
+    // Wait for async worker to deliver the webhook.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{delivery_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for delivery to succeed: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     for path in [
         format!("{base}/v1/deliveries"),
         format!("{base}/v1/deliveries/{delivery_id}"),
@@ -242,6 +279,8 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         }
     }
 
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
     mock_server.abort();
     server.abort();
     db.cleanup().await;
@@ -252,7 +291,7 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         "expected endpoint creation log to be captured, got: {logs}"
     );
     assert!(
-        logs.contains("created event and completed synchronous deliveries"),
+        logs.contains("queued async event deliveries"),
         "expected event dispatch log to be captured, got: {logs}"
     );
     assert!(
