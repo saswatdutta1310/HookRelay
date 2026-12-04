@@ -545,6 +545,7 @@ async fn kill_worker_mid_delivery_loses_nothing_via_lease_recovery() {
         .unwrap();
     assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
     let ev_body: Value = ev_resp.json().await.unwrap();
+    let event_id = Uuid::parse_str(ev_body["event"]["id"].as_str().unwrap()).unwrap();
     let delivery_id = Uuid::parse_str(ev_body["deliveries"][0]["id"].as_str().unwrap()).unwrap();
 
     // Wait until worker #1 has claimed it ('delivering') and started the HTTP request.
@@ -608,6 +609,35 @@ async fn kill_worker_mid_delivery_loses_nothing_via_lease_recovery() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    // Verify no lost event and no phantom attempt from the killed worker.
+    let ev_check = client
+        .get(format!("{base}/v1/events/{event_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_check.status(), StatusCode::OK);
+    let ev_json: Value = ev_check.json().await.unwrap();
+    assert_eq!(ev_json["id"], event_id.to_string());
+
+    let attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let attempt_arr = attempts["data"].as_array().unwrap();
+    assert_eq!(
+        attempt_arr.len(),
+        1,
+        "expected exactly 1 persisted attempt (no phantom attempt), got {attempt_arr:?}"
+    );
+    assert_eq!(attempt_arr[0]["attempt_no"], 1);
+    assert_eq!(attempt_arr[0]["http_status"], 200);
+    assert_eq!(attempt_arr[0]["error_class"], "none");
+    assert_eq!(hit_count.load(Ordering::SeqCst), 2);
 
     let _ = shutdown_tx2.send(true);
     let _ = worker2.await;
@@ -693,7 +723,7 @@ async fn redis_down_and_flushed_loses_nothing() {
     let _ = worker.await;
     server.abort();
 
-    // Part B: If real Redis is reachable, FLUSHALL loses nothing.
+    // Part B: If real Redis is reachable, FLUSHALL mid-run loses nothing across multiple events.
     let live_redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     if let Ok(r_client) = redis::Client::open(live_redis_url.as_str())
@@ -716,39 +746,101 @@ async fn redis_down_and_flushed_loses_nothing() {
             shutdown_rx2,
         ));
 
-        let ev2: Value = client
-            .post(format!("{base2}/v1/events"))
-            .json(&json!({ "type": "redis.flushed", "data": { "ok": true } }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let _: Result<String, _> = conn.flushall().await;
-        let del_id2 = ev2["deliveries"][0]["id"].as_str().unwrap();
-
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let d: Value = client
-                .get(format!("{base2}/v1/deliveries/{del_id2}"))
+        let mut flushed_del_ids = Vec::new();
+        for idx in 0..3 {
+            let ev2: Value = client
+                .post(format!("{base2}/v1/events"))
+                .json(&json!({ "type": "redis.flushed", "data": { "seq": idx } }))
                 .send()
                 .await
                 .unwrap()
                 .json()
                 .await
                 .unwrap();
-            if d["state"] == "succeeded" {
-                break;
+            let _: Result<String, _> = conn.flushall().await;
+            flushed_del_ids.push(ev2["deliveries"][0]["id"].as_str().unwrap().to_string());
+        }
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        for del_id2 in flushed_del_ids {
+            loop {
+                let d: Value = client
+                    .get(format!("{base2}/v1/deliveries/{del_id2}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if d["state"] == "succeeded" {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline2);
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            assert!(tokio::time::Instant::now() < deadline2);
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
         let _ = shutdown_tx2.send(true);
         let _ = worker2.await;
         server2.abort();
     }
+
+    // Part C: Redis dropping connections mid-run still completes deliveries via Postgres fallback.
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let drop_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = drop_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let dropping_redis_url = format!("redis://{drop_addr}");
+    let (base3, state3, server3) = start_api(db.pool.clone(), &dropping_redis_url).await;
+    let (shutdown_tx3, shutdown_rx3) = watch::channel(false);
+    let worker3 = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state3.http.clone(),
+        state3.redis.clone(),
+        WorkerConfig::new(
+            4,
+            Duration::from_millis(60),
+            60,
+            RetryPolicy::new(vec![1], 10),
+        ),
+        shutdown_rx3,
+    ));
+
+    let ev3: Value = client
+        .post(format!("{base3}/v1/events"))
+        .json(&json!({ "type": "redis.dropped", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id3 = ev3["deliveries"][0]["id"].as_str().unwrap();
+
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d: Value = client
+            .get(format!("{base3}/v1/deliveries/{del_id3}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["state"] == "succeeded" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx3.send(true);
+    let _ = worker3.await;
+    server3.abort();
+    drop_server.abort();
 
     mock_server.abort();
     db.cleanup().await;
@@ -922,7 +1014,118 @@ async fn retry_after_header_on_429_sets_bounded_next_retry_at_in_db() {
 }
 
 #[tokio::test]
-async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
+async fn retry_after_header_actually_delays_retry_attempt_until_elapsed() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, state, server) = start_api(db.pool.clone(), &redis_url).await;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let mock_app = Router::new().route(
+        "/retry-after-2s",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                let n = h.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "2")],
+                        "rate limited",
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::OK, "ok-after-wait").into_response()
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    register_endpoint(&client, &base, &format!("http://{mock_addr}/retry-after-2s")).await;
+
+    // Schedule bound is 1s, but Retry-After=2s must delay attempt #2 by >= 2s.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        2,
+        Duration::from_millis(50),
+        60,
+        RetryPolicy::new(vec![1], 10),
+    )
+    .with_rng_factory(min_rng_factory());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let ev: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "rate.limit.wait", "data": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = ev["deliveries"][0]["id"].as_str().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let cur: Value = client
+            .get(format!("{base}/v1/deliveries/{del_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur["state"] == "succeeded" {
+            assert_eq!(cur["attempt_count"], 2);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "delivery did not succeed after Retry-After wait: {cur}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{del_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = attempts["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["http_status"], 429);
+    assert_eq!(arr[1]["http_status"], 200);
+
+    let t1 = chrono::DateTime::parse_from_rfc3339(arr[0]["started_at"].as_str().unwrap()).unwrap();
+    let t2 = chrono::DateTime::parse_from_rfc3339(arr[1]["started_at"].as_str().unwrap()).unwrap();
+    let gap_ms = (t2 - t1).num_milliseconds();
+    assert!(
+        gap_ms >= 1800,
+        "expected Retry-After=2s to delay attempt 2 by >= 1800ms (above 1s schedule), got {gap_ms}ms"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
     let db = IsolatedDb::new().await;
 
     // Bind and drop an ephemeral port so Redis is guaranteed unreachable (best-effort publish).
@@ -1300,6 +1503,392 @@ async fn worker_concurrency_semaphore_bounds_in_flight_deliveries() {
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
     mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn single_replay_errors_and_attempt_preservation_with_wake_publish() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    let ep_id = register_endpoint(&client, &base, "https://example.com/replay-states").await;
+    let ev_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'replay.test', '{}'::jsonb)")
+        .bind(ev_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Non-dead states must all return 409 invalid_state.
+    for non_dead in ["pending", "delivering", "retrying", "succeeded"] {
+        let did = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+             VALUES ($1, $2, $3, $4, 1, 8, 'http_5xx')",
+        )
+        .bind(did)
+        .bind(ev_id)
+        .bind(ep_id)
+        .bind(non_dead)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let resp = client
+            .post(format!("{base}/v1/deliveries/{did}/replay"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "state={non_dead} should return 409"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_state");
+    }
+
+    // 404 for missing UUID and 400 for malformed UUID.
+    let missing_resp = client
+        .post(format!("{base}/v1/deliveries/{}/replay", Uuid::new_v4()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let missing_body: Value = missing_resp.json().await.unwrap();
+    assert_eq!(missing_body["error"]["code"], "not_found");
+
+    let bad_id_resp = client
+        .post(format!("{base}/v1/deliveries/not-a-uuid/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_id_body: Value = bad_id_resp.json().await.unwrap();
+    assert_eq!(bad_id_body["error"]["code"], "bad_request");
+
+    // Seed a dead delivery with 2 historical attempts and subscribe to Redis wake channel.
+    let dead_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, locked_until) \
+         VALUES ($1, $2, $3, 'dead', 2, 2, 'http_5xx', now() - interval '10 seconds')",
+    )
+    .bind(dead_id)
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for attempt_no in [1, 2] {
+        sqlx::query(
+            "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet) \
+             VALUES ($1, $2, $3, now(), 42, 503, 'http_5xx', 'down')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(dead_id)
+        .bind(attempt_no)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let mut wake_pubsub = if let Ok(r_client) = redis::Client::open(redis_url.as_str())
+        && let Ok(mut ps) = r_client.get_async_pubsub().await
+        && ps
+            .subscribe(hookrelay::services::redis::WAKE_CHANNEL)
+            .await
+            .is_ok()
+    {
+        Some(ps)
+    } else {
+        None
+    };
+
+    let replay_resp = client
+        .post(format!("{base}/v1/deliveries/{dead_id}/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replayed: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replayed["id"], dead_id.to_string());
+    assert_eq!(replayed["state"], "pending");
+    assert_eq!(replayed["attempt_count"], 2);
+    assert_eq!(replayed["max_attempts"], 10); // 2 + DEFAULT_MAX_ATTEMPTS(8)
+    assert!(replayed["next_attempt_at"].is_string());
+
+    if let Some(ref mut ps) = wake_pubsub {
+        use futures_util::StreamExt as _;
+        let mut stream = ps.on_message();
+        let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("expected Redis wake publish on replay");
+        assert!(msg.is_some());
+    }
+
+    // Historical attempts must remain completely intact.
+    let attempts_resp: Value = client
+        .get(format!("{base}/v1/deliveries/{dead_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(attempts_resp["data"].as_array().unwrap().len(), 2);
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    let ep_a = register_endpoint(&client, &base, "https://example.com/a").await;
+    let ep_b = register_endpoint(&client, &base, "https://example.com/b").await;
+
+    let ev_old = Uuid::new_v4();
+    let ev_new = Uuid::new_v4();
+    for ev_id in [ev_old, ev_new] {
+        sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'bulk.test', '{}'::jsonb)")
+            .bind(ev_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    let now = Utc::now();
+    let old_ts = now - chrono::Duration::hours(2);
+    let new_ts = now - chrono::Duration::minutes(5);
+    let cutoff_ts = (now - chrono::Duration::minutes(30)).to_rfc3339();
+
+    let d_ep_a_old = Uuid::new_v4();
+    let d_ep_a_new = Uuid::new_v4();
+    let d_ep_b_new = Uuid::new_v4();
+    let d_retrying = Uuid::new_v4();
+
+    for (did, eid, epid, state, created_at) in [
+        (d_ep_a_old, ev_old, ep_a, "dead", old_ts),
+        (d_ep_a_new, ev_new, ep_a, "dead", new_ts),
+        (d_ep_b_new, ev_new, ep_b, "dead", new_ts),
+        (d_retrying, ev_new, ep_a, "retrying", new_ts),
+    ] {
+        sqlx::query(
+            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, created_at) \
+             VALUES ($1, $2, $3, $4, 8, 8, 'http_5xx', $5)",
+        )
+        .bind(did)
+        .bind(eid)
+        .bind(epid)
+        .bind(state)
+        .bind(created_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    // Invalid filter values return 422 validation_error with all invalid fields.
+    let bad_filters = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({
+            "endpoint_id": "not-uuid",
+            "event_id": "bad-uuid",
+            "created_since": "not-rfc3339"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_filters.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_body: Value = bad_filters.json().await.unwrap();
+    assert_eq!(bad_body["error"]["code"], "validation_error");
+    assert_eq!(bad_body["error"]["details"].as_array().unwrap().len(), 3);
+
+    // Filter 1: created_since only -> replays d_ep_a_new and d_ep_b_new (not d_ep_a_old or d_retrying).
+    let by_since: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({ "created_since": cutoff_ts }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_since["replayed"], 2);
+
+    // Reset d_ep_a_new and d_ep_b_new to dead so we can test endpoint_id-only and event_id-only.
+    for did in [d_ep_a_new, d_ep_b_new] {
+        sqlx::query("UPDATE deliveries SET state = 'dead' WHERE id = $1")
+            .bind(did)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    // Filter 2: endpoint_id only -> replays d_ep_a_old and d_ep_a_new (2 rows).
+    let by_ep: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({ "endpoint_id": ep_a }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_ep["replayed"], 2);
+
+    // Filter 3: event_id only -> replays remaining dead d_ep_b_new (1 row).
+    let by_ev: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({ "event_id": ev_new }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_ev["replayed"], 1);
+
+    // Verify d_retrying was never touched.
+    let retrying_state: String = sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+        .bind(d_retrying)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(retrying_state, "retrying");
+
+    // Verify 1000-row cap with empty filter `{}` when 1005 dead rows exist.
+    let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::new_v4()).collect();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         SELECT id, $2, $3, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
+    )
+    .bind(&ids)
+    .bind(ev_old)
+    .bind(ep_b)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let cap_resp: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_resp["replayed"], 1000);
+
+    let remaining_dead: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE state = 'dead'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_dead, 5);
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    // Empty database returns all zeros and null oldest_pending_age_secs.
+    let empty_stats: Value = client
+        .get(format!("{base}/v1/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_stats,
+        json!({
+            "deliveries": {
+                "pending": 0,
+                "delivering": 0,
+                "retrying": 0,
+                "succeeded": 0,
+                "dead": 0
+            },
+            "oldest_pending_age_secs": null
+        })
+    );
+
+    let ep_id = register_endpoint(&client, &base, "https://example.com/stats").await;
+    let ev_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'stats.test', '{}'::jsonb)")
+        .bind(ev_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let samples = [
+        ("pending", now - chrono::Duration::seconds(90)),
+        ("pending", now - chrono::Duration::seconds(10)),
+        ("delivering", now - chrono::Duration::seconds(300)),
+        ("retrying", now - chrono::Duration::seconds(200)),
+        ("succeeded", now - chrono::Duration::seconds(500)),
+        ("dead", now - chrono::Duration::seconds(400)),
+    ];
+    for (state, created_at) in samples {
+        sqlx::query(
+            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, created_at) \
+             VALUES ($1, $2, $3, $4, 0, 8, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(ev_id)
+        .bind(ep_id)
+        .bind(state)
+        .bind(created_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let stats: Value = client
+        .get(format!("{base}/v1/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        stats["deliveries"],
+        json!({
+            "pending": 2,
+            "delivering": 1,
+            "retrying": 1,
+            "succeeded": 1,
+            "dead": 1
+        })
+    );
+    let age = stats["oldest_pending_age_secs"]
+        .as_i64()
+        .expect("oldest_pending_age_secs should be present");
+    assert!(
+        (88..=100).contains(&age),
+        "expected oldest_pending_age_secs ~90s (ignoring delivering/retrying/succeeded/dead), got {age}"
+    );
+
     server.abort();
     db.cleanup().await;
 }
