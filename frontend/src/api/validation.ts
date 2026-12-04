@@ -10,12 +10,27 @@ export const MIN_TIMEOUT_MS = 1000;
 export const MAX_TIMEOUT_MS = 30000;
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_EVENT_DATA_BYTES = 256 * 1024;
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 
 export interface ParsedEventJsonResult {
   valid: boolean;
   data: Record<string, unknown> | null;
   byteSize: number;
   error: string | null;
+}
+
+export function validateIdempotencyKeyValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    return `Idempotency-Key must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters.`;
+  }
+  if (!/^[\x20-\x7e]+$/.test(trimmed)) {
+    return 'Idempotency-Key must contain only printable ASCII characters.';
+  }
+  return null;
 }
 
 export function validateEventTypeValue(type: string): string | null {

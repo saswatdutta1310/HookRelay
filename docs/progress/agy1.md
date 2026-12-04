@@ -234,3 +234,67 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo test` -> 24 unit tests passed, 2 in `tests/endpoints.rs`, 6 in `tests/events.rs`, 1 in `tests/healthz.rs`, 1 in `tests/secret_redaction.rs` (34 passed, 0 failed).
+
+
+---
+
+## Milestone 2 Alignment & Skills Check (AGY-1)
+
+- **Anti-Skills path**: `/home/dutta/agent-skills/Anti-Skills`
+- **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Git state observed**:
+  - `git fetch origin --tags` -> `origin/main` is at `9dfceb1`; local `main` is at `df30d7d` (`second milestone`, which already committed the M2 changes across the repo).
+  - Note: tag `m1-complete`, updated `AGENTS.md`, and `docs/MILESTONE_2.md` were not present on `origin/main` or in `docs/` at check time.
+- **Applicable Anti-Skills for M2 (reliability, queues, testing)**:
+  - `rust-async-patterns` — Tokio worker concurrency, `Semaphore` + `JoinSet`, `tokio::select!`, and non-blocking async I/O.
+  - `graceful-shutdown` — `SIGTERM`/`SIGINT` handling, stopping new work claims, draining in-flight deliveries up to 30s, and relying on lease expiry for leftovers.
+  - `api-rate-limit-handler` — bounded exponential backoff with full jitter, `429`/`503` `Retry-After` parsing/capping, and idempotency awareness.
+  - `postgres-best-practices` & `database-migrations` — forward-only migration `0005_milestone_2.sql`, `FOR UPDATE SKIP LOCKED` queue claiming, lease recovery indexes, and partial unique idempotency index.
+  - `redis` — Redis 7 setup (`docker-compose.yml`), non-fatal `hookrelay:wake` pub/sub accelerator, and `PING` health probe.
+  - `rust-testing`, `test-driven-development`, & `verification-before-completion` — deterministic injectable RNG unit tests plus Postgres/Redis integration tests (lease recovery on worker kill, Redis down/`FLUSHALL`, 50 concurrent idempotency requests, retries/DLQ/replay).
+  - `concise-planning` & `docker-compose` — sequencing M2 backend/infra tasks and Redis service healthcheck.
+
+---
+
+## Task C1: Redis Compose/Config, Migration `0005_milestone_2.sql`, Redis `AppState`, & `/healthz`
+
+- **Status**: Complete
+- **Skills used**:
+  - `docker-compose` — configured `redis:7` service on port `6379` with `redis-cli ping` healthcheck in `docker-compose.yml`.
+  - `database-migrations` & `postgres-best-practices` — verified `backend/migrations/0005_milestone_2.sql` migrates `failed -> dead`, updates `deliveries.state` CHECK, adds `max_attempts`, `delivery_attempts.next_retry_at`, `events.request_hash`, `idx_events_tenant_idempotency_key`, and `idx_deliveries_state_next_attempt` on top of populated M1 tables.
+  - `redis` — wired `RedisBus` (`redis` 1.8.3 + `ConnectionManager`) into `AppState` with non-fatal 500ms-bounded `PING` and `PUBLISH` helpers.
+  - `rust-testing` & `verification-before-completion` — added `migration_0005_upgrades_existing_m1_data_and_migrates_failed_to_dead` (`tests/healthz.rs`) and `parse_lease_secs` bounds test (`config.rs`), and verified live `/healthz` across `docker compose stop redis` / `start redis`.
+- **Dependencies added (`cargo add`)**:
+  - `redis@1.8.3` (`tokio-comp,connection-manager`): Async Redis client and auto-reconnecting `ConnectionManager` for wake-up pub/sub and `/healthz` probes.
+  - `futures-util@0.3.34` (`--no-default-features`): `StreamExt` for iterating `redis::aio::PubSub` messages.
+  - `sha2@0.11.3` & `hex@0.4.3`: SHA-256 hex digest for canonical `events.request_hash`.
+  - `httpdate@1.0.3`: Standard RFC 9110 HTTP-date parsing for `Retry-After` headers.
+- **Assumptions**:
+  - `LEASE_SECS` must strictly exceed the 30s max endpoint timeout (`>= 31`), enforced by `Config::from_env()` / `parse_lease_secs()`.
+  - `RedisBus::ping()` resets its cached `ConnectionManager` when a command fails or times out so a subsequent `PING` reconnects automatically once Redis restarts.
+- **Verification**:
+  - `docker compose up -d --wait && docker compose ps` -> `hookrelay-postgres` (`postgres:16-alpine`) and `hookrelay-redis` (`redis:7`) both `Healthy`.
+  - Live `/healthz` stop/start test -> `{"status":"ok","redis":"up"}` -> `docker compose stop redis` -> `{"status":"ok","redis":"down"}` -> `docker compose start redis` -> `{"status":"ok","redis":"up"}`.
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 47 passed, 0 failed.
+
+---
+
+## Task C2: Pure Retry Policy, Full-Jitter RNG, `Retry-After` Parsing/Cap, & Retryability Decision (`services/retry.rs`)
+
+- **Status**: Complete
+- **Skills used**:
+  - `rust-testing` & `test-driven-development` — wrote failing unit and deterministic property-based tests first (RED), then implemented the pure helpers and `RetryDecision` (GREEN).
+  - `api-rate-limit-handler` — implemented bounded full-jitter backoff (`[1s, bound_n]`), RFC 9110 `Retry-After` parsing (`delay-seconds` and `HTTP-date`) with `RETRY_AFTER_CAP_SECS` precedence/capping on `429`/`503`, and exhaustion checks.
+  - `lean-build` — kept `services/retry.rs` free of I/O and reused `RetryPolicy::decide()` directly from `services/worker.rs` to avoid duplicated decision logic.
+  - `verification-before-completion` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` (53 passed, 0 failed).
+- **Dependencies added (`cargo add`)**: None (reused `chrono`, `httpdate`, `rand`).
+- **Assumptions**:
+  - All non-`ErrorClass::None` outcomes (`dns`, `connect`, `tls`, `timeout`, `http_4xx`, `http_5xx`, `other`) remain retryable until `attempt_no >= max_attempts` (consistent with `tests/events.rs` `422 -> retrying` and `tests/milestone2.rs`), and `ErrorClass::None` always yields `RetryDecision::Succeeded` even on the final attempt.
+  - RFC 9110 `delay-seconds` (`1*DIGIT`) saturates on `u64` overflow so huge numeric `Retry-After` headers still cap cleanly to `retry_after_cap_secs`; negative/malformed values return `None` and fall back to jittered delay.
+  - Property-based tests use a deterministic `SplitMix64` PRNG (`0x5eed_c201`, `0x5eed_c202`) and an `AdversarialRng` across 2,000 cases each so test runs remain 100% deterministic with zero external dev-dependencies.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 17 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (53 passed, 0 failed).

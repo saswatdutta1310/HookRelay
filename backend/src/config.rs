@@ -66,15 +66,7 @@ impl Config {
         };
 
         let lease_secs = match env::var("LEASE_SECS") {
-            Ok(raw) => {
-                let parsed = parse_min_u64(&raw, "LEASE_SECS", 1)?;
-                if parsed <= MAX_ENDPOINT_TIMEOUT_SECS {
-                    return Err(format!(
-                        "LEASE_SECS ({parsed}) must exceed max endpoint timeout ({MAX_ENDPOINT_TIMEOUT_SECS}s)"
-                    ));
-                }
-                parsed
-            }
+            Ok(raw) => parse_lease_secs(&raw)?,
             Err(_) => DEFAULT_LEASE_SECS,
         };
 
@@ -135,6 +127,16 @@ fn parse_min_u64(raw: &str, name: &str, min: u64) -> Result<u64, String> {
     Ok(val)
 }
 
+pub fn parse_lease_secs(raw: &str) -> Result<u64, String> {
+    let parsed = parse_min_u64(raw, "LEASE_SECS", 1)?;
+    if parsed <= MAX_ENDPOINT_TIMEOUT_SECS {
+        return Err(format!(
+            "LEASE_SECS ({parsed}) must exceed max endpoint timeout ({MAX_ENDPOINT_TIMEOUT_SECS}s)"
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn parse_retry_schedule(raw: &str) -> Result<Vec<u64>, String> {
     let mut values = Vec::new();
     for part in raw.split(',') {
@@ -179,5 +181,8 @@ mod tests {
         assert!(parse_bool("maybe", "WORKER_ENABLED").is_err());
         assert!(parse_positive_usize("0", "WORKER_CONCURRENCY").is_err());
         assert!(parse_min_u64("5", "WORKER_POLL_MS", 10).is_err());
+        assert!(parse_lease_secs("30").is_err());
+        assert_eq!(parse_lease_secs("31"), Ok(31));
+        assert_eq!(parse_lease_secs("60"), Ok(60));
     }
 }

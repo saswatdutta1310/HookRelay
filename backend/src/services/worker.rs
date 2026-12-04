@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::services::delivery::{DeliveryTarget, deliver_to_endpoint};
 use crate::services::redis::RedisBus;
-use crate::services::retry::{RetryPolicy, RetryRng, ThreadRetryRng};
+use crate::services::retry::{RetryDecision, RetryInput, RetryPolicy, RetryRng, ThreadRetryRng};
 
 pub type RngFactory = Arc<dyn Fn() -> Box<dyn RetryRng> + Send + Sync>;
 
@@ -148,22 +148,22 @@ pub async fn process_claimed_delivery(
     let outcome = deliver_to_endpoint(http, &target).await;
     let now = Utc::now();
 
-    let (next_state, next_attempt_at, next_retry_at) = if outcome.is_success() {
-        ("succeeded", None, None)
-    } else if attempt_no >= claimed.max_attempts {
-        ("dead", None, None)
-    } else {
-        let delay = retry_policy.compute_delay(
+    let (next_state, next_attempt_at, next_retry_at) = match retry_policy.decide(
+        RetryInput {
+            error_class: outcome.error_class,
+            http_status: outcome.http_status,
+            retry_after_header: outcome.retry_after.as_deref(),
             attempt_no,
-            outcome.http_status,
-            outcome.retry_after.as_deref(),
+            max_attempts: claimed.max_attempts,
             now,
-            rng,
-        );
-        let delay_chrono =
-            chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(1));
-        let next_at = now + delay_chrono;
-        ("retrying", Some(next_at), Some(next_at))
+        },
+        rng,
+    ) {
+        RetryDecision::Succeeded => ("succeeded", None, None),
+        RetryDecision::Exhausted => ("dead", None, None),
+        RetryDecision::Retry { next_retry_at, .. } => {
+            ("retrying", Some(next_retry_at), Some(next_retry_at))
+        }
     };
 
     let error_class = outcome.error_class.as_str();

@@ -37,6 +37,7 @@ interface RightInspectorPanelProps {
   onFilterDeliveriesByEvent: (eventId: string) => void;
   onEndpointCreated: (response: CreateEndpointResponse) => void;
   onEventSent: (result: CreateEventResult) => void;
+  onEventDeliveriesUpdated?: (eventId: string, deliveries: Delivery[]) => void;
   onCancelComposer: () => void;
   onDismissSecret: () => void;
 }
@@ -52,6 +53,7 @@ export function RightInspectorPanel({
   onFilterDeliveriesByEvent,
   onEndpointCreated,
   onEventSent,
+  onEventDeliveriesUpdated,
   onCancelComposer,
   onDismissSecret,
 }: RightInspectorPanelProps) {
@@ -229,6 +231,7 @@ export function RightInspectorPanel({
             {target.kind === 'send-event' && (
               <SendEventForm
                 onEventSent={onEventSent}
+                onDeliveriesUpdated={onEventDeliveriesUpdated}
                 onInspectDelivery={onInspectDelivery}
                 onCancel={onCancelComposer}
               />

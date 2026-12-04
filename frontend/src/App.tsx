@@ -23,6 +23,20 @@ import {
 const PAGE_LIMIT = 20;
 const AUTO_REFRESH_INTERVAL_MS = 3000;
 
+function countDeliveryStates(deliveries: Delivery[]): DeliveryCounts {
+  const counts: DeliveryCounts = {
+    pending: 0,
+    delivering: 0,
+    retrying: 0,
+    succeeded: 0,
+    dead: 0,
+  };
+  for (const del of deliveries) {
+    counts[del.state] += 1;
+  }
+  return counts;
+}
+
 function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
   const seen = new Set(existing.map((item) => item.id));
   const merged = [...existing];
@@ -105,16 +119,7 @@ export function App() {
     (result: CreateEventResult) => {
       if (result.replayed) return;
 
-      const counts: DeliveryCounts = {
-        pending: 0,
-        delivering: 0,
-        retrying: 0,
-        succeeded: 0,
-        dead: 0,
-      };
-      for (const del of result.response.deliveries) {
-        counts[del.state] += 1;
-      }
+      const counts = countDeliveryStates(result.response.deliveries);
 
       const listItem: EventListItem = {
         ...result.response.event,
@@ -139,8 +144,23 @@ export function App() {
       if (matchingNewDeliveries.length > 0) {
         setDeliveries((prev) => mergeUniqueById(matchingNewDeliveries, prev));
       }
+      void apiClient.getStats().then(setStats).catch(() => {});
     },
     [deliveryStateFilter, selectedEndpointFilter, selectedEventFilter],
+  );
+
+  const handleEventDeliveriesUpdated = useCallback(
+    (eventId: string, updatedDeliveries: Delivery[]) => {
+      const byId = new Map(updatedDeliveries.map((del) => [del.id, del]));
+      setDeliveries((prev) => prev.map((del) => byId.get(del.id) ?? del));
+
+      const counts = countDeliveryStates(updatedDeliveries);
+      setEvents((prev) =>
+        prev.map((ev) => (ev.id === eventId ? { ...ev, delivery_counts: counts } : ev)),
+      );
+      void apiClient.getStats().then(setStats).catch(() => {});
+    },
+    [],
   );
 
   const handleCancelComposer = useCallback(() => {
@@ -463,6 +483,7 @@ export function App() {
         onFilterDeliveriesByEvent={handleFilterDeliveriesByEvent}
         onEndpointCreated={handleEndpointCreated}
         onEventSent={handleEventSent}
+        onEventDeliveriesUpdated={handleEventDeliveriesUpdated}
         onCancelComposer={handleCancelComposer}
         onDismissSecret={() => setOneTimeSecret(null)}
       />
