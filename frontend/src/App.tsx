@@ -182,6 +182,12 @@ export function App() {
     });
   }, []);
 
+  const handleLabEndpointCreated = useCallback((created: CreateEndpointResponse) => {
+    const { secret: _secret, ...endpointOnly } = created;
+    void _secret;
+    setEndpoints((prev) => [endpointOnly, ...prev]);
+  }, []);
+
   const handleEventSent = useCallback(
     (result: CreateEventResult) => {
       if (result.replayed) return;
@@ -693,6 +699,8 @@ export function App() {
         endpoints={endpoints}
         endpointsCursor={endpointsCursor}
         onLoadMoreEndpoints={() => void handleLoadMoreEndpoints()}
+        onLabEndpointCreated={handleLabEndpointCreated}
+        onNotify={pushToast}
         selectedTarget={selectedTarget}
         onSelectTarget={selectTarget}
       />

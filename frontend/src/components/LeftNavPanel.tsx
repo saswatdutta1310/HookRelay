@@ -1,8 +1,8 @@
-import { Activity, Database, Plus, Radio, Send, Skull, Webhook } from 'lucide-react';
+import { Activity, Database, FlaskConical, Plus, Radio, Send, Skull, Webhook } from 'lucide-react';
 import type { Endpoint, StatsResponse } from '../api/types';
 import { EndpointStatusBadge } from './StatusBadge';
 
-export type NavSection = 'deliveries' | 'dead-letters' | 'events' | 'endpoints';
+export type NavSection = 'deliveries' | 'dead-letters' | 'events' | 'endpoints' | 'lab';
 
 interface LeftNavPanelProps {
   activeSection: NavSection;
@@ -19,6 +19,7 @@ interface LeftNavPanelProps {
     'dead-letters': number;
     events: number;
     endpoints: number;
+    lab?: number;
   };
   selectedEndpointFilter: string | null;
   onSelectEndpointFilter: (endpointId: string | null) => void;
@@ -33,6 +34,7 @@ const NAV_ITEMS: Array<{
   { id: 'dead-letters', label: 'Dead letters', icon: Skull },
   { id: 'events', label: 'Events', icon: Send },
   { id: 'endpoints', label: 'Endpoints', icon: Webhook },
+  { id: 'lab', label: 'Lab', icon: FlaskConical },
 ];
 
 export function LeftNavPanel({
@@ -185,9 +187,15 @@ export function LeftNavPanel({
                 <Icon className="h-4 w-4" aria-hidden="true" />
                 {label}
               </span>
-              <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
-                {count}
-              </span>
+              {count !== undefined ? (
+                <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
+                  {count}
+                </span>
+              ) : (
+                <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--hr-text-subtle)]">
+                  Chaos
+                </span>
+              )}
             </button>
           );
         })}

@@ -335,3 +335,21 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 20 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (56 passed, 0 failed).
+
+---
+
+## Task C5: Single/Bulk Replay (`POST /v1/deliveries/{id}/replay`, `POST /v1/deliveries/replay`) & `GET /v1/stats`
+
+- **Status**: Complete
+- **Skills used**:
+  - `postgres-best-practices` — verified single replay atomic `WHERE id = $1 AND state = 'dead'` update and bulk replay `FOR UPDATE SKIP LOCKED` CTE capped at `MAX_BULK_REPLAY_LIMIT` (`1000`), preserving `delivery_attempts` untouched, and `GET /v1/stats` single-query aggregate counts + `oldest_pending_age_secs`.
+  - `api-security-best-practices` — verified exact spec error envelopes (`400 bad_request`, `404 not_found`, `409 invalid_state`, `422 validation_error`) and best-effort `RedisBus::publish_wake` on single and non-zero bulk replays.
+  - `rust-testing` & `verification-before-completion` — added `single_replay_errors_and_attempt_preservation_with_wake_publish`, `bulk_replay_supports_each_filter_validation_errors_and_1000_limit`, and `stats_reports_all_five_states_and_oldest_pending_age_secs` in `tests/milestone2.rs` and verified all Rust quality gates.
+- **Dependencies added (`cargo add`)**: None.
+- **Assumptions**:
+  - `POST /v1/deliveries/replay` treats empty/whitespace optional filter strings as omitted (`None`) and rejects malformed UUIDs or non-RFC3339 `created_since` values with `422 validation_error`.
+  - `GET /v1/stats` computes `oldest_pending_age_secs` strictly over deliveries in `state = 'pending'` (`null` when zero `pending` deliveries exist, ignoring `delivering`, `retrying`, `succeeded`, and `dead`).
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 23 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (59 passed, 0 failed).

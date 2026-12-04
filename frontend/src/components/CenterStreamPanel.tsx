@@ -1,5 +1,6 @@
 import { AlertCircle, ChevronRight, Inbox, Plus, RefreshCw, Send } from 'lucide-react';
 import type {
+  CreateEndpointResponse,
   Delivery,
   DeliveryState,
   Endpoint,
@@ -9,9 +10,11 @@ import type {
 import { formatTimestamp } from '../utils/format';
 import { DeliveriesTableView } from './DeliveriesTableView';
 import { EventsListView } from './EventsListView';
+import { LabPanel } from './LabPanel';
 import type { NavSection } from './LeftNavPanel';
 import { StatsBar } from './StatsBar';
 import { EndpointStatusBadge } from './StatusBadge';
+import type { ToastVariant } from './ToastRegion';
 
 export type InspectorTarget =
   | { kind: 'delivery'; item: Delivery }
@@ -58,6 +61,8 @@ interface CenterStreamPanelProps {
   endpoints: Endpoint[];
   endpointsCursor: string | null;
   onLoadMoreEndpoints: () => void;
+  onLabEndpointCreated: (created: CreateEndpointResponse) => void;
+  onNotify: (variant: ToastVariant, title: string, message?: string) => void;
   selectedTarget: InspectorTarget;
   onSelectTarget: (target: InspectorTarget) => void;
 }
@@ -99,6 +104,8 @@ export function CenterStreamPanel({
   endpoints,
   endpointsCursor,
   onLoadMoreEndpoints,
+  onLabEndpointCreated,
+  onNotify,
   selectedTarget,
   onSelectTarget,
 }: CenterStreamPanelProps) {
@@ -109,7 +116,9 @@ export function CenterStreamPanel({
         ? 'Dead Letters'
         : section === 'events'
           ? 'Events'
-          : 'Registered Endpoints';
+          : section === 'endpoints'
+            ? 'Registered Endpoints'
+            : 'Chaos Receiver Lab';
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)]">
@@ -127,6 +136,8 @@ export function CenterStreamPanel({
               'Ingested JSON events ordered newest first with delivery state counts.'}
             {section === 'endpoints' &&
               'Webhook destinations eligible for asynchronous event fan-out.'}
+            {section === 'lab' &&
+              'Configure named test receivers (/r/{name}), register endpoints, and watch incoming webhook requests live.'}
           </p>
         </div>
 
@@ -383,6 +394,15 @@ export function CenterStreamPanel({
               </div>
             )}
           </>
+        )}
+
+        {section === 'lab' && (
+          <LabPanel
+            endpoints={endpoints}
+            onEndpointCreated={onLabEndpointCreated}
+            onOpenSendEvent={onOpenSendEvent}
+            onNotify={onNotify}
+          />
         )}
       </div>
     </main>

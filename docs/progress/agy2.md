@@ -217,3 +217,26 @@
   - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
   - Vite SSR render + mock Task D4 verification -> passed (`del3Id` 3-attempt retrying chain with `Backoff gap:`, `next attempt in 4m ...`, and `Delivery timeline text alternative`; `del4Id` 8-attempt long retry chain across `connect`/`http_5xx`/`timeout` ending in `dead: attempts exhausted` + `Replay` button; `RightInspectorPanel` SSR render check).
+
+## Task D5: Named Chaos Receivers (`tools/receiver`), Console "Lab" Panel, and `docs/DEMO.md`
+- **Status**: Completed
+- **Skills used**: `react-patterns`, `typescript-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None (`tower-http` `0.7.1` with `cors` feature was already present in `tools/receiver/Cargo.toml`)
+- **Summary**:
+  - Verified and extended [tools/receiver/src/main.rs](file:///home/dutta/hookrelay/tools/receiver/src/main.rs): kept all M1 routes (`/ok`, `/status/{code}`, `/slow/{ms}`, `/flaky`, `GET /received`) alongside M2 named chaos receivers (`/r/{name}`, `GET`/`PUT /r/{name}/config`, `GET`/`DELETE /r/{name}/received`, `CorsLayer::permissive()`), and added `named_receiver_cors_preflight_and_config_bounds` covering `OPTIONS` CORS preflight, `latency_ms` / `fail_status` bounds, and receiver name validation.
+  - Created [frontend/src/api/receiver.ts](file:///home/dutta/hookrelay/frontend/src/api/receiver.ts): typed CORS client (`RECEIVER_BASE_URL` defaulting to `http://localhost:9000`, overridable via `VITE_RECEIVER_URL`) with Zod validation (`ReceiverConfigSchema`, `NamedReceivedResponseSchema`) for `getConfig`, `updateConfig`, `listReceived`, and `clearReceived`.
+  - Created [frontend/src/components/LabPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LabPanel.tsx) and wired the `lab` (`Lab`) section into [frontend/src/components/LeftNavPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LeftNavPanel.tsx), [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx), and [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx):
+    - Receiver name selector (`demo`, `chaos`, `slow-erp`, or custom `[a-zA-Z0-9._-]{1,64}`), `failure_rate` (`0..1`) and `latency_ms` (`0..30000`) sliders, `fail_status` selector, quick chaos presets, and `PUT /r/{name}/config` sync.
+    - `"Create endpoint for this receiver"` action posting `{ url: "http://localhost:9000/r/{name}", timeout_ms: 5000, event_types: [] }` to `/v1/endpoints` while preserving the Lab view and revealing the one-time `whsec_` secret card.
+    - Live `1.5s` polling list of received requests from `GET /r/{name}/received` with status badges, `hookrelay-attempt` / `webhook-id` chips, expandable headers, formatted JSON body preview, and `DELETE /r/{name}/received` clear action.
+  - Created [docs/DEMO.md](file:///home/dutta/hookrelay/docs/DEMO.md): step-by-step Definition of Done demo script ready for screen recording (Postgres + Redis, backend + worker, `tools/receiver`, `VITE_USE_MOCK=false`, Lab, Idempotency-Key `"Send twice"` & `409`, Waterfall timeline, Dead letters replay, and `./scripts/smoke.sh`).
+- **Assumptions**:
+  - `LabPanel` defaults to `http://localhost:9000` (and reads `VITE_RECEIVER_URL` if set) directly over CORS rather than adding a Vite proxy rule, matching the `CorsLayer::permissive()` design on `tools/receiver` and ensuring `"Create endpoint for this receiver"` registers `http://localhost:9000/r/{name}` for backend delivery.
+- **Quality gates & verification**:
+  - `cargo fmt --check --manifest-path tools/receiver/Cargo.toml` -> passed (exit 0)
+  - `cargo clippy --offline --manifest-path tools/receiver/Cargo.toml --all-targets -- -D warnings` -> passed (0 warnings)
+  - `cargo test --offline --manifest-path tools/receiver/Cargo.toml` -> passed (7/7 tests)
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+  - Live `hookrelay-receiver` + `receiverClient` + `LabPanel` SSR verification -> passed (`getConfig`, `updateConfig` 503 + latency, `POST /r/demo` returning `503` then `200` with CORS headers, `listReceived`, `clearReceived`, `createEndpoint`, and `LabPanel` / `LeftNavPanel` renders).

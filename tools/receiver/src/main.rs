@@ -918,4 +918,76 @@ mod tests {
                 .unwrap();
         assert_eq!(after_json["count"], 0);
     }
+
+    #[tokio::test]
+    async fn named_receiver_cors_preflight_and_config_bounds() {
+        let app = build_router(Arc::new(AppState::default()));
+
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/r/demo/config")
+                    .header("origin", "http://localhost:5173")
+                    .header("access-control-request-method", "PUT")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let bad_latency = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/demo/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"failure_rate":0.2,"fail_status":500,"latency_ms":30001}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_latency.status(), StatusCode::BAD_REQUEST);
+
+        let bad_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/demo/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"failure_rate":0.2,"fail_status":999,"latency_ms":0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_status.status(), StatusCode::BAD_REQUEST);
+
+        let bad_name = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/bad$name/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+    }
 }
