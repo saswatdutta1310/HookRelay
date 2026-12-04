@@ -1,5 +1,7 @@
 import {
   ApiHttpError,
+  BulkReplayRequestSchema,
+  EVENT_TYPE_REGEX,
   type ApiErrorDetail,
   type Attempt,
   type AttemptListResponse,
@@ -27,8 +29,41 @@ import {
 import {
   validateCreateEndpointInput,
   validateEventDataObject,
-  validateEventTypeValue,
 } from './validation';
+
+export type MockFailureMode = 'auto' | 'succeed' | 'fail' | 'fail_then_succeed' | 'flaky';
+
+export interface MockFailureRule {
+  mode: MockFailureMode;
+  errorClass?: Exclude<ErrorClass, 'none'>;
+  httpStatus?: number | null;
+  durationMs?: number;
+  responseSnippet?: string | null;
+  /** Number of failed attempts before succeeding when `mode === 'fail_then_succeed'`. */
+  failAttempts?: number;
+  /** Failure probability in `[0, 1]` when `mode === 'flaky'`. */
+  failureRate?: number;
+}
+
+export interface MockTimingConfig {
+  /** Delay before a pending delivery is claimed into `delivering` (ms). */
+  dispatchDelayMs: number;
+  /** Simulated in-flight HTTP duration in `delivering` state (ms). */
+  attemptDurationMs: number;
+  /** Upper-bound retry schedule per failed attempt (ms), mirroring bounded backoff. */
+  retryScheduleMs: number[];
+  /** Apply full jitter to retry delays when true. */
+  jitter: boolean;
+  /** Default max_attempts assigned on event creation and added on replay. */
+  maxAttempts: number;
+}
+
+export interface MockBehaviorConfig {
+  defaultRule: MockFailureRule;
+  byEndpointId: Record<string, MockFailureRule>;
+  byUrlPattern: Array<{ pattern: string; rule: MockFailureRule }>;
+  timing: MockTimingConfig;
+}
 
 interface MockState {
   endpoints: Endpoint[];
@@ -36,9 +71,100 @@ interface MockState {
   deliveries: Delivery[];
   attemptsByDelivery: Map<string, Attempt[]>;
   idempotencyByKey: Map<string, { hash: string; eventId: string }>;
+  cycleAttemptsByDelivery: Map<string, number>;
+  activeTimers: Set<ReturnType<typeof setTimeout>>;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 8;
+
+const DEFAULT_TIMING_CONFIG: MockTimingConfig = {
+  dispatchDelayMs: 120,
+  attemptDurationMs: 220,
+  retryScheduleMs: [1500, 3000, 6000, 12000, 20000, 30000, 45000],
+  jitter: true,
+  maxAttempts: DEFAULT_MAX_ATTEMPTS,
+};
+
+function createDefaultBehaviorConfig(): MockBehaviorConfig {
+  return {
+    defaultRule: { mode: 'auto' },
+    byEndpointId: {},
+    byUrlPattern: [],
+    timing: {
+      ...DEFAULT_TIMING_CONFIG,
+      retryScheduleMs: [...DEFAULT_TIMING_CONFIG.retryScheduleMs],
+    },
+  };
+}
+
+let behaviorConfig: MockBehaviorConfig = createDefaultBehaviorConfig();
+
+export function setMockFailureConfig(partial: Partial<MockBehaviorConfig>): void {
+  behaviorConfig = {
+    defaultRule: partial.defaultRule ? { ...partial.defaultRule } : behaviorConfig.defaultRule,
+    byEndpointId: partial.byEndpointId
+      ? { ...partial.byEndpointId }
+      : { ...behaviorConfig.byEndpointId },
+    byUrlPattern: partial.byUrlPattern
+      ? partial.byUrlPattern.map((entry) => ({
+          pattern: entry.pattern,
+          rule: { ...entry.rule },
+        }))
+      : [...behaviorConfig.byUrlPattern],
+    timing: partial.timing
+      ? {
+          ...behaviorConfig.timing,
+          ...partial.timing,
+          retryScheduleMs: partial.timing.retryScheduleMs
+            ? [...partial.timing.retryScheduleMs]
+            : [...behaviorConfig.timing.retryScheduleMs],
+        }
+      : behaviorConfig.timing,
+  };
+}
+
+export function setMockGlobalFailureRule(rule: MockFailureRule): void {
+  behaviorConfig = {
+    ...behaviorConfig,
+    defaultRule: { ...rule },
+  };
+}
+
+export function setMockEndpointRule(endpointId: string, rule: MockFailureRule | null): void {
+  const nextByEndpoint = { ...behaviorConfig.byEndpointId };
+  if (rule === null) {
+    delete nextByEndpoint[endpointId];
+  } else {
+    nextByEndpoint[endpointId] = { ...rule };
+  }
+  behaviorConfig = {
+    ...behaviorConfig,
+    byEndpointId: nextByEndpoint,
+  };
+}
+
+export function setMockTiming(partial: Partial<MockTimingConfig>): void {
+  setMockFailureConfig({ timing: { ...behaviorConfig.timing, ...partial } });
+}
+
+export function getMockBehaviorConfig(): MockBehaviorConfig {
+  return {
+    defaultRule: { ...behaviorConfig.defaultRule },
+    byEndpointId: { ...behaviorConfig.byEndpointId },
+    byUrlPattern: behaviorConfig.byUrlPattern.map((entry) => ({
+      pattern: entry.pattern,
+      rule: { ...entry.rule },
+    })),
+    timing: {
+      ...behaviorConfig.timing,
+      retryScheduleMs: [...behaviorConfig.timing.retryScheduleMs],
+    },
+  };
+}
+
+export function resetMockBehaviorConfig(): void {
+  behaviorConfig = createDefaultBehaviorConfig();
+}
 
 function makeUuid(): string {
   return crypto.randomUUID();
@@ -105,60 +231,148 @@ function paginate<T>(items: T[], params?: PaginationParams): { data: T[]; next_c
   };
 }
 
-function simulateDeliveryOutcome(url: string): {
+interface SimulatedOutcome {
   errorClass: ErrorClass;
   httpStatus: number | null;
   durationMs: number;
   snippet: string | null;
-} {
+}
+
+function defaultFailureOutcome(
+  errorClass: Exclude<ErrorClass, 'none'>,
+  rule?: MockFailureRule,
+): SimulatedOutcome {
+  switch (errorClass) {
+    case 'timeout':
+      return {
+        errorClass: 'timeout',
+        httpStatus: rule?.httpStatus ?? null,
+        durationMs: rule?.durationMs ?? 3012,
+        snippet: rule?.responseSnippet ?? null,
+      };
+    case 'dns':
+      return {
+        errorClass: 'dns',
+        httpStatus: rule?.httpStatus ?? null,
+        durationMs: rule?.durationMs ?? 42,
+        snippet: rule?.responseSnippet ?? null,
+      };
+    case 'tls':
+      return {
+        errorClass: 'tls',
+        httpStatus: rule?.httpStatus ?? null,
+        durationMs: rule?.durationMs ?? 68,
+        snippet: rule?.responseSnippet ?? null,
+      };
+    case 'connect':
+      return {
+        errorClass: 'connect',
+        httpStatus: rule?.httpStatus ?? null,
+        durationMs: rule?.durationMs ?? 19,
+        snippet: rule?.responseSnippet ?? null,
+      };
+    case 'http_4xx':
+      return {
+        errorClass: 'http_4xx',
+        httpStatus: rule?.httpStatus ?? 400,
+        durationMs: rule?.durationMs ?? 114,
+        snippet:
+          rule?.responseSnippet ??
+          '{"error":"invalid_signature_or_payload","code":"rejected"}',
+      };
+    case 'http_5xx':
+      return {
+        errorClass: 'http_5xx',
+        httpStatus: rule?.httpStatus ?? 503,
+        durationMs: rule?.durationMs ?? 245,
+        snippet:
+          rule?.responseSnippet ??
+          'upstream service unavailable: postgres pool exhausted',
+      };
+    case 'other':
+      return {
+        errorClass: 'other',
+        httpStatus: rule?.httpStatus ?? null,
+        durationMs: rule?.durationMs ?? 95,
+        snippet: rule?.responseSnippet ?? 'unexpected transport error',
+      };
+  }
+}
+
+function resolveRuleForDelivery(delivery: Delivery): MockFailureRule {
+  const endpointRule = behaviorConfig.byEndpointId[delivery.endpoint_id];
+  if (endpointRule) {
+    return endpointRule;
+  }
+  const lowerUrl = delivery.endpoint_url.toLowerCase();
+  const patternMatch = behaviorConfig.byUrlPattern.find((entry) =>
+    lowerUrl.includes(entry.pattern.toLowerCase()),
+  );
+  if (patternMatch) {
+    return patternMatch.rule;
+  }
+  return behaviorConfig.defaultRule;
+}
+
+function simulateDeliveryOutcome(
+  url: string,
+  rule: MockFailureRule,
+  cycleAttemptNo: number,
+): SimulatedOutcome {
+  if (rule.mode === 'succeed') {
+    return {
+      errorClass: 'none',
+      httpStatus: rule.httpStatus ?? 200,
+      durationMs: rule.durationMs ?? 84,
+      snippet: rule.responseSnippet ?? '{"received":true}',
+    };
+  }
+  if (rule.mode === 'fail') {
+    return defaultFailureOutcome(rule.errorClass ?? 'http_5xx', rule);
+  }
+  if (rule.mode === 'fail_then_succeed') {
+    const failCount = Math.max(0, rule.failAttempts ?? 2);
+    if (cycleAttemptNo <= failCount) {
+      return defaultFailureOutcome(rule.errorClass ?? 'http_5xx', rule);
+    }
+    return {
+      errorClass: 'none',
+      httpStatus: 200,
+      durationMs: rule.durationMs ?? 84,
+      snippet: rule.responseSnippet ?? '{"received":true}',
+    };
+  }
+  if (rule.mode === 'flaky') {
+    const rate = Math.min(1, Math.max(0, rule.failureRate ?? 0.5));
+    if (Math.random() < rate) {
+      return defaultFailureOutcome(rule.errorClass ?? 'http_5xx', rule);
+    }
+    return {
+      errorClass: 'none',
+      httpStatus: 200,
+      durationMs: rule.durationMs ?? 84,
+      snippet: rule.responseSnippet ?? '{"received":true}',
+    };
+  }
+
   const lower = url.toLowerCase();
   if (lower.includes('timeout')) {
-    return {
-      errorClass: 'timeout',
-      httpStatus: null,
-      durationMs: 3012,
-      snippet: null,
-    };
+    return defaultFailureOutcome('timeout');
   }
   if (lower.includes('dns')) {
-    return {
-      errorClass: 'dns',
-      httpStatus: null,
-      durationMs: 42,
-      snippet: null,
-    };
+    return defaultFailureOutcome('dns');
   }
   if (lower.includes('tls') || lower.includes('bad-cert')) {
-    return {
-      errorClass: 'tls',
-      httpStatus: null,
-      durationMs: 68,
-      snippet: null,
-    };
+    return defaultFailureOutcome('tls');
   }
   if (lower.includes('refused') || lower.includes('connect')) {
-    return {
-      errorClass: 'connect',
-      httpStatus: null,
-      durationMs: 19,
-      snippet: null,
-    };
+    return defaultFailureOutcome('connect');
   }
   if (lower.includes('404') || lower.includes('400') || lower.includes('4xx') || lower.includes('reject')) {
-    return {
-      errorClass: 'http_4xx',
-      httpStatus: 400,
-      durationMs: 114,
-      snippet: '{"error":"invalid_signature_or_payload","code":"rejected"}',
-    };
+    return defaultFailureOutcome('http_4xx');
   }
   if (lower.includes('500') || lower.includes('502') || lower.includes('503') || lower.includes('fail')) {
-    return {
-      errorClass: 'http_5xx',
-      httpStatus: 503,
-      durationMs: 245,
-      snippet: 'upstream service unavailable: postgres pool exhausted',
-    };
+    return defaultFailureOutcome('http_5xx');
   }
   return {
     errorClass: 'none',
@@ -531,12 +745,19 @@ function createInitialState(): MockState {
     deliveries,
     attemptsByDelivery,
     idempotencyByKey: new Map(),
+    cycleAttemptsByDelivery: new Map(),
+    activeTimers: new Set(),
   };
 }
 
 let store: MockState = createInitialState();
 
 export function resetMockStore(): void {
+  for (const timer of store.activeTimers) {
+    clearTimeout(timer);
+  }
+  store.activeTimers.clear();
+  resetMockBehaviorConfig();
   store = createInitialState();
 }
 
@@ -550,9 +771,11 @@ function validateEndpointInput(input: CreateEndpointRequest): void {
 function validateEventInput(input: CreateEventRequest): void {
   const details: ApiErrorDetail[] = [];
 
-  const typeError = validateEventTypeValue(input.type ?? '');
-  if (typeError) {
-    details.push({ field: 'type', message: typeError });
+  if (!input.type || !EVENT_TYPE_REGEX.test(input.type)) {
+    details.push({
+      field: 'type',
+      message: 'Event type must be 1-100 characters matching [a-zA-Z0-9._-].',
+    });
   }
 
   const dataCheck = validateEventDataObject(input.data);
@@ -565,11 +788,38 @@ function validateEventInput(input: CreateEventRequest): void {
   }
 }
 
-function executeMockAttempt(deliveryId: string): void {
-  const idx = store.deliveries.findIndex((d) => d.id === deliveryId);
+function computeRetryDelayMs(cycleAttemptNo: number): number {
+  const schedule = behaviorConfig.timing.retryScheduleMs;
+  const fallback = 1500;
+  const idx = Math.min(Math.max(0, cycleAttemptNo - 1), Math.max(0, schedule.length - 1));
+  const boundMs = Math.max(10, schedule[idx] ?? fallback);
+  if (!behaviorConfig.timing.jitter) {
+    return boundMs;
+  }
+  const lowMs = Math.min(boundMs, Math.max(10, Math.floor(boundMs * 0.3)));
+  return lowMs + Math.floor(Math.random() * (boundMs - lowMs + 1));
+}
+
+function trackTimer(activeState: MockState, fn: () => void, delayMs: number): void {
+  const timer = setTimeout(() => {
+    activeState.activeTimers.delete(timer);
+    if (store !== activeState) return;
+    fn();
+  }, Math.max(0, delayMs));
+  activeState.activeTimers.add(timer);
+}
+
+function executeMockAttempt(activeState: MockState, deliveryId: string): void {
+  const idx = activeState.deliveries.findIndex((d) => d.id === deliveryId);
   if (idx === -1) return;
-  const delivery = store.deliveries[idx];
-  const outcome = simulateDeliveryOutcome(delivery.endpoint_url);
+  const delivery = activeState.deliveries[idx];
+  if (delivery.state !== 'delivering') return;
+
+  const cycleAttemptNo = (activeState.cycleAttemptsByDelivery.get(deliveryId) ?? 0) + 1;
+  activeState.cycleAttemptsByDelivery.set(deliveryId, cycleAttemptNo);
+
+  const rule = resolveRuleForDelivery(delivery);
+  const outcome = simulateDeliveryOutcome(delivery.endpoint_url, rule, cycleAttemptNo);
   const now = new Date().toISOString();
   const attemptNo = delivery.attempt_count + 1;
   const succeeded = outcome.errorClass === 'none';
@@ -577,6 +827,7 @@ function executeMockAttempt(deliveryId: string): void {
   let nextState: DeliveryState;
   let nextAttemptAt: string | null = null;
   let nextRetryAt: string | null = null;
+  let retryDelayMs: number | null = null;
 
   if (succeeded) {
     nextState = 'succeeded';
@@ -584,7 +835,8 @@ function executeMockAttempt(deliveryId: string): void {
     nextState = 'dead';
   } else {
     nextState = 'retrying';
-    const retryIso = new Date(Date.now() + 10_000).toISOString();
+    retryDelayMs = computeRetryDelayMs(cycleAttemptNo);
+    const retryIso = new Date(Date.now() + retryDelayMs).toISOString();
     nextAttemptAt = retryIso;
     nextRetryAt = retryIso;
   }
@@ -601,10 +853,10 @@ function executeMockAttempt(deliveryId: string): void {
     next_retry_at: nextRetryAt,
   };
 
-  const existing = store.attemptsByDelivery.get(deliveryId) ?? [];
-  store.attemptsByDelivery.set(deliveryId, [...existing, attempt]);
+  const existing = activeState.attemptsByDelivery.get(deliveryId) ?? [];
+  activeState.attemptsByDelivery.set(deliveryId, [...existing, attempt]);
 
-  store.deliveries[idx] = {
+  activeState.deliveries[idx] = {
     ...delivery,
     state: nextState,
     attempt_count: attemptNo,
@@ -614,12 +866,42 @@ function executeMockAttempt(deliveryId: string): void {
     last_duration_ms: outcome.durationMs,
     updated_at: now,
   };
+
+  if (nextState === 'retrying' && retryDelayMs !== null) {
+    scheduleDeliveryCycle(activeState, deliveryId, retryDelayMs);
+  }
 }
 
-function scheduleMockWorkerAttempt(deliveryId: string): void {
-  setTimeout(() => {
-    executeMockAttempt(deliveryId);
-  }, 450);
+function claimMockDelivery(activeState: MockState, deliveryId: string): void {
+  const idx = activeState.deliveries.findIndex((d) => d.id === deliveryId);
+  if (idx === -1) return;
+  const delivery = activeState.deliveries[idx];
+  if (delivery.state !== 'pending' && delivery.state !== 'retrying') return;
+
+  const now = new Date().toISOString();
+  activeState.deliveries[idx] = {
+    ...delivery,
+    state: 'delivering',
+    updated_at: now,
+  };
+
+  trackTimer(
+    activeState,
+    () => executeMockAttempt(activeState, deliveryId),
+    behaviorConfig.timing.attemptDurationMs,
+  );
+}
+
+function scheduleDeliveryCycle(
+  activeState: MockState,
+  deliveryId: string,
+  initialDelayMs: number,
+): void {
+  trackTimer(
+    activeState,
+    () => claimMockDelivery(activeState, deliveryId),
+    initialDelayMs,
+  );
 }
 
 function countByState(deliveries: Delivery[]): DeliveryCounts {
@@ -695,16 +977,27 @@ export const mockApi = {
     input: CreateEventRequest,
     options?: { idempotencyKey?: string },
   ): Promise<CreateEventResult> {
-    validateEventInput(input);
-
     const idemKey = options?.idempotencyKey;
-    const bodyHash = canonicalJson({ type: input.type, data: input.data });
     if (idemKey !== undefined) {
-      if (idemKey.length === 0 || idemKey.length > 255 || !/^[\x20-\x7e]+$/.test(idemKey) || !idemKey.trim()) {
+      if (
+        idemKey.length === 0 ||
+        idemKey.length > 255 ||
+        !/^[\x20-\x7e]+$/.test(idemKey) ||
+        !idemKey.trim()
+      ) {
         throw new ApiHttpError(422, 'validation_error', 'Invalid Idempotency-Key header.', [
-          { field: 'idempotency_key', message: 'Idempotency-Key must be 1-255 printable ASCII characters' },
+          {
+            field: 'idempotency_key',
+            message: 'Idempotency-Key must be 1-255 printable ASCII characters',
+          },
         ]);
       }
+    }
+
+    validateEventInput(input);
+
+    const bodyHash = canonicalJson({ type: input.type, data: input.data });
+    if (idemKey !== undefined) {
       const existing = store.idempotencyByKey.get(idemKey);
       if (existing) {
         if (existing.hash !== bodyHash) {
@@ -720,11 +1013,13 @@ export const mockApi = {
           return {
             response: { event: origEvent, deliveries: origDeliveries },
             replayed: true,
+            status: 200,
           };
         }
       }
     }
 
+    const activeState = store;
     const now = new Date().toISOString();
     const event: Event = {
       id: makeUuid(),
@@ -733,15 +1028,17 @@ export const mockApi = {
       created_at: now,
     };
 
-    const matchingEndpoints = store.endpoints.filter(
+    const matchingEndpoints = activeState.endpoints.filter(
       (ep) =>
         ep.status === 'active' &&
         (ep.event_types.length === 0 || ep.event_types.includes(event.type)),
     );
 
+    const maxAttempts = behaviorConfig.timing.maxAttempts;
     const newDeliveries: Delivery[] = matchingEndpoints.map((ep) => {
       const deliveryId = makeUuid();
-      scheduleMockWorkerAttempt(deliveryId);
+      activeState.cycleAttemptsByDelivery.set(deliveryId, 0);
+      scheduleDeliveryCycle(activeState, deliveryId, behaviorConfig.timing.dispatchDelayMs);
       return {
         id: deliveryId,
         event_id: event.id,
@@ -749,7 +1046,7 @@ export const mockApi = {
         endpoint_url: ep.url,
         state: 'pending',
         attempt_count: 0,
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        max_attempts: maxAttempts,
         next_attempt_at: now,
         last_http_status: null,
         last_error_class: null,
@@ -759,15 +1056,16 @@ export const mockApi = {
       };
     });
 
-    store.events = [event, ...store.events];
-    store.deliveries = [...newDeliveries, ...store.deliveries];
+    activeState.events = [event, ...activeState.events];
+    activeState.deliveries = [...newDeliveries, ...activeState.deliveries];
     if (idemKey !== undefined) {
-      store.idempotencyByKey.set(idemKey, { hash: bodyHash, eventId: event.id });
+      activeState.idempotencyByKey.set(idemKey, { hash: bodyHash, eventId: event.id });
     }
 
     return {
       response: { event, deliveries: newDeliveries },
       replayed: false,
+      status: 202,
     };
   },
 
@@ -801,11 +1099,12 @@ export const mockApi = {
   },
 
   async replayDelivery(deliveryId: string): Promise<Delivery> {
-    const idx = store.deliveries.findIndex((d) => d.id === deliveryId);
+    const activeState = store;
+    const idx = activeState.deliveries.findIndex((d) => d.id === deliveryId);
     if (idx === -1) {
       throw new ApiHttpError(404, 'not_found', `Delivery ${deliveryId} not found.`);
     }
-    const current = store.deliveries[idx];
+    const current = activeState.deliveries[idx];
     if (current.state !== 'dead') {
       throw new ApiHttpError(
         409,
@@ -818,36 +1117,66 @@ export const mockApi = {
       ...current,
       state: 'pending',
       next_attempt_at: now,
-      max_attempts: current.attempt_count + DEFAULT_MAX_ATTEMPTS,
+      max_attempts: current.attempt_count + behaviorConfig.timing.maxAttempts,
       updated_at: now,
     };
-    store.deliveries[idx] = updated;
-    scheduleMockWorkerAttempt(deliveryId);
+    activeState.deliveries[idx] = updated;
+    activeState.cycleAttemptsByDelivery.set(deliveryId, 0);
+    scheduleDeliveryCycle(activeState, deliveryId, behaviorConfig.timing.dispatchDelayMs);
     return updated;
   },
 
   async bulkReplayDeliveries(filter: BulkReplayRequest): Promise<BulkReplayResponse> {
-    const now = new Date().toISOString();
-    const sinceMs = filter.created_since ? Date.parse(filter.created_since) : null;
-    let replayed = 0;
+    const normalizedFilter: BulkReplayRequest = {
+      endpoint_id: filter.endpoint_id?.trim() || undefined,
+      event_id: filter.event_id?.trim() || undefined,
+      created_since: filter.created_since?.trim() || undefined,
+    };
+    const parsed = BulkReplayRequestSchema.safeParse(normalizedFilter);
+    if (!parsed.success) {
+      throw new ApiHttpError(
+        422,
+        'validation_error',
+        'Validation failed',
+        parsed.error.issues.map((issue) => ({
+          field: issue.path.join('.') || 'body',
+          message: issue.message,
+        })),
+      );
+    }
 
-    store.deliveries = store.deliveries.map((d) => {
-      if (replayed >= 1000 || d.state !== 'dead') return d;
-      if (filter.endpoint_id && d.endpoint_id !== filter.endpoint_id) return d;
-      if (filter.event_id && d.event_id !== filter.event_id) return d;
-      if (sinceMs !== null && Date.parse(d.created_at) < sinceMs) return d;
-      replayed += 1;
-      scheduleMockWorkerAttempt(d.id);
+    const activeState = store;
+    const now = new Date().toISOString();
+    const sinceMs = parsed.data.created_since ? Date.parse(parsed.data.created_since) : null;
+
+    // Mirror backend ordering: oldest dead deliveries first (`created_at ASC, id ASC`), cap 1000.
+    const eligibleIds = activeState.deliveries
+      .filter((d) => {
+        if (d.state !== 'dead') return false;
+        if (parsed.data.endpoint_id && d.endpoint_id !== parsed.data.endpoint_id) return false;
+        if (parsed.data.event_id && d.event_id !== parsed.data.event_id) return false;
+        if (sinceMs !== null && Date.parse(d.created_at) < sinceMs) return false;
+        return true;
+      })
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+      .slice(0, 1000)
+      .map((d) => d.id);
+
+    const eligibleSet = new Set(eligibleIds);
+    activeState.deliveries = activeState.deliveries.map((d) => {
+      if (!eligibleSet.has(d.id)) return d;
+      activeState.cycleAttemptsByDelivery.set(d.id, 0);
+      scheduleDeliveryCycle(activeState, d.id, behaviorConfig.timing.dispatchDelayMs);
       return {
         ...d,
         state: 'pending',
         next_attempt_at: now,
-        max_attempts: d.attempt_count + DEFAULT_MAX_ATTEMPTS,
+        max_attempts: d.attempt_count + behaviorConfig.timing.maxAttempts,
         updated_at: now,
       };
     });
 
-    return { replayed };
+    return { replayed: eligibleIds.length };
   },
 
   async getStats(): Promise<StatsResponse> {

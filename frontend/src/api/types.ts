@@ -140,6 +140,7 @@ export type CreateEventResponse = z.infer<typeof CreateEventResponseSchema>;
 export interface CreateEventResult {
   response: CreateEventResponse;
   replayed: boolean;
+  status: 200 | 202;
 }
 
 export const AttemptSchema = z.object({
@@ -161,11 +162,12 @@ export const StatsResponseSchema = z.object({
 });
 export type StatsResponse = z.infer<typeof StatsResponseSchema>;
 
-export interface BulkReplayRequest {
-  endpoint_id?: string;
-  event_id?: string;
-  created_since?: string;
-}
+export const BulkReplayRequestSchema = z.object({
+  endpoint_id: z.uuid().optional(),
+  event_id: z.uuid().optional(),
+  created_since: z.iso.datetime({ offset: true }).optional(),
+});
+export type BulkReplayRequest = z.infer<typeof BulkReplayRequestSchema>;
 
 export const BulkReplayResponseSchema = z.object({
   replayed: z.number().int().nonnegative(),
