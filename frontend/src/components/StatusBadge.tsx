@@ -6,6 +6,7 @@ import {
   Loader2,
   PauseCircle,
   RotateCcw,
+  ShieldBan,
   Skull,
 } from 'lucide-react';
 import type { DeliveryState, EndpointStatus, ErrorClass } from '../api/types';
@@ -45,6 +46,13 @@ export function DeliveryStateBadge({ state }: { state: DeliveryState }) {
         <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-xs font-medium text-rose-700 dark:text-rose-300">
           <Skull className="h-3.5 w-3.5" aria-hidden="true" />
           dead
+        </span>
+      );
+    case 'blocked':
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-fuchsia-500/30 bg-fuchsia-500/10 px-2 py-0.5 text-xs font-medium text-fuchsia-700 dark:text-fuchsia-300">
+          <ShieldBan className="h-3.5 w-3.5" aria-hidden="true" />
+          blocked
         </span>
       );
   }

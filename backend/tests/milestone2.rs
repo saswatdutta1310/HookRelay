@@ -1,4 +1,8 @@
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,9 +21,31 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
 use hookrelay::services::retry::{RetryPolicy, RetryRng};
+use hookrelay::services::sse::SseHub;
+use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
 use hookrelay::services::worker::{RngFactory, WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
+
+struct StubTestDns;
+
+impl DnsLookup for StubTestDns {
+    fn lookup<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            let ip: IpAddr = match host {
+                "example.com" => "93.184.216.34".parse().unwrap(),
+                "localhost" => "127.0.0.1".parse().unwrap(),
+                _ => return Err(io::Error::new(io::ErrorKind::NotFound, "unknown host")),
+            };
+            Ok(vec![SocketAddr::new(ip, port)])
+        })
+    }
+}
 
 struct IsolatedDb {
     pool: PgPool,
@@ -110,7 +136,21 @@ async fn start_api(
     pool: PgPool,
     redis_url: &str,
 ) -> (String, AppState, tokio::task::JoinHandle<()>) {
-    let state = AppState::with_redis_url(pool, redis_url).expect("build AppState");
+    let ssrf = Arc::new(SsrfGuard::with_lookup(
+        SsrfConfig {
+            allow_private_targets: true,
+            ..SsrfConfig::default()
+        },
+        Arc::new(StubTestDns),
+    ));
+    let state = AppState::with_components(
+        pool,
+        redis_url,
+        ssrf,
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .expect("build AppState");
     let app = build_app(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1359,7 +1399,8 @@ async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
             "delivering": 0,
             "retrying": 0,
             "succeeded": 0,
-            "dead": 0
+            "dead": 0,
+            "blocked": 0
         })
     );
 
@@ -2025,7 +2066,8 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
                 "delivering": 0,
                 "retrying": 0,
                 "succeeded": 0,
-                "dead": 0
+                "dead": 0,
+                "blocked": 0
             },
             "oldest_pending_age_secs": null
         })
@@ -2078,7 +2120,8 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
             "delivering": 1,
             "retrying": 1,
             "succeeded": 1,
-            "dead": 1
+            "dead": 1,
+            "blocked": 0
         })
     );
     let age = stats["oldest_pending_age_secs"]

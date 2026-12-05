@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
 use uuid::Uuid;
+
+use crate::config::SsrfConfig;
+use crate::services::signing::sign_webhook_header;
+use crate::services::ssrf::{SsrfGuard, find_ssrf_blocked_error};
 
 pub const MAX_RESPONSE_SNIPPET_BYTES: usize = 2048;
 
@@ -28,6 +31,8 @@ pub enum ErrorClass {
     Http4xx,
     #[serde(rename = "http_5xx")]
     Http5xx,
+    #[serde(rename = "blocked")]
+    Blocked,
     #[serde(rename = "other")]
     Other,
 }
@@ -42,6 +47,7 @@ impl ErrorClass {
             Self::Timeout => "timeout",
             Self::Http4xx => "http_4xx",
             Self::Http5xx => "http_5xx",
+            Self::Blocked => "blocked",
             Self::Other => "other",
         }
     }
@@ -64,6 +70,7 @@ pub struct DeliveryTarget<'a> {
     pub data: &'a Value,
     pub delivery_id: Uuid,
     pub attempt_no: i32,
+    pub signing_secrets: &'a [String],
 }
 
 /// Outcome of a single `deliver_to_endpoint()` HTTP attempt (no DB state).
@@ -73,6 +80,7 @@ pub struct DeliveryAttemptOutcome {
     pub http_status: Option<i32>,
     pub duration_ms: i32,
     pub error_class: ErrorClass,
+    pub error_detail: Option<String>,
     pub response_snippet: Option<String>,
     pub retry_after: Option<String>,
 }
@@ -93,21 +101,36 @@ struct WebhookEnvelope<'a> {
 
 /// Execute a single outbound webhook POST without any database access.
 ///
-/// Designed to be reused unchanged by the M2 background worker.
+/// Uses a permissive loopback-capable SSRF guard; production workers should call
+/// [`deliver_to_endpoint_with_ssrf`] with the configured [`SsrfGuard`].
 pub async fn deliver_to_endpoint(
     client: &reqwest::Client,
+    target: &DeliveryTarget<'_>,
+) -> DeliveryAttemptOutcome {
+    let local_guard = SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    });
+    deliver_to_endpoint_with_ssrf(client, &local_guard, target).await
+}
+
+/// Execute a single outbound webhook POST with SSRF enforcement and Standard Webhooks signing.
+pub async fn deliver_to_endpoint_with_ssrf(
+    client: &reqwest::Client,
+    ssrf: &SsrfGuard,
     target: &DeliveryTarget<'_>,
 ) -> DeliveryAttemptOutcome {
     let started_at = Utc::now();
     let timer = Instant::now();
 
-    if let Err(reason) = validate_outbound_url(target.url) {
+    if let Err(blocked) = ssrf.check_url_pre_connect(target.url) {
         return DeliveryAttemptOutcome {
             started_at,
             http_status: None,
             duration_ms: elapsed_ms(timer),
-            error_class: ErrorClass::Other,
-            response_snippet: Some(truncate_utf8(&reason, MAX_RESPONSE_SNIPPET_BYTES)),
+            error_class: ErrorClass::Blocked,
+            error_detail: Some(truncate_utf8(&blocked.reason, MAX_RESPONSE_SNIPPET_BYTES)),
+            response_snippet: None,
             retry_after: None,
         };
     }
@@ -120,14 +143,54 @@ pub async fn deliver_to_endpoint(
         data: target.data,
     };
 
+    let raw_body = match serde_json::to_vec(&envelope) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return DeliveryAttemptOutcome {
+                started_at,
+                http_status: None,
+                duration_ms: elapsed_ms(timer),
+                error_class: ErrorClass::Other,
+                error_detail: Some(format!("Failed to serialize webhook body: {err}")),
+                response_snippet: None,
+                retry_after: None,
+            };
+        }
+    };
+
     let user_agent = concat!("HookRelay/", env!("CARGO_PKG_VERSION"));
     let webhook_id = format!("evt_{}", target.event_id);
-    let webhook_timestamp = started_at.timestamp().to_string();
+    let webhook_ts_num = started_at.timestamp();
+    let webhook_timestamp = webhook_ts_num.to_string();
     let delivery_id = target.delivery_id.to_string();
     let attempt_header = target.attempt_no.to_string();
 
+    let signature_header = if target.signing_secrets.is_empty() {
+        None
+    } else {
+        match sign_webhook_header(
+            target.signing_secrets,
+            &webhook_id,
+            webhook_ts_num,
+            &raw_body,
+        ) {
+            Ok(sig) => Some(sig),
+            Err(err) => {
+                return DeliveryAttemptOutcome {
+                    started_at,
+                    http_status: None,
+                    duration_ms: elapsed_ms(timer),
+                    error_class: ErrorClass::Other,
+                    error_detail: Some(format!("Failed to sign webhook payload: {err}")),
+                    response_snippet: None,
+                    retry_after: None,
+                };
+            }
+        }
+    };
+
     let send_future = async {
-        let response = client
+        let mut req = client
             .post(target.url)
             .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -136,9 +199,13 @@ pub async fn deliver_to_endpoint(
             .header("webhook-timestamp", webhook_timestamp)
             .header("hookrelay-delivery-id", delivery_id)
             .header("hookrelay-attempt", attempt_header)
-            .json(&envelope)
-            .send()
-            .await?;
+            .body(raw_body);
+
+        if let Some(sig) = signature_header {
+            req = req.header("webhook-signature", sig);
+        }
+
+        let response = req.send().await?;
 
         let status = response.status();
         let retry_after = response
@@ -160,17 +227,30 @@ pub async fn deliver_to_endpoint(
                 http_status: Some(status_code),
                 duration_ms: elapsed_ms(timer),
                 error_class,
+                error_detail: None,
                 response_snippet: snippet,
                 retry_after,
             }
         }
         Ok(Err(err)) => {
+            if let Some(blocked) = find_ssrf_blocked_error(&err) {
+                return DeliveryAttemptOutcome {
+                    started_at,
+                    http_status: None,
+                    duration_ms: elapsed_ms(timer),
+                    error_class: ErrorClass::Blocked,
+                    error_detail: Some(truncate_utf8(&blocked.reason, MAX_RESPONSE_SNIPPET_BYTES)),
+                    response_snippet: None,
+                    retry_after: None,
+                };
+            }
             let error_class = classify_reqwest_error(&err);
             DeliveryAttemptOutcome {
                 started_at,
                 http_status: None,
                 duration_ms: elapsed_ms(timer),
                 error_class,
+                error_detail: None,
                 response_snippet: Some(truncate_utf8(
                     &sanitize_transport_error(&err),
                     MAX_RESPONSE_SNIPPET_BYTES,
@@ -183,6 +263,7 @@ pub async fn deliver_to_endpoint(
             http_status: None,
             duration_ms: elapsed_ms(timer),
             error_class: ErrorClass::Timeout,
+            error_detail: None,
             response_snippet: Some(format!(
                 "Request timed out after {} ms",
                 target.timeout_ms.max(1)
@@ -194,20 +275,6 @@ pub async fn deliver_to_endpoint(
 
 fn elapsed_ms(timer: Instant) -> i32 {
     i32::try_from(timer.elapsed().as_millis()).unwrap_or(i32::MAX)
-}
-
-fn validate_outbound_url(raw: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|_| "Invalid target URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Target URL scheme must be http or https".to_string());
-    }
-    if parsed.host_str().is_none() {
-        return Err("Target URL must include a host".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Target URL must not contain embedded credentials".to_string());
-    }
-    Ok(())
 }
 
 async fn read_bounded_snippet(
@@ -481,6 +548,7 @@ mod tests {
             data,
             delivery_id,
             attempt_no: 1,
+            signing_secrets: &[],
         }
     }
 
@@ -725,6 +793,7 @@ mod tests {
         assert_eq!(ErrorClass::Timeout.as_str(), "timeout");
         assert_eq!(ErrorClass::Http4xx.as_str(), "http_4xx");
         assert_eq!(ErrorClass::Http5xx.as_str(), "http_5xx");
+        assert_eq!(ErrorClass::Blocked.as_str(), "blocked");
         assert_eq!(ErrorClass::Other.as_str(), "other");
     }
 }

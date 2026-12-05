@@ -73,6 +73,8 @@ export function LabPanel({
     failure_rate: 0,
     fail_status: 500,
     latency_ms: 0,
+    signing_secret: null,
+    reject_invalid: false,
   });
   const [configState, setConfigState] = useState<'loading' | 'saving' | 'synced' | 'error'>(
     'loading',
@@ -521,7 +523,7 @@ export function LabPanel({
                 disabled={!validName}
                 onClick={() =>
                   scheduleConfigUpdate(
-                    { failure_rate: 0, fail_status: config.fail_status, latency_ms: 0 },
+                    { ...config, failure_rate: 0, latency_ms: 0 },
                     true,
                   )
                 }
@@ -534,7 +536,7 @@ export function LabPanel({
                 disabled={!validName}
                 onClick={() =>
                   scheduleConfigUpdate(
-                    { failure_rate: 0.5, fail_status: 503, latency_ms: 200 },
+                    { ...config, failure_rate: 0.5, fail_status: 503, latency_ms: 200 },
                     true,
                   )
                 }
@@ -547,7 +549,7 @@ export function LabPanel({
                 disabled={!validName}
                 onClick={() =>
                   scheduleConfigUpdate(
-                    { failure_rate: 1, fail_status: 503, latency_ms: 0 },
+                    { ...config, failure_rate: 1, fail_status: 503, latency_ms: 0 },
                     true,
                   )
                 }
@@ -560,7 +562,7 @@ export function LabPanel({
                 disabled={!validName}
                 onClick={() =>
                   scheduleConfigUpdate(
-                    { failure_rate: 0, fail_status: config.fail_status, latency_ms: 6000 },
+                    { ...config, failure_rate: 0, latency_ms: 6000 },
                     true,
                   )
                 }
@@ -568,6 +570,76 @@ export function LabPanel({
               >
                 Slow (6000 ms)
               </button>
+            </div>
+
+            <div className="space-y-2 border-t border-[var(--hr-border)] pt-2.5">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="lab-signing-secret"
+                    className="text-xs font-medium text-[var(--hr-text)]"
+                  >
+                    Signing Secret Verification (<code className="font-mono">whsec_…</code>)
+                  </label>
+                  {createdSecret && createdSecret.url === receiverUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        scheduleConfigUpdate(
+                          { ...config, signing_secret: createdSecret.secret },
+                          true,
+                        )
+                      }
+                      className="text-[11px] font-medium text-[var(--hr-accent-text)] hover:underline"
+                    >
+                      Use created secret
+                    </button>
+                  )}
+                </div>
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    id="lab-signing-secret"
+                    type="text"
+                    disabled={!validName}
+                    value={config.signing_secret ?? ''}
+                    onChange={(e) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        signing_secret: e.target.value ? e.target.value : null,
+                      }))
+                    }
+                    placeholder="Optional whsec_... to verify webhook-signature"
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--hr-text)]"
+                  />
+                  {config.signing_secret && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        scheduleConfigUpdate({ ...config, signing_secret: null }, true)
+                      }
+                      className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2 py-1 text-[11px] text-[var(--hr-text-muted)] hover:text-[var(--hr-text)]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-[var(--hr-text)]">
+                <input
+                  type="checkbox"
+                  disabled={!validName}
+                  checked={config.reject_invalid}
+                  onChange={(e) =>
+                    scheduleConfigUpdate(
+                      { ...config, reject_invalid: e.target.checked },
+                      true,
+                    )
+                  }
+                  className="h-3.5 w-3.5 rounded border-[var(--hr-border)]"
+                />
+                <span>Reject invalid signatures with HTTP 401</span>
+              </label>
             </div>
 
             {configError && (
@@ -733,6 +805,17 @@ export function LabPanel({
                           >
                             HTTP {entry.responded_with}
                           </span>
+                          {entry.signature_valid !== null && (
+                            <span
+                              className={
+                                entry.signature_valid
+                                  ? 'rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-300'
+                                  : 'rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-700 dark:text-rose-300'
+                              }
+                            >
+                              {entry.signature_valid ? 'sig valid' : 'sig invalid'}
+                            </span>
+                          )}
                           {attemptHdr && (
                             <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--hr-text)]">
                               attempt #{attemptHdr}

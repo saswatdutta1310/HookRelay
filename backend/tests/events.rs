@@ -1,4 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,9 +18,31 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
 use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::sse::SseHub;
+use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
 use hookrelay::services::worker::{WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
+
+struct StubTestDns;
+
+impl DnsLookup for StubTestDns {
+    fn lookup<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            let ip: IpAddr = match host {
+                "example.com" => "93.184.216.34".parse().unwrap(),
+                "localhost" => "127.0.0.1".parse().unwrap(),
+                _ => return Err(io::Error::new(io::ErrorKind::NotFound, "unknown host")),
+            };
+            Ok(vec![SocketAddr::new(ip, port)])
+        })
+    }
+}
 
 struct IsolatedDb {
     pool: PgPool,
@@ -105,7 +131,21 @@ impl TestHarness {
         let db = IsolatedDb::new().await;
         let redis_url =
             std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        let state = AppState::with_redis_url(db.pool.clone(), &redis_url).expect("build AppState");
+        let ssrf = Arc::new(SsrfGuard::with_lookup(
+            SsrfConfig {
+                allow_private_targets: true,
+                ..SsrfConfig::default()
+            },
+            Arc::new(StubTestDns),
+        ));
+        let state = AppState::with_components(
+            db.pool.clone(),
+            &redis_url,
+            ssrf,
+            CircuitBreakerConfig::default(),
+            SseHub::default(),
+        )
+        .expect("build AppState");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let worker = if with_worker {
@@ -576,6 +616,7 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
             "duration_ms",
             "http_status",
             "error_class",
+            "error_detail",
             "response_snippet",
             "next_retry_at",
         ]
@@ -637,7 +678,8 @@ async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
             "delivering": 0,
             "retrying": 0,
             "succeeded": 0,
-            "dead": 0
+            "dead": 0,
+            "blocked": 0
         })
     );
 
@@ -731,7 +773,8 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
             "delivering": 0,
             "retrying": 3,
             "succeeded": 1,
-            "dead": 0
+            "dead": 0,
+            "blocked": 0
         })
     );
 

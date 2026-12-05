@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::body::to_bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::StatusCode;
@@ -40,6 +41,7 @@ pub enum AppError {
         code: &'static str,
         message: String,
     },
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -66,6 +68,10 @@ impl AppError {
         }
     }
 
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::ServiceUnavailable(message.into())
+    }
+
     pub fn internal(log_context: impl Into<String>) -> Self {
         Self::Internal(log_context.into())
     }
@@ -83,6 +89,12 @@ impl IntoResponse for AppError {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message, vec![]),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message, vec![]),
             Self::Conflict { code, message } => (StatusCode::CONFLICT, code, message, vec![]),
+            Self::ServiceUnavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                message,
+                vec![],
+            ),
             Self::Internal(log_context) => {
                 // Never expose internal/SQL error details to API callers.
                 tracing::error!(error = %log_context, "internal server error");
@@ -182,6 +194,70 @@ where
     }
 }
 
+/// JSON extractor that treats an empty request body as `{}` while enforcing `ApiJson` rules otherwise.
+pub struct OptionalApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = to_bytes(body, 2 * 1024 * 1024).await.map_err(|err| {
+            let text = err.to_string();
+            if text.to_ascii_lowercase().contains("length limit") {
+                AppError::bad_request("Request body exceeds maximum allowed size")
+            } else {
+                AppError::bad_request("Failed to read request body")
+            }
+        })?;
+
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+
+        let has_json_ct = parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let mime = ct.split(';').next().unwrap_or("").trim();
+                mime.eq_ignore_ascii_case("application/json")
+                    || mime.to_ascii_lowercase().ends_with("+json")
+            });
+        if !has_json_ct {
+            return Err(AppError::bad_request(
+                "Content-Type must be application/json",
+            ));
+        }
+
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| AppError::bad_request("Malformed JSON body"))?;
+        if !value.is_object() {
+            return Err(AppError::validation(
+                "Invalid request payload",
+                vec![ErrorDetail {
+                    field: "body".to_string(),
+                    message: "Request body must be a JSON object".to_string(),
+                }],
+            ));
+        }
+
+        serde_json::from_value::<T>(value).map(Self).map_err(|err| {
+            AppError::validation(
+                "Invalid request payload",
+                vec![ErrorDetail {
+                    field: "body".to_string(),
+                    message: err.to_string(),
+                }],
+            )
+        })
+    }
+}
+
 /// Query extractor that converts Axum rejections into the HookRelay JSON error envelope.
 pub struct ApiQuery<T>(pub T);
 
@@ -211,7 +287,6 @@ pub fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
 
     #[tokio::test]
     async fn internal_error_never_leaks_sql_details() {

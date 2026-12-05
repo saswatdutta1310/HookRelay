@@ -44,6 +44,12 @@ const STAT_METRICS: Array<{
     valueClass: 'text-rose-700 dark:text-rose-300',
     dotClass: 'bg-rose-500',
   },
+  {
+    state: 'blocked',
+    label: 'Blocked',
+    valueClass: 'text-fuchsia-700 dark:text-fuchsia-300',
+    dotClass: 'bg-fuchsia-500',
+  },
 ];
 
 export function StatsBar({ stats, loading, onSelectState }: StatsBarProps) {
@@ -58,7 +64,7 @@ export function StatsBar({ stats, loading, onSelectState }: StatsBarProps) {
       aria-label="Queue statistics"
       className="border-b border-[var(--hr-border)] bg-[var(--hr-panel)] px-5 py-2.5"
     >
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
         {STAT_METRICS.map(({ state, label, valueClass, dotClass }) => {
           const count = stats ? stats.deliveries[state] : null;
           const Tag = onSelectState ? 'button' : 'div';

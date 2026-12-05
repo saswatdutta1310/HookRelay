@@ -92,8 +92,16 @@ pub struct CreateEndpointRequest {
     pub timeout_ms: Option<i32>,
 }
 
+/// Circuit breaker snapshot embedded in `EndpointResponse`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct EndpointCircuit {
+    pub state: String,
+    pub consecutive_failures: i32,
+    pub open_until: Option<DateTime<Utc>>,
+}
+
 /// Database projection for `endpoints` without secrets.
-#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct EndpointResponse {
     pub id: Uuid,
     pub url: String,
@@ -102,6 +110,7 @@ pub struct EndpointResponse {
     pub status: String,
     pub timeout_ms: i32,
     pub created_at: DateTime<Utc>,
+    pub circuit: EndpointCircuit,
 }
 
 /// Response body for `POST /v1/endpoints` (includes one-time `secret`).
@@ -114,7 +123,26 @@ pub struct CreateEndpointResponse {
     pub status: String,
     pub timeout_ms: i32,
     pub created_at: DateTime<Utc>,
+    pub circuit: EndpointCircuit,
     pub secret: String,
+}
+
+/// Request body for `POST /v1/endpoints/{id}/rotate-secret`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RotateSecretRequest {
+    pub overlap_secs: Option<i64>,
+}
+
+/// Response body for `POST /v1/endpoints/{id}/rotate-secret` (returned once).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RotateSecretResponse {
+    pub secret: String,
+}
+
+/// Request body for `POST /v1/ssrf/check`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SsrfCheckRequest {
+    pub url: Option<String>,
 }
 
 /// Non-paginated list wrapper (used by `GET /v1/deliveries/{id}/attempts`).
@@ -171,6 +199,7 @@ pub struct DeliveryCounts {
     pub retrying: i64,
     pub succeeded: i64,
     pub dead: i64,
+    pub blocked: i64,
 }
 
 /// Event item returned by `GET /v1/events`.
@@ -230,6 +259,7 @@ pub struct AttemptResponse {
     pub duration_ms: i32,
     pub http_status: Option<i32>,
     pub error_class: String,
+    pub error_detail: Option<String>,
     pub response_snippet: Option<String>,
     pub next_retry_at: Option<DateTime<Utc>>,
 }

@@ -1,15 +1,19 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Utc};
 use rand::Rng;
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool};
 use url::Url;
 use uuid::Uuid;
 
 use crate::error::{AppError, ErrorDetail};
 use crate::models::{
-    CreateEndpointRequest, CreateEndpointResponse, Cursor, EndpointResponse, ListQuery,
-    PageResponse, build_page, parse_page_limit,
+    CreateEndpointRequest, CreateEndpointResponse, Cursor, EndpointCircuit, EndpointResponse,
+    ListQuery, PageResponse, RotateSecretRequest, RotateSecretResponse, build_page,
+    parse_page_limit,
 };
+use crate::services::sse::SseHub;
+use crate::services::ssrf::SsrfGuard;
 
 pub const DEFAULT_TIMEOUT_MS: i32 = 10_000;
 pub const MIN_TIMEOUT_MS: i32 = 1_000;
@@ -17,6 +21,41 @@ pub const MAX_TIMEOUT_MS: i32 = 30_000;
 pub const MAX_URL_LEN: usize = 2_048;
 pub const MAX_DESCRIPTION_LEN: usize = 500;
 pub const MAX_EVENT_TYPE_LEN: usize = 100;
+pub const DEFAULT_SECRET_OVERLAP_SECS: i64 = 86_400;
+pub const MAX_SECRET_OVERLAP_SECS: i64 = 604_800;
+
+#[derive(Debug, FromRow)]
+struct EndpointRow {
+    id: Uuid,
+    url: String,
+    description: String,
+    event_types: Vec<String>,
+    status: String,
+    timeout_ms: i32,
+    created_at: DateTime<Utc>,
+    circuit_state: String,
+    consecutive_failures: i32,
+    circuit_open_until: Option<DateTime<Utc>>,
+}
+
+impl From<EndpointRow> for EndpointResponse {
+    fn from(row: EndpointRow) -> Self {
+        Self {
+            id: row.id,
+            url: row.url,
+            description: row.description,
+            event_types: row.event_types,
+            status: row.status,
+            timeout_ms: row.timeout_ms,
+            created_at: row.created_at,
+            circuit: EndpointCircuit {
+                state: row.circuit_state,
+                consecutive_failures: row.consecutive_failures,
+                open_until: row.circuit_open_until,
+            },
+        }
+    }
+}
 
 /// Validated input ready for persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,22 +211,38 @@ pub fn generate_endpoint_secret() -> String {
     format!("whsec_{}", STANDARD.encode(bytes))
 }
 
-/// Create an endpoint and its one-time signing secret in a single database transaction.
+/// Create an endpoint and its one-time signing secret in a single database transaction,
+/// enforcing the shared SSRF registration policy (scheme, credentials, allowed port, DNS A/AAAA).
 pub async fn create_endpoint(
     pool: &PgPool,
+    ssrf: &SsrfGuard,
     req: CreateEndpointRequest,
 ) -> Result<CreateEndpointResponse, AppError> {
     let validated = validate_create_endpoint(&req)?;
+    let ssrf_check = ssrf.check_url(&validated.url).await;
+    if !ssrf_check.allowed {
+        return Err(AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "url".to_string(),
+                message: ssrf_check
+                    .reason
+                    .unwrap_or_else(|| "URL blocked by SSRF egress policy".to_string()),
+            }],
+        ));
+    }
+
     let endpoint_id = Uuid::new_v4();
     let secret_id = Uuid::new_v4();
     let secret = generate_endpoint_secret();
 
     let mut tx = pool.begin().await?;
 
-    let endpoint = sqlx::query_as::<_, EndpointResponse>(
+    let row = sqlx::query_as::<_, EndpointRow>(
         "INSERT INTO endpoints (id, url, description, event_types, status, timeout_ms) \
          VALUES ($1, $2, $3, $4, 'active', $5) \
-         RETURNING id, url, description, event_types, status, timeout_ms, created_at",
+         RETURNING id, url, description, event_types, status, timeout_ms, created_at, \
+                   circuit_state, consecutive_failures, circuit_open_until",
     )
     .bind(endpoint_id)
     .bind(&validated.url)
@@ -202,13 +257,14 @@ pub async fn create_endpoint(
          VALUES ($1, $2, $3)",
     )
     .bind(secret_id)
-    .bind(endpoint.id)
+    .bind(row.id)
     .bind(&secret)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
 
+    let endpoint: EndpointResponse = row.into();
     tracing::info!(endpoint_id = %endpoint.id, "created webhook endpoint");
 
     Ok(CreateEndpointResponse {
@@ -219,8 +275,107 @@ pub async fn create_endpoint(
         status: endpoint.status,
         timeout_ms: endpoint.timeout_ms,
         created_at: endpoint.created_at,
+        circuit: endpoint.circuit,
         secret,
     })
+}
+
+/// Rotate an endpoint's signing secret, expiring prior active secrets after `overlap_secs`.
+pub async fn rotate_endpoint_secret(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    req: RotateSecretRequest,
+) -> Result<RotateSecretResponse, AppError> {
+    let overlap_secs = req.overlap_secs.unwrap_or(DEFAULT_SECRET_OVERLAP_SECS);
+    if !(0..=MAX_SECRET_OVERLAP_SECS).contains(&overlap_secs) {
+        return Err(AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "overlap_secs".to_string(),
+                message: format!("overlap_secs must be between 0 and {MAX_SECRET_OVERLAP_SECS}"),
+            }],
+        ));
+    }
+
+    let mut tx = pool.begin().await?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM endpoints WHERE id = $1)")
+        .bind(endpoint_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !exists {
+        return Err(AppError::not_found("Endpoint not found"));
+    }
+
+    sqlx::query(
+        "UPDATE endpoint_secrets \
+         SET expires_at = CASE \
+             WHEN $2 = 0 THEN now() \
+             ELSE LEAST( \
+                 COALESCE(expires_at, now() + ($2::bigint * interval '1 second')), \
+                 now() + ($2::bigint * interval '1 second') \
+             ) \
+         END \
+         WHERE endpoint_id = $1 \
+           AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(endpoint_id)
+    .bind(overlap_secs)
+    .execute(&mut *tx)
+    .await?;
+
+    let new_secret = generate_endpoint_secret();
+    sqlx::query(
+        "INSERT INTO endpoint_secrets (id, endpoint_id, secret, expires_at) \
+         VALUES ($1, $2, $3, NULL)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(endpoint_id)
+    .bind(&new_secret)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    tracing::info!(
+        endpoint_id = %endpoint_id,
+        overlap_secs,
+        "rotated endpoint signing secret"
+    );
+
+    Ok(RotateSecretResponse { secret: new_secret })
+}
+
+/// Immediately close an endpoint's circuit breaker and reset failure counters.
+pub async fn reset_endpoint_circuit(
+    pool: &PgPool,
+    sse: &SseHub,
+    endpoint_id: Uuid,
+) -> Result<EndpointResponse, AppError> {
+    let row = sqlx::query_as::<_, EndpointRow>(
+        "UPDATE endpoints \
+         SET circuit_state = 'closed', \
+             status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'active' END, \
+             consecutive_failures = 0, \
+             circuit_opened_at = NULL, \
+             circuit_open_until = NULL, \
+             circuit_probe_in_flight = false, \
+             circuit_open_count = 0 \
+         WHERE id = $1 \
+         RETURNING id, url, description, event_types, status, timeout_ms, created_at, \
+                   circuit_state, consecutive_failures, circuit_open_until",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let endpoint: EndpointResponse = row
+        .ok_or_else(|| AppError::not_found("Endpoint not found"))?
+        .into();
+
+    sse.publish_endpoint_circuit(endpoint.id, &endpoint.circuit);
+    tracing::info!(endpoint_id = %endpoint.id, "circuit breaker manually reset to closed");
+
+    Ok(endpoint)
 }
 
 /// List endpoints newest-first with opaque cursor pagination.
@@ -234,8 +389,9 @@ pub async fn list_endpoints(
 
     let rows = match cursor {
         None => {
-            sqlx::query_as::<_, EndpointResponse>(
-                "SELECT id, url, description, event_types, status, timeout_ms, created_at \
+            sqlx::query_as::<_, EndpointRow>(
+                "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
+                        circuit_state, consecutive_failures, circuit_open_until \
                  FROM endpoints \
                  ORDER BY created_at DESC, id DESC \
                  LIMIT $1",
@@ -245,8 +401,9 @@ pub async fn list_endpoints(
             .await?
         }
         Some(c) => {
-            sqlx::query_as::<_, EndpointResponse>(
-                "SELECT id, url, description, event_types, status, timeout_ms, created_at \
+            sqlx::query_as::<_, EndpointRow>(
+                "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
+                        circuit_state, consecutive_failures, circuit_open_until \
                  FROM endpoints \
                  WHERE (created_at, id) < ($1, $2) \
                  ORDER BY created_at DESC, id DESC \
@@ -260,7 +417,8 @@ pub async fn list_endpoints(
         }
     };
 
-    Ok(build_page(rows, limit, |last| Cursor {
+    let items: Vec<EndpointResponse> = rows.into_iter().map(Into::into).collect();
+    Ok(build_page(items, limit, |last| Cursor {
         created_at: last.created_at,
         id: last.id,
     }))
@@ -268,8 +426,9 @@ pub async fn list_endpoints(
 
 /// Fetch a single endpoint by ID (without secret).
 pub async fn get_endpoint(pool: &PgPool, endpoint_id: Uuid) -> Result<EndpointResponse, AppError> {
-    let endpoint = sqlx::query_as::<_, EndpointResponse>(
-        "SELECT id, url, description, event_types, status, timeout_ms, created_at \
+    let endpoint = sqlx::query_as::<_, EndpointRow>(
+        "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
+                circuit_state, consecutive_failures, circuit_open_until \
          FROM endpoints \
          WHERE id = $1",
     )
@@ -277,7 +436,9 @@ pub async fn get_endpoint(pool: &PgPool, endpoint_id: Uuid) -> Result<EndpointRe
     .fetch_optional(pool)
     .await?;
 
-    endpoint.ok_or_else(|| AppError::not_found("Endpoint not found"))
+    endpoint
+        .map(Into::into)
+        .ok_or_else(|| AppError::not_found("Endpoint not found"))
 }
 
 #[cfg(test)]

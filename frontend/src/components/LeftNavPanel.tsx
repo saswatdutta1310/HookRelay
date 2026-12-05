@@ -1,8 +1,27 @@
-import { Activity, Database, FlaskConical, Plus, Radio, Send, Skull, Webhook } from 'lucide-react';
+import {
+  Activity,
+  Database,
+  FlaskConical,
+  KeyRound,
+  Plus,
+  Radio,
+  Send,
+  Shield,
+  Skull,
+  Webhook,
+} from 'lucide-react';
 import type { Endpoint, StatsResponse } from '../api/types';
+import { CircuitStateBadge } from './EndpointDetailSection';
 import { EndpointStatusBadge } from './StatusBadge';
 
-export type NavSection = 'deliveries' | 'dead-letters' | 'events' | 'endpoints' | 'lab';
+export type NavSection =
+  | 'deliveries'
+  | 'dead-letters'
+  | 'events'
+  | 'endpoints'
+  | 'lab'
+  | 'verify'
+  | 'attack-lab';
 
 interface LeftNavPanelProps {
   activeSection: NavSection;
@@ -20,6 +39,8 @@ interface LeftNavPanelProps {
     events: number;
     endpoints: number;
     lab?: number;
+    verify?: number;
+    'attack-lab'?: number;
   };
   selectedEndpointFilter: string | null;
   onSelectEndpointFilter: (endpointId: string | null) => void;
@@ -29,12 +50,15 @@ const NAV_ITEMS: Array<{
   id: NavSection;
   label: string;
   icon: typeof Activity;
+  badgeText?: string;
 }> = [
   { id: 'deliveries', label: 'Deliveries', icon: Activity },
   { id: 'dead-letters', label: 'Dead letters', icon: Skull },
   { id: 'events', label: 'Events', icon: Send },
   { id: 'endpoints', label: 'Endpoints', icon: Webhook },
-  { id: 'lab', label: 'Lab', icon: FlaskConical },
+  { id: 'lab', label: 'Lab', icon: FlaskConical, badgeText: 'Chaos' },
+  { id: 'verify', label: 'Verify', icon: KeyRound, badgeText: 'HMAC' },
+  { id: 'attack-lab', label: 'Attack Lab', icon: Shield, badgeText: 'SSRF' },
 ];
 
 export function LeftNavPanel({
@@ -67,7 +91,7 @@ export function LeftNavPanel({
                 HookRelay
               </span>
               <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
-                M2
+                M3
               </span>
             </div>
             <p className="text-[11px] text-[var(--hr-text-subtle)]">
@@ -168,7 +192,7 @@ export function LeftNavPanel({
       </div>
 
       <nav aria-label="Primary" className="flex gap-1 overflow-x-auto px-3 py-3 lg:flex-col lg:overflow-visible">
-        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+        {NAV_ITEMS.map(({ id, label, icon: Icon, badgeText }) => {
           const isActive = activeSection === id;
           const count = counts[id];
           return (
@@ -193,7 +217,7 @@ export function LeftNavPanel({
                 </span>
               ) : (
                 <span className="rounded-md bg-[var(--hr-panel)]/80 px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--hr-text-subtle)]">
-                  Chaos
+                  {badgeText ?? 'Tool'}
                 </span>
               )}
             </button>
@@ -241,7 +265,12 @@ export function LeftNavPanel({
                   </span>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between gap-2">
-                  <EndpointStatusBadge status={ep.status} />
+                  <div className="flex items-center gap-1">
+                    <EndpointStatusBadge status={ep.status} />
+                    {ep.circuit.state !== 'closed' && (
+                      <CircuitStateBadge state={ep.circuit.state} />
+                    )}
+                  </div>
                   <span className="font-mono text-[10px] text-[var(--hr-text-subtle)]">
                     {ep.event_types.length === 0 ? '*' : `${ep.event_types.length} types`}
                   </span>

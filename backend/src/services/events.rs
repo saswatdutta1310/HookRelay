@@ -111,6 +111,7 @@ struct EventListRow {
     retrying: i64,
     succeeded: i64,
     dead: i64,
+    blocked: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -120,6 +121,7 @@ struct StatsRow {
     retrying: i64,
     succeeded: i64,
     dead: i64,
+    blocked: i64,
     oldest_pending_age_secs: Option<i64>,
 }
 
@@ -276,13 +278,13 @@ pub fn validate_delivery_query(
 
     let state = match non_empty_opt(query.state.as_deref()) {
         None => None,
-        Some(s @ ("pending" | "delivering" | "retrying" | "succeeded" | "dead")) => {
+        Some(s @ ("pending" | "delivering" | "retrying" | "succeeded" | "dead" | "blocked")) => {
             Some(s.to_string())
         }
         Some(_) => {
             details.push(ErrorDetail {
                 field: "state".to_string(),
-                message: "state must be pending, delivering, retrying, succeeded, or dead"
+                message: "state must be pending, delivering, retrying, succeeded, dead, or blocked"
                     .to_string(),
             });
             None
@@ -424,7 +426,7 @@ pub async fn create_event(
     let matched = sqlx::query_as::<_, MatchedEndpoint>(
         "SELECT id, url \
          FROM endpoints \
-         WHERE status = 'active' \
+         WHERE (status IN ('active', 'degraded') OR (status = 'paused' AND circuit_state = 'open')) \
            AND (cardinality(event_types) = 0 OR $1 = ANY(event_types)) \
          ORDER BY created_at DESC, id DESC",
     )
@@ -568,7 +570,8 @@ pub async fn list_events(
                      COUNT(d.id) FILTER (WHERE d.state = 'delivering') AS delivering, \
                      COUNT(d.id) FILTER (WHERE d.state = 'retrying') AS retrying, \
                      COUNT(d.id) FILTER (WHERE d.state = 'succeeded') AS succeeded, \
-                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead \
+                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'blocked') AS blocked \
                  FROM page p \
                  LEFT JOIN deliveries d ON d.event_id = p.id \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
@@ -596,7 +599,8 @@ pub async fn list_events(
                      COUNT(d.id) FILTER (WHERE d.state = 'delivering') AS delivering, \
                      COUNT(d.id) FILTER (WHERE d.state = 'retrying') AS retrying, \
                      COUNT(d.id) FILTER (WHERE d.state = 'succeeded') AS succeeded, \
-                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead \
+                     COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead, \
+                     COUNT(d.id) FILTER (WHERE d.state = 'blocked') AS blocked \
                  FROM page p \
                  LEFT JOIN deliveries d ON d.event_id = p.id \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
@@ -623,6 +627,7 @@ pub async fn list_events(
                 retrying: row.retrying,
                 succeeded: row.succeeded,
                 dead: row.dead,
+                blocked: row.blocked,
             },
         })
         .collect();
@@ -705,7 +710,7 @@ pub async fn list_delivery_attempts(
     }
 
     let attempts = sqlx::query_as::<_, AttemptResponse>(
-        "SELECT id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet, next_retry_at \
+        "SELECT id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, error_detail, response_snippet, next_retry_at \
          FROM delivery_attempts \
          WHERE delivery_id = $1 \
          ORDER BY attempt_no ASC",
@@ -854,6 +859,7 @@ pub async fn get_stats(pool: &PgPool) -> Result<StatsResponse, AppError> {
              COUNT(*) FILTER (WHERE state = 'retrying') AS retrying, \
              COUNT(*) FILTER (WHERE state = 'succeeded') AS succeeded, \
              COUNT(*) FILTER (WHERE state = 'dead') AS dead, \
+             COUNT(*) FILTER (WHERE state = 'blocked') AS blocked, \
              ( \
                  SELECT CASE \
                      WHEN MIN(created_at) IS NULL THEN NULL \
@@ -874,6 +880,7 @@ pub async fn get_stats(pool: &PgPool) -> Result<StatsResponse, AppError> {
             retrying: row.retrying,
             succeeded: row.succeeded,
             dead: row.dead,
+            blocked: row.blocked,
         },
         oldest_pending_age_secs: row.oldest_pending_age_secs,
     })
@@ -1016,7 +1023,14 @@ mod tests {
     fn delivery_query_validation_accepts_all_five_m2_states_and_rejects_invalid_values() {
         let event_id = Uuid::new_v4();
         let endpoint_id = Uuid::new_v4();
-        for state in ["pending", "delivering", "retrying", "succeeded", "dead"] {
+        for state in [
+            "pending",
+            "delivering",
+            "retrying",
+            "succeeded",
+            "dead",
+            "blocked",
+        ] {
             let valid = validate_delivery_query(&DeliveryListQuery {
                 event_id: Some(event_id.to_string()),
                 endpoint_id: Some(endpoint_id.to_string()),

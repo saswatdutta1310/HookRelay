@@ -213,11 +213,18 @@ async fn migration_0005_upgrades_existing_m1_data_and_migrates_failed_to_dead() 
         .await
         .expect("apply M2 migration 0005 on M1 data");
 
-    // Also verify standard SQLx Migrator parses all 5 migrations cleanly.
+    // Also verify standard SQLx Migrator parses all 6 migrations cleanly.
     let migrator = Migrator::new(Path::new("./migrations"))
         .await
         .expect("load migrations dir");
-    assert_eq!(migrator.migrations.len(), 5);
+    assert_eq!(migrator.migrations.len(), 6);
+
+    // Apply M3 migration 0006 on top of the M2 database.
+    let m3_sql = include_str!("../migrations/0006_milestone_3.sql");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(m3_sql))
+        .execute(&pool)
+        .await
+        .expect("apply M3 migration 0006 on M2 data");
 
     let failed_state: String = sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
         .bind(del_failed_id)

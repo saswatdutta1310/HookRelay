@@ -8,13 +8,16 @@ import type {
   StatsResponse,
 } from '../api/types';
 import { formatTimestamp } from '../utils/format';
+import { AttackLabPanel } from './AttackLabPanel';
 import { DeliveriesTableView } from './DeliveriesTableView';
+import { CircuitStateBadge } from './EndpointDetailSection';
 import { EventsListView } from './EventsListView';
 import { LabPanel } from './LabPanel';
 import type { NavSection } from './LeftNavPanel';
 import { StatsBar } from './StatsBar';
 import { EndpointStatusBadge } from './StatusBadge';
 import type { ToastVariant } from './ToastRegion';
+import { VerifyPlaygroundPanel } from './VerifyPlaygroundPanel';
 
 export type InspectorTarget =
   | { kind: 'delivery'; item: Delivery }
@@ -33,6 +36,7 @@ interface CenterStreamPanelProps {
   bulkReplaying: boolean;
   preparingBulkReplay: boolean;
   autoRefreshEnabled: boolean;
+  sseStatus: 'connected' | 'reconnecting' | 'closed';
   hasWorkInFlight: boolean;
   onToggleAutoRefresh: () => void;
   lastUpdatedAt: string | null;
@@ -76,6 +80,7 @@ export function CenterStreamPanel({
   bulkReplaying,
   preparingBulkReplay,
   autoRefreshEnabled,
+  sseStatus,
   hasWorkInFlight,
   onToggleAutoRefresh,
   lastUpdatedAt,
@@ -118,7 +123,11 @@ export function CenterStreamPanel({
           ? 'Events'
           : section === 'endpoints'
             ? 'Registered Endpoints'
-            : 'Chaos Receiver Lab';
+            : section === 'lab'
+              ? 'Chaos Receiver Lab'
+              : section === 'verify'
+                ? 'Verify Playground'
+                : 'SSRF Attack Lab';
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)]">
@@ -135,9 +144,13 @@ export function CenterStreamPanel({
             {section === 'events' &&
               'Ingested JSON events ordered newest first with delivery state counts.'}
             {section === 'endpoints' &&
-              'Webhook destinations eligible for asynchronous event fan-out.'}
+              'Webhook destinations, circuit breaker states, and secret rotation controls.'}
             {section === 'lab' &&
-              'Configure named test receivers (/r/{name}), register endpoints, and watch incoming webhook requests live.'}
+              'Configure named test receivers (/r/{name}), test signing secrets, and watch incoming webhook requests live.'}
+            {section === 'verify' &&
+              'Verify Standard Webhooks signatures locally in your browser using Web Crypto HMAC-SHA256.'}
+            {section === 'attack-lab' &&
+              'Dry-run SSRF checks against private IPs, alternate IPv4 notations, IPv6 forms, and disallowed ports.'}
           </p>
         </div>
 
@@ -195,10 +208,12 @@ export function CenterStreamPanel({
               }
             />
             {autoRefreshEnabled
-              ? hasWorkInFlight
-                ? 'Live 2s'
-                : 'Auto 2s (idle)'
-              : 'Auto off'}
+              ? sseStatus === 'connected'
+                ? 'Live'
+                : hasWorkInFlight
+                  ? 'Polling 2s'
+                  : 'Reconnecting'
+              : 'Paused'}
           </button>
 
           <button
@@ -349,6 +364,7 @@ export function CenterStreamPanel({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <EndpointStatusBadge status={endpoint.status} />
+                            <CircuitStateBadge state={endpoint.circuit.state} />
                             <span className="font-mono text-xs text-[var(--hr-text-subtle)]">
                               timeout {endpoint.timeout_ms}ms
                             </span>
@@ -403,6 +419,12 @@ export function CenterStreamPanel({
             onOpenSendEvent={onOpenSendEvent}
             onNotify={onNotify}
           />
+        )}
+
+        {section === 'verify' && <VerifyPlaygroundPanel />}
+
+        {section === 'attack-lab' && (
+          <AttackLabPanel onEndpointCreated={onLabEndpointCreated} />
         )}
       </div>
     </main>

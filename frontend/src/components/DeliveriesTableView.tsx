@@ -17,6 +17,7 @@ const STATE_OPTIONS: Array<DeliveryState | 'all'> = [
   'retrying',
   'succeeded',
   'dead',
+  'blocked',
 ];
 
 interface DeliveriesTableViewProps {
@@ -96,6 +97,7 @@ export function DeliveriesTableView({
   }, [hasCountdownRows, deliveries]);
 
   const eventsById = new Map(events.map((ev) => [ev.id, ev]));
+  const endpointsById = new Map(endpoints.map((ep) => [ep.id, ep]));
   const selectedEndpoint = endpointFilter
     ? endpoints.find((ep) => ep.id === endpointFilter)
     : undefined;
@@ -319,8 +321,13 @@ export function DeliveriesTableView({
                 {deliveries.map((delivery) => {
                   const isSelected = selectedDeliveryId === delivery.id;
                   const linkedEvent = eventsById.get(delivery.event_id);
+                  const linkedEndpoint = endpointsById.get(delivery.endpoint_id);
+                  const isHeldCircuitOpen =
+                    (delivery.state === 'pending' || delivery.state === 'retrying') &&
+                    linkedEndpoint?.circuit.state === 'open';
                   const isReplaying = replayingId === delivery.id;
                   const showCountdown =
+                    !isHeldCircuitOpen &&
                     (delivery.state === 'retrying' || delivery.state === 'pending') &&
                     delivery.next_attempt_at !== null;
                   return (
@@ -342,7 +349,14 @@ export function DeliveriesTableView({
                       }
                     >
                       <td className="whitespace-nowrap px-3.5 py-2.5">
-                        <DeliveryStateBadge state={delivery.state} />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <DeliveryStateBadge state={delivery.state} />
+                          {isHeldCircuitOpen && (
+                            <span className="inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              held: circuit open
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="max-w-52 truncate px-3.5 py-2.5 font-mono font-medium text-[var(--hr-text)]">
                         <span title={delivery.endpoint_url}>
@@ -376,7 +390,11 @@ export function DeliveriesTableView({
                           : '—'}
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
-                        {showCountdown && delivery.next_attempt_at ? (
+                        {isHeldCircuitOpen ? (
+                          <span className="font-medium text-amber-700 dark:text-amber-300">
+                            held: circuit open
+                          </span>
+                        ) : showCountdown && delivery.next_attempt_at ? (
                           <time
                             dateTime={delivery.next_attempt_at}
                             title={`Next attempt at ${delivery.next_attempt_at}`}

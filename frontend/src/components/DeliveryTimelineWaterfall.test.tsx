@@ -31,6 +31,7 @@ function makeAttempt(overrides: Partial<Attempt> = {}): Attempt {
     duration_ms: 100,
     http_status: 503,
     error_class: 'http_5xx',
+    error_detail: null,
     response_snippet: '{"error":"unavailable"}',
     next_retry_at: '2026-12-05T09:59:05.100Z',
     ...overrides,

@@ -4,19 +4,27 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{SecondsFormat, Utc};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
+
+type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9000";
 const MAX_RECORDED_REQUESTS: usize = 50;
 const MAX_SLOW_MS: u64 = 120_000;
 const MAX_CHAOS_LATENCY_MS: u64 = 30_000;
+const SIGNATURE_TOLERANCE_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Serialize)]
 struct RecordedRequest {
@@ -41,6 +49,8 @@ struct ReceiverConfig {
     failure_rate: f64,
     fail_status: u16,
     latency_ms: u64,
+    signing_secret: Option<String>,
+    reject_invalid: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -49,6 +59,8 @@ impl Default for ReceiverConfig {
             failure_rate: 0.0,
             fail_status: 500,
             latency_ms: 0,
+            signing_secret: None,
+            reject_invalid: false,
         }
     }
 }
@@ -59,6 +71,7 @@ struct NamedRecordedRequest {
     headers: BTreeMap<String, String>,
     body: String,
     responded_with: u16,
+    signature_valid: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,6 +95,93 @@ struct AppState {
 #[derive(Debug, Deserialize)]
 struct FlakyQuery {
     p: Option<f64>,
+}
+
+fn decode_whsec(secret: &str) -> Result<Vec<u8>, &'static str> {
+    let encoded = secret
+        .strip_prefix("whsec_")
+        .ok_or("signing_secret must start with 'whsec_'")?;
+    if encoded.is_empty() {
+        return Err("signing_secret must not be empty after 'whsec_'");
+    }
+    let decoded = STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|_| "signing_secret must contain valid base64 after 'whsec_'")?;
+    if decoded.is_empty() {
+        return Err("signing_secret decoded key must not be empty");
+    }
+    Ok(decoded)
+}
+
+fn verify_standard_webhook_signature(
+    secret: &str,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+    now_unix: i64,
+) -> Result<(), &'static str> {
+    let key = decode_whsec(secret)?;
+
+    let webhook_id = headers
+        .get("webhook-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing webhook-id header")?;
+
+    let ts_str = headers
+        .get("webhook-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or("missing webhook-timestamp header")?;
+    let ts: i64 = ts_str.parse().map_err(|_| "invalid webhook-timestamp")?;
+    if (now_unix.saturating_sub(ts)).abs() > SIGNATURE_TOLERANCE_SECS {
+        return Err("webhook-timestamp outside 300s tolerance");
+    }
+
+    let sig_header = headers
+        .get("webhook-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing webhook-signature header")?;
+
+    let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| "invalid HMAC key")?;
+    mac.update(webhook_id.as_bytes());
+    mac.update(b".");
+    mac.update(ts.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    let expected: [u8; 32] = mac.finalize().into_bytes().into();
+
+    let mut matched = false;
+    let mut saw_token = false;
+    for token in sig_header.split_whitespace() {
+        let Some((version, b64_sig)) = token.split_once(',') else {
+            return Err("malformed webhook-signature header");
+        };
+        if version.is_empty() || b64_sig.is_empty() {
+            return Err("malformed webhook-signature token");
+        }
+        saw_token = true;
+        if version != "v1" {
+            continue;
+        }
+        let Ok(candidate) = STANDARD.decode(b64_sig.as_bytes()) else {
+            return Err("malformed base64 in webhook-signature");
+        };
+        if candidate.len() == expected.len() && bool::from(candidate.as_slice().ct_eq(&expected)) {
+            matched = true;
+        }
+    }
+
+    if !saw_token {
+        return Err("malformed webhook-signature header");
+    }
+    if matched {
+        Ok(())
+    } else {
+        Err("signature mismatch")
+    }
 }
 
 fn is_valid_receiver_name(name: &str) -> bool {
@@ -318,13 +418,23 @@ async fn handle_named_receive(
         tokio::time::sleep(Duration::from_millis(cfg.latency_ms)).await;
     }
 
-    let should_fail = cfg.failure_rate > 0.0
-        && (cfg.failure_rate >= 1.0 || rand::random::<f64>() < cfg.failure_rate);
+    let sig_verification = cfg.signing_secret.as_deref().map(|secret| {
+        verify_standard_webhook_signature(secret, &headers, &body, Utc::now().timestamp())
+    });
+    let signature_valid = sig_verification.as_ref().map(|res| res.is_ok());
+    let sig_error = sig_verification.and_then(|res| res.err());
 
-    let status = if should_fail {
-        StatusCode::from_u16(cfg.fail_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    let (status, should_fail) = if signature_valid == Some(false) && cfg.reject_invalid {
+        (StatusCode::UNAUTHORIZED, true)
     } else {
-        StatusCode::OK
+        let fail = cfg.failure_rate > 0.0
+            && (cfg.failure_rate >= 1.0 || rand::random::<f64>() < cfg.failure_rate);
+        let st = if fail {
+            StatusCode::from_u16(cfg.fail_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        } else {
+            StatusCode::OK
+        };
+        (st, fail)
     };
 
     let received_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -335,15 +445,17 @@ async fn handle_named_receive(
         headers: headers_map,
         body: body_text,
         responded_with: status.as_u16(),
+        signature_valid,
     };
 
     println!(
-        "[{}] [r/{}] {} {} -> {}\n  headers: {}\n  body: {}",
+        "[{}] [r/{}] {} {} -> {} (sig={:?})\n  headers: {}\n  body: {}",
         entry.received_at,
         name,
         method,
         uri,
         entry.responded_with,
+        entry.signature_valid,
         serde_json::to_string(&entry.headers).unwrap_or_else(|_| "{}".to_owned()),
         if entry.body.is_empty() {
             "<empty>"
@@ -376,7 +488,9 @@ async fn handle_named_receive(
         Json(json!({
             "receiver": name,
             "status": status.as_u16(),
-            "failed": should_fail
+            "failed": should_fail,
+            "signature_valid": signature_valid,
+            "signature_error": sig_error
         })),
     )
         .into_response()
@@ -411,7 +525,7 @@ async fn handle_get_named_config(
 async fn handle_put_named_config(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    Json(cfg): Json<ReceiverConfig>,
+    Json(mut cfg): Json<ReceiverConfig>,
 ) -> Response {
     if !is_valid_receiver_name(&name) {
         return (
@@ -443,6 +557,18 @@ async fn handle_put_named_config(
             Json(json!({ "error": format!("latency_ms must be <= {MAX_CHAOS_LATENCY_MS}") })),
         )
             .into_response();
+    }
+
+    cfg.signing_secret = cfg
+        .signing_secret
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref secret) = cfg.signing_secret
+        && let Err(msg) = decode_whsec(secret)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
     }
 
     let mut guard = state
@@ -784,7 +910,13 @@ mod tests {
                 .unwrap();
         assert_eq!(
             cfg_json,
-            json!({ "failure_rate": 0.0, "fail_status": 500, "latency_ms": 0 })
+            json!({
+                "failure_rate": 0.0,
+                "fail_status": 500,
+                "latency_ms": 0,
+                "signing_secret": null,
+                "reject_invalid": false
+            })
         );
 
         // Update config to 100% 503 with 30ms latency
@@ -979,6 +1111,7 @@ mod tests {
         assert_eq!(bad_status.status(), StatusCode::BAD_REQUEST);
 
         let bad_name = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -989,5 +1122,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn named_receiver_verifies_multiple_signatures_and_rejects_invalid_with_401() {
+        let app = build_router(Arc::new(AppState::default()));
+
+        let secret1 = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let secret2 = "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let now_ts = Utc::now().timestamp();
+        let webhook_id = "evt_test_receiver_sig";
+        let body = br#"{"type":"order.created","data":{"id":"1"}}"#;
+
+        let sign_with = |sec: &str, ts: i64| -> String {
+            let key = decode_whsec(sec).unwrap();
+            let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+            mac.update(webhook_id.as_bytes());
+            mac.update(b".");
+            mac.update(ts.to_string().as_bytes());
+            mac.update(b".");
+            mac.update(body);
+            format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
+        };
+
+        // Invalid secret format -> 400
+        let bad_sec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/signed/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"signing_secret":"not_whsec"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sec.status(), StatusCode::BAD_REQUEST);
+
+        // Configure signing_secret + reject_invalid=true
+        let put_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/signed/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "failure_rate": 0.0,
+                            "fail_status": 500,
+                            "latency_ms": 0,
+                            "signing_secret": secret1,
+                            "reject_invalid": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_cfg.status(), StatusCode::OK);
+
+        // 1. Multiple space-separated signatures where secret1 is second -> 200 & signature_valid=true
+        let multi_sig = format!(
+            "{} {}",
+            sign_with(secret2, now_ts),
+            sign_with(secret1, now_ts)
+        );
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/signed")
+                    .header("webhook-id", webhook_id)
+                    .header("webhook-timestamp", now_ts.to_string())
+                    .header("webhook-signature", multi_sig)
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        // 2. Wrong signature with reject_invalid=true -> 401 & signature_valid=false
+        let bad_sig_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/signed")
+                    .header("webhook-id", webhook_id)
+                    .header("webhook-timestamp", now_ts.to_string())
+                    .header("webhook-signature", sign_with(secret2, now_ts))
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_res.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Stale timestamp (>300s) with reject_invalid=true -> 401
+        let stale_ts = now_ts - 305;
+        let stale_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/signed")
+                    .header("webhook-id", webhook_id)
+                    .header("webhook-timestamp", stale_ts.to_string())
+                    .header("webhook-signature", sign_with(secret1, stale_ts))
+                    .body(Body::from(body.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Inspect recorded signature_valid flags
+        let rec_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/signed/received")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rec_json: Value =
+            serde_json::from_slice(&to_bytes(rec_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(rec_json["count"], 3);
+        assert_eq!(rec_json["data"][0]["responded_with"], 401);
+        assert_eq!(rec_json["data"][0]["signature_valid"], false);
+        assert_eq!(rec_json["data"][1]["responded_with"], 401);
+        assert_eq!(rec_json["data"][1]["signature_valid"], false);
+        assert_eq!(rec_json["data"][2]["responded_with"], 200);
+        assert_eq!(rec_json["data"][2]["signature_valid"], true);
     }
 }

@@ -10,6 +10,8 @@ export const ReceiverConfigSchema = z.object({
   failure_rate: z.number().min(0).max(1),
   fail_status: z.number().int().min(100).max(599),
   latency_ms: z.number().int().min(0).max(30000),
+  signing_secret: z.string().nullable().default(null),
+  reject_invalid: z.boolean().default(false),
 });
 export type ReceiverConfig = z.infer<typeof ReceiverConfigSchema>;
 
@@ -18,6 +20,7 @@ export const NamedRecordedRequestSchema = z.object({
   headers: z.record(z.string(), z.string()),
   body: z.string(),
   responded_with: z.number().int(),
+  signature_valid: z.boolean().nullable().default(null),
 });
 export type NamedRecordedRequest = z.infer<typeof NamedRecordedRequestSchema>;
 

@@ -670,6 +670,7 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "hex",
+ "hmac",
  "httpdate",
  "rand",
  "redis",
@@ -678,7 +679,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "subtle",
  "tokio",
+ "tokio-stream",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
@@ -2123,6 +2126,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

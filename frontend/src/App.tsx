@@ -35,6 +35,7 @@ function countDeliveryStates(deliveries: Delivery[]): DeliveryCounts {
     retrying: 0,
     succeeded: 0,
     dead: 0,
+    blocked: 0,
   };
   for (const del of deliveries) {
     counts[del.state] += 1;
@@ -88,6 +89,8 @@ export function App() {
   } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
+  const [sseStatus, setSseStatus] = useState<'connected' | 'reconnecting' | 'closed'>('closed');
+  const [liveAttemptTick, setLiveAttemptTick] = useState<number>(0);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
@@ -95,6 +98,16 @@ export function App() {
 
   const refreshInFlightRef = useRef<boolean>(false);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const endpointsRef = useRef<Endpoint[]>([]);
+  const selectedTargetRef = useRef<InspectorTarget>(null);
+
+  useEffect(() => {
+    endpointsRef.current = endpoints;
+  }, [endpoints]);
+
+  useEffect(() => {
+    selectedTargetRef.current = selectedTarget;
+  }, [selectedTarget]);
 
   const dismissToast = useCallback((id: string) => {
     const timerId = toastTimersRef.current.get(id);
@@ -186,6 +199,15 @@ export function App() {
     const { secret: _secret, ...endpointOnly } = created;
     void _secret;
     setEndpoints((prev) => [endpointOnly, ...prev]);
+  }, []);
+
+  const handleEndpointUpdated = useCallback((updated: Endpoint) => {
+    setEndpoints((prev) => prev.map((ep) => (ep.id === updated.id ? updated : ep)));
+    setSelectedTarget((prev) =>
+      prev?.kind === 'endpoint' && prev.item.id === updated.id
+        ? { kind: 'endpoint', item: updated }
+        : prev,
+    );
   }, []);
 
   const handleEventSent = useCallback(
@@ -349,6 +371,10 @@ export function App() {
         if (prev.kind === 'event') {
           const updated = eventsRes.data.find((ev) => ev.id === prev.item.id);
           return updated ? { kind: 'event', item: updated } : prev;
+        }
+        if (prev.kind === 'endpoint') {
+          const updated = endpointsRes.data.find((ep) => ep.id === prev.item.id);
+          return updated ? { kind: 'endpoint', item: updated } : prev;
         }
         return prev;
       });
@@ -577,7 +603,126 @@ export function App() {
   }, [applyConsolePayload, fetchConsolePayload]);
 
   useEffect(() => {
-    if (!autoRefreshEnabled || !hasWorkInFlight) return;
+    if (!autoRefreshEnabled) {
+      return;
+    }
+
+    const unsubscribe = apiClient.subscribeStream({
+      onStatusChange: (status) => setSseStatus(status),
+      onDeliveryUpdated: (delivery) => {
+        setLastUpdatedAt(new Date().toISOString());
+        const matchesFilters =
+          (!selectedEndpointFilter || delivery.endpoint_id === selectedEndpointFilter) &&
+          (!selectedEventFilter || delivery.event_id === selectedEventFilter) &&
+          (!effectiveDeliveryState || delivery.state === effectiveDeliveryState);
+
+        setDeliveries((prev) => {
+          const exists = prev.some((d) => d.id === delivery.id);
+          if (!matchesFilters) {
+            return exists ? prev.filter((d) => d.id !== delivery.id) : prev;
+          }
+          if (exists) {
+            return prev.map((d) => (d.id === delivery.id ? delivery : d));
+          }
+          return [delivery, ...prev];
+        });
+
+        setSelectedTarget((prev) =>
+          prev?.kind === 'delivery' && prev.item.id === delivery.id
+            ? { kind: 'delivery', item: delivery }
+            : prev,
+        );
+        void apiClient.getStats().then(setStats).catch(() => {});
+      },
+      onAttemptCreated: (deliveryId) => {
+        setLastUpdatedAt(new Date().toISOString());
+        const current = selectedTargetRef.current;
+        if (current?.kind === 'delivery' && current.item.id === deliveryId) {
+          setLiveAttemptTick((tick) => tick + 1);
+        }
+      },
+      onEndpointCircuit: (endpointId, circuit) => {
+        setLastUpdatedAt(new Date().toISOString());
+        const existingEp = endpointsRef.current.find((ep) => ep.id === endpointId);
+        const prevCircuitState = existingEp?.circuit.state;
+        const epLabel = existingEp ? existingEp.url.replace(/^https?:\/\//, '') : endpointId.slice(0, 8);
+        const mirroredStatus: Endpoint['status'] =
+          existingEp?.status === 'disabled'
+            ? 'disabled'
+            : circuit.state === 'open'
+              ? 'paused'
+              : circuit.state === 'half_open'
+                ? 'degraded'
+                : 'active';
+
+        setEndpoints((prev) =>
+          prev.map((ep) =>
+            ep.id === endpointId ? { ...ep, status: mirroredStatus, circuit } : ep,
+          ),
+        );
+        setSelectedTarget((prev) =>
+          prev?.kind === 'endpoint' && prev.item.id === endpointId
+            ? {
+                kind: 'endpoint',
+                item: { ...prev.item, status: mirroredStatus, circuit },
+              }
+            : prev,
+        );
+
+        if (prevCircuitState && prevCircuitState !== 'open' && circuit.state === 'open') {
+          pushToast(
+            'warning',
+            'Circuit breaker opened',
+            `${epLabel} paused after ${circuit.consecutive_failures} consecutive failures.`,
+          );
+        } else if (
+          prevCircuitState &&
+          (prevCircuitState === 'open' || prevCircuitState === 'half_open') &&
+          circuit.state === 'closed'
+        ) {
+          pushToast(
+            'success',
+            'Circuit breaker closed',
+            `${epLabel} recovered and resumed normal deliveries.`,
+          );
+        }
+      },
+      onEventCreated: (event) => {
+        setLastUpdatedAt(new Date().toISOString());
+        const newItem: EventListItem = {
+          ...event,
+          delivery_counts: {
+            pending: 0,
+            delivering: 0,
+            retrying: 0,
+            succeeded: 0,
+            dead: 0,
+            blocked: 0,
+          },
+        };
+        setEvents((prev) => mergeUniqueById([newItem], prev));
+        void apiClient.getStats().then(setStats).catch(() => {});
+      },
+      onResync: () => {
+        void runRefresh(true);
+      },
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [
+    autoRefreshEnabled,
+    effectiveDeliveryState,
+    pushToast,
+    runRefresh,
+    selectedEndpointFilter,
+    selectedEventFilter,
+  ]);
+
+  // Polling fallback when SSE is not connected and work is in flight.
+  useEffect(() => {
+    if (!autoRefreshEnabled || !hasWorkInFlight || sseStatus === 'connected') return;
     const timerId = window.setInterval(() => {
       void runRefresh(true);
     }, IN_FLIGHT_POLL_INTERVAL_MS);
@@ -585,7 +730,7 @@ export function App() {
     return () => {
       window.clearInterval(timerId);
     };
-  }, [autoRefreshEnabled, hasWorkInFlight, runRefresh]);
+  }, [autoRefreshEnabled, hasWorkInFlight, runRefresh, sseStatus]);
 
   const handleLoadMoreDeliveries = async () => {
     if (!deliveriesCursor || loadingMore) return;
@@ -671,6 +816,7 @@ export function App() {
         bulkReplaying={bulkReplaying}
         preparingBulkReplay={preparingBulkReplay}
         autoRefreshEnabled={autoRefreshEnabled}
+        sseStatus={autoRefreshEnabled ? sseStatus : 'closed'}
         hasWorkInFlight={hasWorkInFlight}
         onToggleAutoRefresh={() => setAutoRefreshEnabled((prev) => !prev)}
         lastUpdatedAt={lastUpdatedAt}
@@ -708,6 +854,8 @@ export function App() {
       <RightInspectorPanel
         target={selectedTarget}
         events={events}
+        endpoints={endpoints}
+        liveAttemptTick={liveAttemptTick}
         oneTimeSecret={oneTimeSecret}
         replayingId={replayingId}
         onCloseDrawer={handleCloseDrawer}
@@ -717,6 +865,8 @@ export function App() {
         onReplayDelivery={(id) => void handleReplayDelivery(id)}
         onFilterDeliveriesByEvent={handleFilterDeliveriesByEvent}
         onEndpointCreated={handleEndpointCreated}
+        onEndpointUpdated={handleEndpointUpdated}
+        onNotify={pushToast}
         onEventSent={handleEventSent}
         onEventDeliveriesUpdated={handleEventDeliveriesUpdated}
         onCancelComposer={handleCancelComposer}

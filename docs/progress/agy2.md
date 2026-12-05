@@ -264,3 +264,28 @@
   - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (7/7)
   - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test --offline` -> passed (60/60)
   - Live `./scripts/smoke.sh` + `./scripts/smoke_m2.sh` + headless Firefox `docs/DEMO.md` walkthrough (`VITE_USE_MOCK=false`) -> passed with 0 console errors and 0 unexpected HTTP errors.
+
+---
+
+## Milestone 3: Receiver Signing & Console Additions (AGY-2)
+
+- **Scope**: Implemented Milestone 3 `tools/receiver` signature verification (`signing_secret`, `reject_invalid`, `signature_valid`) and React console updates per `docs/MILESTONE_3.md` (Endpoint circuit breaker controls & secret rotation dialog + Node/Python/Go copy snippets, client-side Web Crypto Verify Playground, SSRF Attack Lab with 10 presets & 422 test button, EventSource live stream with polling fallback & circuit toasts, and `blocked` / `held: circuit open` badges).
+- **Skills used**: `kinetic-editorial-frontend` (Mode 2), `react-patterns`, `vitest-skill`, `rust-pro`, `lint-and-validate`, `verification-before-completion`. (Anti-Skills SHA `518d844842614ce6f033bceb02f78e29712a9b41`.)
+- **Dependencies added (`tools/receiver/Cargo.toml`)**:
+  - `base64@0.23.1`: Decode `whsec_<base64>` signing keys and encode computed HMAC-SHA256 digests in the test receiver.
+  - `hmac@0.13.0`: Verify Standard Webhooks `v1,<sig>` headers against exact request body bytes.
+  - `sha2@0.11.3`: SHA-256 hash primitive for HMAC verification.
+  - `subtle@2.6.1`: Constant-time comparison across space-separated `webhook-signature` signatures.
+- **Files added / updated**:
+  - `tools/receiver/{Cargo.toml,Cargo.lock,src/main.rs}`
+  - `frontend/src/api/{types.ts,receiver.ts,client.ts,mock.ts}`
+  - `frontend/src/utils/{standardWebhooks.ts,standardWebhooks.test.ts}`
+  - `frontend/src/components/{EndpointDetailSection.tsx,VerifyPlaygroundPanel.tsx,AttackLabPanel.tsx,AttackLabPanel.test.tsx,StatusBadge.tsx,StatsBar.tsx,DeliveriesTableView.tsx,DeliveryTimelineWaterfall.tsx,DeliveryTimelineWaterfall.test.tsx,LabPanel.tsx,RightInspectorPanel.tsx,LeftNavPanel.tsx,CenterStreamPanel.tsx}`
+  - `frontend/src/App.tsx`, `README.md`
+- **Key assumptions**:
+  - Client-side Verify Playground uses browser Web Crypto (`crypto.subtle`) so signing secrets entered for verification never leave the browser.
+  - EventSource (`GET /v1/stream`) falls back gracefully to periodic polling on transport errors or when running against the in-memory mock (`VITE_USE_MOCK`).
+- **Verification**:
+  - `tools/receiver`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> 8 passed, 0 failed.
+  - `frontend`: `npm run lint`, `npm run typecheck`, `npm test` (5 test files, 16 tests passed), `npm run build` -> all exited 0.
+

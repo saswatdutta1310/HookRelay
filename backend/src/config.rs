@@ -10,6 +10,49 @@ pub const MAX_ENDPOINT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 8;
 pub const DEFAULT_RETRY_AFTER_CAP_SECS: u64 = 21_600;
 pub const DEFAULT_RETRY_SCHEDULE_SECS: &[u64] = &[10, 60, 300, 1800, 7200, 21600, 43200];
+pub const DEFAULT_SSRF_ALLOWED_PORTS: &[u16] = &[80, 443];
+pub const DEFAULT_ALLOW_PRIVATE_TARGETS: bool = false;
+pub const DEFAULT_SSRF_REQUIRE_HTTPS: bool = false;
+pub const DEFAULT_CB_FAILURE_THRESHOLD: i32 = 5;
+pub const DEFAULT_CB_OPEN_SECS: u64 = 60;
+pub const DEFAULT_CB_MAX_OPEN_SECS: u64 = 900;
+pub const DEFAULT_SSE_MAX_CLIENTS: usize = 100;
+
+/// SSRF egress policy settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsrfConfig {
+    pub allowed_ports: Vec<u16>,
+    pub allow_private_targets: bool,
+    pub require_https: bool,
+}
+
+impl Default for SsrfConfig {
+    fn default() -> Self {
+        Self {
+            allowed_ports: DEFAULT_SSRF_ALLOWED_PORTS.to_vec(),
+            allow_private_targets: DEFAULT_ALLOW_PRIVATE_TARGETS,
+            require_https: DEFAULT_SSRF_REQUIRE_HTTPS,
+        }
+    }
+}
+
+/// Circuit breaker policy settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: i32,
+    pub open_secs: u64,
+    pub max_open_secs: u64,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: DEFAULT_CB_FAILURE_THRESHOLD,
+            open_secs: DEFAULT_CB_OPEN_SECS,
+            max_open_secs: DEFAULT_CB_MAX_OPEN_SECS,
+        }
+    }
+}
 
 /// Runtime configuration loaded from environment variables.
 #[derive(Debug, Clone)]
@@ -24,6 +67,9 @@ pub struct Config {
     pub lease_secs: u64,
     pub retry_schedule_secs: Vec<u64>,
     pub retry_after_cap_secs: u64,
+    pub ssrf: SsrfConfig,
+    pub circuit_breaker: CircuitBreakerConfig,
+    pub sse_max_clients: usize,
 }
 
 impl Config {
@@ -80,6 +126,48 @@ impl Config {
             Err(_) => DEFAULT_RETRY_AFTER_CAP_SECS,
         };
 
+        let allowed_ports = match env::var("SSRF_ALLOWED_PORTS") {
+            Ok(raw) => parse_allowed_ports(&raw)?,
+            Err(_) => DEFAULT_SSRF_ALLOWED_PORTS.to_vec(),
+        };
+
+        let allow_private_targets = match env::var("ALLOW_PRIVATE_TARGETS") {
+            Ok(raw) => parse_bool(&raw, "ALLOW_PRIVATE_TARGETS")?,
+            Err(_) => DEFAULT_ALLOW_PRIVATE_TARGETS,
+        };
+
+        let require_https = match env::var("SSRF_REQUIRE_HTTPS") {
+            Ok(raw) => parse_bool(&raw, "SSRF_REQUIRE_HTTPS")?,
+            Err(_) => DEFAULT_SSRF_REQUIRE_HTTPS,
+        };
+
+        let failure_threshold_u64 = match env::var("CB_FAILURE_THRESHOLD") {
+            Ok(raw) => parse_min_u64(&raw, "CB_FAILURE_THRESHOLD", 1)?,
+            Err(_) => u64::try_from(DEFAULT_CB_FAILURE_THRESHOLD).unwrap_or(5),
+        };
+        let failure_threshold = i32::try_from(failure_threshold_u64)
+            .map_err(|_| "CB_FAILURE_THRESHOLD must fit in a 32-bit signed integer".to_string())?;
+
+        let open_secs = match env::var("CB_OPEN_SECS") {
+            Ok(raw) => parse_min_u64(&raw, "CB_OPEN_SECS", 1)?,
+            Err(_) => DEFAULT_CB_OPEN_SECS,
+        };
+
+        let max_open_secs = match env::var("CB_MAX_OPEN_SECS") {
+            Ok(raw) => parse_min_u64(&raw, "CB_MAX_OPEN_SECS", 1)?,
+            Err(_) => DEFAULT_CB_MAX_OPEN_SECS,
+        };
+        if max_open_secs < open_secs {
+            return Err(format!(
+                "CB_MAX_OPEN_SECS ({max_open_secs}) must be >= CB_OPEN_SECS ({open_secs})"
+            ));
+        }
+
+        let sse_max_clients = match env::var("SSE_MAX_CLIENTS") {
+            Ok(raw) => parse_positive_usize(&raw, "SSE_MAX_CLIENTS")?,
+            Err(_) => DEFAULT_SSE_MAX_CLIENTS,
+        };
+
         Ok(Self {
             database_url,
             bind_addr,
@@ -91,6 +179,17 @@ impl Config {
             lease_secs,
             retry_schedule_secs,
             retry_after_cap_secs,
+            ssrf: SsrfConfig {
+                allowed_ports,
+                allow_private_targets,
+                require_https,
+            },
+            circuit_breaker: CircuitBreakerConfig {
+                failure_threshold,
+                open_secs,
+                max_open_secs,
+            },
+            sse_max_clients,
         })
     }
 }
@@ -158,6 +257,29 @@ pub fn parse_retry_schedule(raw: &str) -> Result<Vec<u64>, String> {
     Ok(values)
 }
 
+pub fn parse_allowed_ports(raw: &str) -> Result<Vec<u16>, String> {
+    let mut ports = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("SSRF_ALLOWED_PORTS must not contain empty entries".to_string());
+        }
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|err| format!("Invalid SSRF_ALLOWED_PORTS entry '{trimmed}': {err}"))?;
+        if port == 0 {
+            return Err("SSRF_ALLOWED_PORTS entries must be >= 1".to_string());
+        }
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    if ports.is_empty() {
+        return Err("SSRF_ALLOWED_PORTS must contain at least one port".to_string());
+    }
+    Ok(ports)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +306,9 @@ mod tests {
         assert!(parse_lease_secs("30").is_err());
         assert_eq!(parse_lease_secs("31"), Ok(31));
         assert_eq!(parse_lease_secs("60"), Ok(60));
+        assert_eq!(parse_allowed_ports("80, 443, 80").unwrap(), vec![80, 443]);
+        assert!(parse_allowed_ports("").is_err());
+        assert!(parse_allowed_ports("0").is_err());
+        assert!(parse_allowed_ports("80,abc").is_err());
     }
 }

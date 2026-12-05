@@ -14,7 +14,10 @@ use tokio::sync::watch;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
+use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
 use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::sse::SseHub;
+use hookrelay::services::ssrf::SsrfGuard;
 use hookrelay::services::worker::{WorkerConfig, run_worker};
 use hookrelay::{AppState, build_app};
 
@@ -127,7 +130,18 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
     tracing::subscriber::set_global_default(subscriber).expect("install global test subscriber");
 
     let db = IsolatedDb::new().await;
-    let state = AppState::new(db.pool.clone()).expect("build AppState");
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    let state = AppState::with_components(
+        db.pool.clone(),
+        "redis://localhost:6379",
+        ssrf,
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .expect("build AppState");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker = tokio::spawn(run_worker(
         db.pool.clone(),

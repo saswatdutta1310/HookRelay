@@ -1,20 +1,34 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
+use futures_util::stream::Stream;
+use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::DEFAULT_MAX_ATTEMPTS;
-use crate::error::{ApiJson, ApiQuery, AppError, parse_uuid};
+use crate::error::{ApiJson, ApiQuery, AppError, ErrorDetail, OptionalApiJson, parse_uuid};
 use crate::models::{
     AttemptResponse, BulkReplayRequest, BulkReplayResponse, CreateEndpointRequest,
     CreateEndpointResponse, CreateEventResponse, DataResponse, DeliveryListQuery, DeliveryResponse,
     EndpointResponse, EventListItemResponse, EventResponse, HealthResponse, ListQuery,
-    PageResponse, StatsResponse,
+    PageResponse, RotateSecretRequest, RotateSecretResponse, SsrfCheckRequest, StatsResponse,
 };
+use crate::services::ssrf::SsrfCheckResponse;
 use crate::services::{endpoints, events};
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamQuery {
+    endpoint_id: Option<String>,
+}
 
 /// Build all HTTP routes for the HookRelay backend.
 pub fn router() -> Router<AppState> {
@@ -22,6 +36,16 @@ pub fn router() -> Router<AppState> {
         .route("/healthz", get(healthz))
         .route("/v1/endpoints", post(create_endpoint).get(list_endpoints))
         .route("/v1/endpoints/{id}", get(get_endpoint))
+        .route(
+            "/v1/endpoints/{id}/rotate-secret",
+            post(rotate_endpoint_secret),
+        )
+        .route(
+            "/v1/endpoints/{id}/circuit/reset",
+            post(reset_endpoint_circuit),
+        )
+        .route("/v1/ssrf/check", post(check_ssrf))
+        .route("/v1/stream", get(stream_events))
         .route("/v1/events", post(create_event).get(list_events))
         .route("/v1/events/{id}", get(get_event))
         .route("/v1/deliveries", get(list_deliveries))
@@ -45,7 +69,7 @@ async fn create_endpoint(
     State(state): State<AppState>,
     ApiJson(payload): ApiJson<CreateEndpointRequest>,
 ) -> Result<(StatusCode, Json<CreateEndpointResponse>), AppError> {
-    let created = endpoints::create_endpoint(&state.db, payload).await?;
+    let created = endpoints::create_endpoint(&state.db, &state.ssrf, payload).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -66,6 +90,86 @@ async fn get_endpoint(
     Ok(Json(endpoint))
 }
 
+async fn rotate_endpoint_secret(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    OptionalApiJson(payload): OptionalApiJson<RotateSecretRequest>,
+) -> Result<Json<RotateSecretResponse>, AppError> {
+    let endpoint_id = parse_uuid(&id, "endpoint")?;
+    let rotated = endpoints::rotate_endpoint_secret(&state.db, endpoint_id, payload).await?;
+    Ok(Json(rotated))
+}
+
+async fn reset_endpoint_circuit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<EndpointResponse>, AppError> {
+    let endpoint_id = parse_uuid(&id, "endpoint")?;
+    let endpoint = endpoints::reset_endpoint_circuit(&state.db, &state.sse, endpoint_id).await?;
+    state.redis.publish_wake().await;
+    Ok(Json(endpoint))
+}
+
+async fn check_ssrf(
+    State(state): State<AppState>,
+    ApiJson(payload): ApiJson<SsrfCheckRequest>,
+) -> Result<Json<SsrfCheckResponse>, AppError> {
+    let raw_url = payload.url.ok_or_else(|| {
+        AppError::validation(
+            "Validation failed",
+            vec![ErrorDetail {
+                field: "url".to_string(),
+                message: "url is required".to_string(),
+            }],
+        )
+    })?;
+    let result = state.ssrf.check_url(&raw_url).await;
+    Ok(Json(result))
+}
+
+async fn stream_events(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    let filter_endpoint_id = match query.endpoint_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
+            AppError::validation(
+                "Validation failed",
+                vec![ErrorDetail {
+                    field: "endpoint_id".to_string(),
+                    message: "endpoint_id must be a valid UUID".to_string(),
+                }],
+            )
+        })?),
+    };
+
+    let guard = state.sse.try_subscribe()?;
+    let stream = futures_util::stream::unfold(guard, move |mut guard| async move {
+        loop {
+            match guard.rx.recv().await {
+                Ok(item) => {
+                    if item.matches_filter(filter_endpoint_id) {
+                        let ev = Event::default().event(item.event_name).data(item.data_json);
+                        return Some((Ok(ev), guard));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    let ev = Event::default().event("resync").data("{}");
+                    return Some((Ok(ev), guard));
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
 async fn create_event(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -79,6 +183,18 @@ async fn create_event(
         resp_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
         StatusCode::OK
     } else {
+        let matched_endpoints: Vec<Uuid> = outcome
+            .response
+            .deliveries
+            .iter()
+            .map(|d| d.endpoint_id)
+            .collect();
+        state
+            .sse
+            .publish_event_created(&outcome.response.event, matched_endpoints);
+        for del in &outcome.response.deliveries {
+            state.sse.publish_delivery_updated(del);
+        }
         if !outcome.response.deliveries.is_empty() {
             state.redis.publish_wake().await;
         }
@@ -137,6 +253,7 @@ async fn replay_delivery(
 ) -> Result<Json<DeliveryResponse>, AppError> {
     let delivery_id = parse_uuid(&id, "delivery")?;
     let delivery = events::replay_delivery(&state.db, delivery_id, DEFAULT_MAX_ATTEMPTS).await?;
+    state.sse.publish_delivery_updated(&delivery);
     state.redis.publish_wake().await;
     Ok(Json(delivery))
 }
