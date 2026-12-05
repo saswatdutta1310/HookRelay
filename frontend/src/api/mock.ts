@@ -1,4 +1,8 @@
 import {
+  decodeWhsecSecret,
+  STANDARD_WEBHOOK_TOLERANCE_SECS,
+} from '../utils/standardWebhooks';
+import {
   ApiHttpError,
   BulkReplayRequestSchema,
   EVENT_TYPE_REGEX,
@@ -27,6 +31,7 @@ import {
   type PaginationParams,
   type ResolvedIpVerdict,
   type RotateSecretResponse,
+  type SseStreamEvent,
   type SsrfCategory,
   type SsrfCheckResponse,
   type StatsResponse,
@@ -61,6 +66,12 @@ export interface MockTimingConfig {
   jitter: boolean;
   /** Default max_attempts assigned on event creation and added on replay. */
   maxAttempts: number;
+  /** Consecutive non-blocked failures before circuit opens (CB_FAILURE_THRESHOLD). */
+  circuitFailureThreshold: number;
+  /** Base open duration in seconds (CB_OPEN_SECS). */
+  circuitOpenSecs: number;
+  /** Maximum doubled open duration in seconds (CB_MAX_OPEN_SECS). */
+  circuitMaxOpenSecs: number;
 }
 
 export interface MockBehaviorConfig {
@@ -70,6 +81,49 @@ export interface MockBehaviorConfig {
   timing: MockTimingConfig;
 }
 
+export interface MockSigningSecretRecord {
+  secret: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
+export interface MockAttemptSigningResult {
+  attemptId: string;
+  deliveryId: string;
+  webhookId: string;
+  webhookTimestamp: string;
+  webhookSignature: string;
+  signatureCount: number;
+  signatureValid: boolean | null;
+}
+
+export interface MockReceiverConfig {
+  failure_rate: number;
+  fail_status: number;
+  latency_ms: number;
+  signing_secret: string | null;
+  reject_invalid: boolean;
+}
+
+export interface MockNamedRecordedRequest {
+  received_at: string;
+  headers: Record<string, string>;
+  body: string;
+  responded_with: number;
+  signature_valid: boolean | null;
+}
+
+interface MockCircuitMeta {
+  openCount: number;
+  probeInFlight: boolean;
+  openTimerId: ReturnType<typeof setTimeout> | null;
+}
+
+interface MockReceiverSlot {
+  config: MockReceiverConfig;
+  received: MockNamedRecordedRequest[];
+}
+
 interface MockState {
   endpoints: Endpoint[];
   events: Event[];
@@ -77,6 +131,10 @@ interface MockState {
   attemptsByDelivery: Map<string, Attempt[]>;
   idempotencyByKey: Map<string, { hash: string; eventId: string }>;
   cycleAttemptsByDelivery: Map<string, number>;
+  secretsByEndpoint: Map<string, MockSigningSecretRecord[]>;
+  signingByAttempt: Map<string, MockAttemptSigningResult>;
+  circuitMetaByEndpoint: Map<string, MockCircuitMeta>;
+  receiversByName: Map<string, MockReceiverSlot>;
   activeTimers: Set<ReturnType<typeof setTimeout>>;
 }
 
@@ -88,6 +146,9 @@ const DEFAULT_TIMING_CONFIG: MockTimingConfig = {
   retryScheduleMs: [1500, 3000, 6000, 12000, 20000, 30000, 45000],
   jitter: true,
   maxAttempts: DEFAULT_MAX_ATTEMPTS,
+  circuitFailureThreshold: 5,
+  circuitOpenSecs: 60,
+  circuitMaxOpenSecs: 900,
 };
 
 function createDefaultBehaviorConfig(): MockBehaviorConfig {
@@ -380,6 +441,13 @@ function simulateDeliveryOutcome(
   }
 
   const lower = url.toLowerCase();
+  if (lower.includes('rebind') || lower.includes('169.254.169.254') || lower.includes('ssrf')) {
+    return defaultFailureOutcome('blocked', {
+      mode: 'fail',
+      responseSnippet:
+        'Blocked resolved IP 169.254.169.254: cloud metadata endpoint (169.254.169.254) is always forbidden',
+    });
+  }
   if (lower.includes('timeout')) {
     return defaultFailureOutcome('timeout');
   }
@@ -904,15 +972,47 @@ function createInitialState(): MockState {
     ],
   ]);
 
-  return {
+  const secretsByEndpoint = new Map<string, MockSigningSecretRecord[]>();
+  for (const ep of endpoints) {
+    secretsByEndpoint.set(ep.id, [
+      {
+        secret: generateSecret(),
+        createdAt: ep.created_at,
+        expiresAt: null,
+      },
+    ]);
+  }
+
+  const circuitMetaByEndpoint = new Map<string, MockCircuitMeta>();
+  for (const ep of endpoints) {
+    circuitMetaByEndpoint.set(ep.id, {
+      openCount: ep.circuit.state === 'open' ? 1 : 0,
+      probeInFlight: false,
+      openTimerId: null,
+    });
+  }
+
+  const state: MockState = {
     endpoints,
     events,
     deliveries,
     attemptsByDelivery,
     idempotencyByKey: new Map(),
     cycleAttemptsByDelivery: new Map(),
+    secretsByEndpoint,
+    signingByAttempt: new Map(),
+    circuitMetaByEndpoint,
+    receiversByName: new Map(),
     activeTimers: new Set(),
   };
+
+  const pausedOpenUntil = endpoints[4]?.circuit.open_until;
+  if (pausedOpenUntil) {
+    const delayMs = Math.max(50, Date.parse(pausedOpenUntil) - Date.now());
+    scheduleCircuitHalfOpenTimer(state, epPausedId, delayMs);
+  }
+
+  return state;
 }
 
 let store: MockState = createInitialState();
@@ -922,6 +1022,12 @@ export function resetMockStore(): void {
     clearTimeout(timer);
   }
   store.activeTimers.clear();
+  for (const meta of store.circuitMetaByEndpoint.values()) {
+    if (meta.openTimerId !== null) {
+      clearTimeout(meta.openTimerId);
+      meta.openTimerId = null;
+    }
+  }
   resetMockBehaviorConfig();
   store = createInitialState();
 }
@@ -965,13 +1071,467 @@ function computeRetryDelayMs(cycleAttemptNo: number): number {
   return lowMs + Math.floor(Math.random() * (boundMs - lowMs + 1));
 }
 
-function trackTimer(activeState: MockState, fn: () => void, delayMs: number): void {
+function trackTimer(activeState: MockState, fn: () => void, delayMs: number): ReturnType<typeof setTimeout> {
   const timer = setTimeout(() => {
     activeState.activeTimers.delete(timer);
     if (store !== activeState) return;
     fn();
   }, Math.max(0, delayMs));
   activeState.activeTimers.add(timer);
+  return timer;
+}
+
+function getOrCreateCircuitMeta(activeState: MockState, endpointId: string): MockCircuitMeta {
+  let meta = activeState.circuitMetaByEndpoint.get(endpointId);
+  if (!meta) {
+    meta = { openCount: 0, probeInFlight: false, openTimerId: null };
+    activeState.circuitMetaByEndpoint.set(endpointId, meta);
+  }
+  return meta;
+}
+
+function clearCircuitOpenTimer(meta: MockCircuitMeta): void {
+  if (meta.openTimerId !== null) {
+    clearTimeout(meta.openTimerId);
+    meta.openTimerId = null;
+  }
+}
+
+function scheduleCircuitHalfOpenTimer(
+  activeState: MockState,
+  endpointId: string,
+  delayMs: number,
+): void {
+  const meta = getOrCreateCircuitMeta(activeState, endpointId);
+  clearCircuitOpenTimer(meta);
+  meta.openTimerId = trackTimer(
+    activeState,
+    () => {
+      meta.openTimerId = null;
+      transitionCircuitToHalfOpen(activeState, endpointId);
+    },
+    delayMs,
+  );
+}
+
+function wakeHeldDeliveriesForEndpoint(
+  activeState: MockState,
+  endpointId: string,
+  singleProbeOnly: boolean,
+): void {
+  const nowMs = Date.now();
+  const held = activeState.deliveries
+    .filter(
+      (d) =>
+        d.endpoint_id === endpointId &&
+        (d.state === 'pending' || d.state === 'retrying'),
+    )
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+
+  const targets = singleProbeOnly ? held.slice(0, 1) : held;
+  for (const delivery of targets) {
+    const dueMs = delivery.next_attempt_at ? Date.parse(delivery.next_attempt_at) : nowMs;
+    const delayMs = Number.isNaN(dueMs) ? 0 : Math.max(0, dueMs - nowMs);
+    scheduleDeliveryCycle(activeState, delivery.id, delayMs);
+  }
+}
+
+function transitionCircuitToHalfOpen(activeState: MockState, endpointId: string): void {
+  const epIdx = activeState.endpoints.findIndex((ep) => ep.id === endpointId);
+  if (epIdx === -1) return;
+  const ep = activeState.endpoints[epIdx];
+  if (ep.circuit.state !== 'open') return;
+
+  const meta = getOrCreateCircuitMeta(activeState, endpointId);
+  clearCircuitOpenTimer(meta);
+  meta.probeInFlight = false;
+
+  const nextCircuit: EndpointCircuit = {
+    state: 'half_open',
+    consecutive_failures: ep.circuit.consecutive_failures,
+    open_until: null,
+  };
+  const updated: Endpoint = {
+    ...ep,
+    status: ep.status === 'disabled' ? 'disabled' : 'degraded',
+    circuit: nextCircuit,
+  };
+  activeState.endpoints[epIdx] = updated;
+  emitMockSse({
+    type: 'endpoint.circuit',
+    endpoint_id: endpointId,
+    circuit: nextCircuit,
+  });
+
+  wakeHeldDeliveriesForEndpoint(activeState, endpointId, true);
+}
+
+function updateCircuitAfterAttempt(
+  activeState: MockState,
+  endpointId: string,
+  errorClass: ErrorClass,
+): void {
+  const epIdx = activeState.endpoints.findIndex((ep) => ep.id === endpointId);
+  if (epIdx === -1) return;
+  const ep = activeState.endpoints[epIdx];
+  const meta = getOrCreateCircuitMeta(activeState, endpointId);
+
+  if (errorClass === 'blocked') {
+    // Blocked attempts never count toward consecutive failures or trip the circuit.
+    if (ep.circuit.state === 'half_open' && meta.probeInFlight) {
+      meta.probeInFlight = false;
+      wakeHeldDeliveriesForEndpoint(activeState, endpointId, true);
+    }
+    return;
+  }
+
+  if (errorClass === 'none') {
+    const hadCircuitActivity =
+      ep.circuit.state !== 'closed' ||
+      ep.circuit.consecutive_failures !== 0 ||
+      ep.circuit.open_until !== null ||
+      meta.openCount !== 0 ||
+      meta.probeInFlight;
+
+    clearCircuitOpenTimer(meta);
+    meta.openCount = 0;
+    meta.probeInFlight = false;
+
+    const nextCircuit: EndpointCircuit = {
+      state: 'closed',
+      consecutive_failures: 0,
+      open_until: null,
+    };
+    const updated: Endpoint = {
+      ...ep,
+      status: ep.status === 'disabled' ? 'disabled' : 'active',
+      circuit: nextCircuit,
+    };
+    activeState.endpoints[epIdx] = updated;
+
+    if (hadCircuitActivity) {
+      emitMockSse({
+        type: 'endpoint.circuit',
+        endpoint_id: endpointId,
+        circuit: nextCircuit,
+      });
+      wakeHeldDeliveriesForEndpoint(activeState, endpointId, false);
+    }
+    return;
+  }
+
+  // Non-blocked failure
+  const threshold = Math.max(1, behaviorConfig.timing.circuitFailureThreshold);
+  const baseOpenSecs = Math.max(0.01, behaviorConfig.timing.circuitOpenSecs);
+  const maxOpenSecs = Math.max(baseOpenSecs, behaviorConfig.timing.circuitMaxOpenSecs);
+
+  if (ep.circuit.state === 'half_open') {
+    meta.probeInFlight = false;
+    meta.openCount = Math.max(1, meta.openCount) + 1;
+    const openSecs = Math.min(maxOpenSecs, baseOpenSecs * 2 ** (meta.openCount - 1));
+    const openDurationMs = Math.max(10, Math.round(openSecs * 1000));
+    const openUntil = new Date(Date.now() + openDurationMs).toISOString();
+    const nextCircuit: EndpointCircuit = {
+      state: 'open',
+      consecutive_failures: ep.circuit.consecutive_failures + 1,
+      open_until: openUntil,
+    };
+    activeState.endpoints[epIdx] = {
+      ...ep,
+      status: ep.status === 'disabled' ? 'disabled' : 'paused',
+      circuit: nextCircuit,
+    };
+    emitMockSse({
+      type: 'endpoint.circuit',
+      endpoint_id: endpointId,
+      circuit: nextCircuit,
+    });
+    scheduleCircuitHalfOpenTimer(activeState, endpointId, openDurationMs);
+    return;
+  }
+
+  const nextFailures = ep.circuit.consecutive_failures + 1;
+  if (nextFailures >= threshold) {
+    meta.openCount = 1;
+    meta.probeInFlight = false;
+    const openSecs = Math.min(maxOpenSecs, baseOpenSecs);
+    const openDurationMs = Math.max(10, Math.round(openSecs * 1000));
+    const openUntil = new Date(Date.now() + openDurationMs).toISOString();
+    const nextCircuit: EndpointCircuit = {
+      state: 'open',
+      consecutive_failures: nextFailures,
+      open_until: openUntil,
+    };
+    activeState.endpoints[epIdx] = {
+      ...ep,
+      status: ep.status === 'disabled' ? 'disabled' : 'paused',
+      circuit: nextCircuit,
+    };
+    emitMockSse({
+      type: 'endpoint.circuit',
+      endpoint_id: endpointId,
+      circuit: nextCircuit,
+    });
+    scheduleCircuitHalfOpenTimer(activeState, endpointId, openDurationMs);
+    return;
+  }
+
+  const nextCircuit: EndpointCircuit = {
+    state: 'closed',
+    consecutive_failures: nextFailures,
+    open_until: null,
+  };
+  activeState.endpoints[epIdx] = {
+    ...ep,
+    circuit: nextCircuit,
+  };
+  emitMockSse({
+    type: 'endpoint.circuit',
+    endpoint_id: endpointId,
+    circuit: nextCircuit,
+  });
+}
+
+function getActiveSecretsForEndpoint(
+  activeState: MockState,
+  endpointId: string,
+  nowMs = Date.now(),
+): MockSigningSecretRecord[] {
+  const list = activeState.secretsByEndpoint.get(endpointId) ?? [];
+  return list.filter((rec) => rec.expiresAt === null || Date.parse(rec.expiresAt) > nowMs);
+}
+
+function extractMockReceiverName(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const match = /^\/r\/([a-zA-Z0-9._-]{1,64})\/?$/.exec(parsed.pathname);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function getOrCreateMockReceiverSlot(activeState: MockState, name: string): MockReceiverSlot {
+  let slot = activeState.receiversByName.get(name);
+  if (!slot) {
+    slot = {
+      config: {
+        failure_rate: 0,
+        fail_status: 500,
+        latency_ms: 0,
+        signing_secret: null,
+        reject_invalid: false,
+      },
+      received: [],
+    };
+    activeState.receiversByName.set(name, slot);
+  }
+  return slot;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Bytes(data: Uint8Array): Uint8Array {
+  const bitLen = data.length * 8;
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
+function hmacSha256Bytes(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const k = key.length > blockSize ? sha256Bytes(key) : key;
+  const oPad = new Uint8Array(blockSize + 32);
+  const iPad = new Uint8Array(blockSize + message.length);
+  oPad.fill(0x5c, 0, blockSize);
+  iPad.fill(0x36, 0, blockSize);
+  for (let i = 0; i < k.length; i += 1) {
+    oPad[i] ^= k[i];
+    iPad[i] ^= k[i];
+  }
+  iPad.set(message, blockSize);
+  oPad.set(sha256Bytes(iPad), blockSize);
+  return sha256Bytes(oPad);
+}
+
+function signStandardWebhookSync(
+  secret: string,
+  webhookId: string,
+  webhookTimestamp: string,
+  rawBody: string,
+): string {
+  const keyBytes = decodeWhsecSecret(secret);
+  if (!keyBytes) {
+    throw new Error('Invalid whsec_ secret');
+  }
+  const msgBytes = new TextEncoder().encode(`${webhookId}.${webhookTimestamp}.${rawBody}`);
+  const mac = hmacSha256Bytes(keyBytes, msgBytes);
+  let bin = '';
+  for (const b of mac) bin += String.fromCharCode(b);
+  return `v1,${btoa(bin)}`;
+}
+
+function verifyStandardWebhookSync(
+  secret: string,
+  webhookId: string,
+  webhookTimestamp: string,
+  webhookSignature: string,
+  rawBody: string,
+  nowUnixSecs = Math.floor(Date.now() / 1000),
+): boolean {
+  const keyBytes = decodeWhsecSecret(secret);
+  if (!keyBytes) return false;
+  const tsTrimmed = webhookTimestamp.trim();
+  if (!/^-?\d+$/.test(tsTrimmed)) return false;
+  const ts = Number.parseInt(tsTrimmed, 10);
+  if (Math.abs(nowUnixSecs - ts) > STANDARD_WEBHOOK_TOLERANCE_SECS) return false;
+
+  const expected = signStandardWebhookSync(
+    secret,
+    webhookId.trim(),
+    tsTrimmed,
+    rawBody,
+  );
+  const expectedB64 = expected.slice(3);
+  const tokens = webhookSignature.trim().split(/\s+/).filter(Boolean);
+  for (const token of tokens) {
+    const commaIdx = token.indexOf(',');
+    if (commaIdx <= 0 || commaIdx === token.length - 1) return false;
+    const version = token.slice(0, commaIdx);
+    const sigB64 = token.slice(commaIdx + 1);
+    if (version !== 'v1') continue;
+    if (sigB64.length === expectedB64.length) {
+      let diff = 0;
+      for (let i = 0; i < sigB64.length; i += 1) {
+        diff |= sigB64.charCodeAt(i) ^ expectedB64.charCodeAt(i);
+      }
+      if (diff === 0) return true;
+    }
+  }
+  return false;
+}
+
+function computeMockSignatureHeader(
+  activeState: MockState,
+  endpointId: string,
+  webhookId: string,
+  webhookTimestamp: string,
+  rawBody: string,
+): { header: string; signatureCount: number } {
+  const activeSecrets = getActiveSecretsForEndpoint(activeState, endpointId);
+  const secretsToUse =
+    activeSecrets.length > 0 ? activeSecrets.map((s) => s.secret) : [generateSecret()];
+  const sigs = secretsToUse.map((secret) =>
+    signStandardWebhookSync(secret, webhookId, webhookTimestamp, rawBody),
+  );
+  return {
+    header: sigs.join(' '),
+    signatureCount: sigs.length,
+  };
+}
+
+export function getMockEndpointSecretsMeta(
+  endpointId: string,
+): Array<{ createdAt: string; expiresAt: string | null; active: boolean }> {
+  const nowMs = Date.now();
+  const list = store.secretsByEndpoint.get(endpointId) ?? [];
+  return list.map((rec) => ({
+    createdAt: rec.createdAt,
+    expiresAt: rec.expiresAt,
+    active: rec.expiresAt === null || Date.parse(rec.expiresAt) > nowMs,
+  }));
+}
+
+export function getMockAttemptSigningResult(attemptId: string): MockAttemptSigningResult | null {
+  return store.signingByAttempt.get(attemptId) ?? null;
 }
 
 function executeMockAttempt(activeState: MockState, deliveryId: string): void {
@@ -984,17 +1544,118 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
   activeState.cycleAttemptsByDelivery.set(deliveryId, cycleAttemptNo);
 
   const rule = resolveRuleForDelivery(delivery);
-  const outcome = simulateDeliveryOutcome(delivery.endpoint_url, rule, cycleAttemptNo);
+  let outcome = simulateDeliveryOutcome(delivery.endpoint_url, rule, cycleAttemptNo);
   const now = new Date().toISOString();
   const attemptNo = delivery.attempt_count + 1;
+  const attemptId = makeUuid();
+
+  let signatureValid: boolean | null = null;
+  if (outcome.errorClass !== 'blocked') {
+    const event = activeState.events.find((ev) => ev.id === delivery.event_id);
+    const rawBody = JSON.stringify(
+      event
+        ? { id: event.id, type: event.type, data: event.data, created_at: event.created_at }
+        : { delivery_id: delivery.id },
+    );
+    const webhookId = delivery.id;
+    const webhookTimestamp = Math.floor(Date.now() / 1000).toString();
+    const { header: webhookSignature, signatureCount } = computeMockSignatureHeader(
+      activeState,
+      delivery.endpoint_id,
+      webhookId,
+      webhookTimestamp,
+      rawBody,
+    );
+
+    const receiverName = extractMockReceiverName(delivery.endpoint_url);
+    if (receiverName) {
+      const slot = getOrCreateMockReceiverSlot(activeState, receiverName);
+      if (slot.config.signing_secret) {
+        signatureValid = verifyStandardWebhookSync(
+          slot.config.signing_secret,
+          webhookId,
+          webhookTimestamp,
+          webhookSignature,
+          rawBody,
+        );
+      }
+
+      if (rule.mode === 'auto') {
+        if (signatureValid === false && slot.config.reject_invalid) {
+          outcome = defaultFailureOutcome('http_4xx', {
+            mode: 'fail',
+            httpStatus: 401,
+            responseSnippet: '{"error":"invalid webhook signature"}',
+          });
+        } else {
+          const shouldFail =
+            slot.config.failure_rate > 0 &&
+            (slot.config.failure_rate >= 1 || Math.random() < slot.config.failure_rate);
+          if (shouldFail) {
+            const failClass: Exclude<ErrorClass, 'none'> =
+              slot.config.fail_status >= 400 && slot.config.fail_status < 500
+                ? 'http_4xx'
+                : 'http_5xx';
+            outcome = defaultFailureOutcome(failClass, {
+              mode: 'fail',
+              httpStatus: slot.config.fail_status,
+              durationMs: slot.config.latency_ms + 18,
+              responseSnippet: JSON.stringify({ status: slot.config.fail_status }),
+            });
+          } else {
+            outcome = {
+              errorClass: 'none',
+              errorDetail: null,
+              httpStatus: 200,
+              durationMs: slot.config.latency_ms + 18,
+              snippet: JSON.stringify({ status: 'ok', receiver: receiverName, signature_valid: signatureValid }),
+            };
+          }
+        }
+      }
+
+      slot.received.unshift({
+        received_at: now,
+        headers: {
+          'content-type': 'application/json',
+          'hookrelay-attempt': String(attemptNo),
+          'webhook-id': webhookId,
+          'webhook-timestamp': webhookTimestamp,
+          'webhook-signature': webhookSignature,
+        },
+        body: rawBody,
+        responded_with: outcome.httpStatus ?? 500,
+        signature_valid: signatureValid,
+      });
+      if (slot.received.length > 50) {
+        slot.received.length = 50;
+      }
+    } else {
+      signatureValid = true;
+    }
+
+    activeState.signingByAttempt.set(attemptId, {
+      attemptId,
+      deliveryId,
+      webhookId,
+      webhookTimestamp,
+      webhookSignature,
+      signatureCount,
+      signatureValid,
+    });
+  }
+
   const succeeded = outcome.errorClass === 'none';
+  const blocked = outcome.errorClass === 'blocked';
 
   let nextState: DeliveryState;
   let nextAttemptAt: string | null = null;
   let nextRetryAt: string | null = null;
   let retryDelayMs: number | null = null;
 
-  if (succeeded) {
+  if (blocked) {
+    nextState = 'blocked';
+  } else if (succeeded) {
     nextState = 'succeeded';
   } else if (attemptNo >= delivery.max_attempts) {
     nextState = 'dead';
@@ -1007,7 +1668,7 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
   }
 
   const attempt: Attempt = {
-    id: makeUuid(),
+    id: attemptId,
     delivery_id: deliveryId,
     attempt_no: attemptNo,
     started_at: now,
@@ -1022,8 +1683,10 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
   const existing = activeState.attemptsByDelivery.get(deliveryId) ?? [];
   activeState.attemptsByDelivery.set(deliveryId, [...existing, attempt]);
 
+  const latestIdx = activeState.deliveries.findIndex((d) => d.id === deliveryId);
+  if (latestIdx === -1) return;
   const updatedDelivery: Delivery = {
-    ...delivery,
+    ...activeState.deliveries[latestIdx],
     state: nextState,
     attempt_count: attemptNo,
     next_attempt_at: nextAttemptAt,
@@ -1032,10 +1695,12 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
     last_duration_ms: outcome.durationMs,
     updated_at: now,
   };
-  activeState.deliveries[idx] = updatedDelivery;
+  activeState.deliveries[latestIdx] = updatedDelivery;
 
   emitMockSse({ type: 'attempt.created', delivery_id: deliveryId, attempt });
   emitMockSse({ type: 'delivery.updated', delivery: updatedDelivery });
+
+  updateCircuitAfterAttempt(activeState, updatedDelivery.endpoint_id, outcome.errorClass);
 
   if (nextState === 'retrying' && retryDelayMs !== null) {
     scheduleDeliveryCycle(activeState, deliveryId, retryDelayMs);
@@ -1049,8 +1714,26 @@ function claimMockDelivery(activeState: MockState, deliveryId: string): void {
   if (delivery.state !== 'pending' && delivery.state !== 'retrying') return;
 
   const endpoint = activeState.endpoints.find((ep) => ep.id === delivery.endpoint_id);
-  if (endpoint && endpoint.circuit.state === 'open') {
-    return;
+  if (endpoint) {
+    if (endpoint.status === 'disabled') {
+      return;
+    }
+    if (endpoint.circuit.state === 'open') {
+      const openUntilMs = endpoint.circuit.open_until
+        ? Date.parse(endpoint.circuit.open_until)
+        : Number.POSITIVE_INFINITY;
+      if (Date.now() >= openUntilMs) {
+        transitionCircuitToHalfOpen(activeState, endpoint.id);
+      }
+      return;
+    }
+    if (endpoint.circuit.state === 'half_open') {
+      const meta = getOrCreateCircuitMeta(activeState, endpoint.id);
+      if (meta.probeInFlight) {
+        return;
+      }
+      meta.probeInFlight = true;
+    }
   }
 
   const now = new Date().toISOString();
@@ -1096,12 +1779,11 @@ function countByState(deliveries: Delivery[]): DeliveryCounts {
   return counts;
 }
 
-export type MockSseEvent =
-  | { type: 'delivery.updated'; delivery: Delivery }
-  | { type: 'attempt.created'; delivery_id: string; attempt: Attempt }
-  | { type: 'endpoint.circuit'; endpoint_id: string; circuit: EndpointCircuit }
-  | { type: 'event.created'; event: Event }
-  | { type: 'resync' };
+export type MockSseEvent = SseStreamEvent;
+
+export interface MockEventSourceListener {
+  (event: MessageEvent<string>): void;
+}
 
 const mockSseListeners = new Set<(ev: MockSseEvent) => void>();
 
@@ -1111,7 +1793,200 @@ function emitMockSse(ev: MockSseEvent): void {
   }
 }
 
+export function emitMockSseResync(): void {
+  emitMockSse({ type: 'resync' });
+}
+
+/**
+ * EventSource-compatible mock emitter backed by the in-memory mock stream.
+ * Supports `readyState`, `onopen`, `onerror`, `addEventListener`, `removeEventListener`,
+ * `close()`, and optional `?endpoint_id=` filtering.
+ */
+export class MockEventSource {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSED = 2;
+
+  readonly url: string;
+  readonly withCredentials = false;
+  readyState: number = MockEventSource.CONNECTING;
+
+  onopen: ((event: globalThis.Event) => void) | null = null;
+  onerror: ((event: globalThis.Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+
+  private readonly endpointIdFilter: string | null;
+  private readonly listeners = new Map<string, Set<MockEventSourceListener>>();
+  private readonly pendingEvents: MockSseEvent[] = [];
+  private unsubscribeInternal: (() => void) | null = null;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    this.endpointIdFilter = MockEventSource.extractEndpointId(url);
+
+    const emitEvent = (ev: MockSseEvent) => {
+      if (!this.matchesFilter(ev)) return;
+      const payload =
+        ev.type === 'delivery.updated'
+          ? { delivery: ev.delivery }
+          : ev.type === 'attempt.created'
+            ? { delivery_id: ev.delivery_id, attempt: ev.attempt }
+            : ev.type === 'endpoint.circuit'
+              ? { endpoint_id: ev.endpoint_id, circuit: ev.circuit }
+              : ev.type === 'event.created'
+                ? { event: ev.event }
+                : {};
+      this.dispatchNamedEvent(ev.type, JSON.stringify(payload));
+    };
+
+    const forward = (ev: MockSseEvent) => {
+      if (this.readyState === MockEventSource.CLOSED) return;
+      if (this.readyState === MockEventSource.CONNECTING) {
+        this.pendingEvents.push(ev);
+        return;
+      }
+      emitEvent(ev);
+    };
+
+    mockSseListeners.add(forward);
+    this.unsubscribeInternal = () => {
+      mockSseListeners.delete(forward);
+    };
+
+    this.openTimer = setTimeout(() => {
+      this.openTimer = null;
+      if (this.readyState === MockEventSource.CLOSED) return;
+      this.readyState = MockEventSource.OPEN;
+      const openEv = new globalThis.Event('open');
+      this.onopen?.(openEv);
+      const openListeners = this.listeners.get('open');
+      if (openListeners) {
+        for (const fn of openListeners) {
+          fn(openEv as unknown as MessageEvent<string>);
+        }
+      }
+      while (this.pendingEvents.length > 0 && this.readyState === MockEventSource.OPEN) {
+        const queued = this.pendingEvents.shift();
+        if (queued) emitEvent(queued);
+      }
+    }, 0);
+  }
+
+  private static extractEndpointId(url: string): string | null {
+    const qIdx = url.indexOf('?');
+    if (qIdx === -1) return null;
+    const params = new URLSearchParams(url.slice(qIdx + 1));
+    const val = params.get('endpoint_id')?.trim();
+    return val ? val : null;
+  }
+
+  private matchesFilter(ev: MockSseEvent): boolean {
+    if (!this.endpointIdFilter) return true;
+    if (ev.type === 'delivery.updated') {
+      return ev.delivery.endpoint_id === this.endpointIdFilter;
+    }
+    if (ev.type === 'endpoint.circuit') {
+      return ev.endpoint_id === this.endpointIdFilter;
+    }
+    return true;
+  }
+
+  private dispatchNamedEvent(eventName: string, data: string): void {
+    const msg = new MessageEvent<string>(eventName, { data, origin: 'mock://hookrelay' });
+    const set = this.listeners.get(eventName);
+    if (set) {
+      for (const listener of [...set]) {
+        listener(msg);
+      }
+    }
+    if (eventName === 'message' && this.onmessage) {
+      this.onmessage(msg);
+    }
+  }
+
+  addEventListener(type: string, listener: MockEventSourceListener): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: MockEventSourceListener): void {
+    const set = this.listeners.get(type);
+    if (!set) return;
+    set.delete(listener);
+  }
+
+  close(): void {
+    if (this.readyState === MockEventSource.CLOSED) return;
+    this.readyState = MockEventSource.CLOSED;
+    if (this.openTimer !== null) {
+      clearTimeout(this.openTimer);
+      this.openTimer = null;
+    }
+    this.unsubscribeInternal?.();
+    this.unsubscribeInternal = null;
+    this.listeners.clear();
+  }
+}
+
+export function createMockEventSource(endpointId?: string): MockEventSource {
+  const query = endpointId ? `?endpoint_id=${encodeURIComponent(endpointId)}` : '';
+  return new MockEventSource(`/v1/stream${query}`);
+}
+
+let mockAllowPrivateTargets = false;
+
+export function setMockAllowPrivateTargets(allowed: boolean): void {
+  mockAllowPrivateTargets = allowed;
+}
+
+function parseIpv4Part(part: string): number | null {
+  if (!part) return null;
+  if (/^0x[0-9a-f]+$/i.test(part)) {
+    const val = Number.parseInt(part.slice(2), 16);
+    return Number.isFinite(val) ? val : null;
+  }
+  if (/^0[0-7]+$/.test(part)) {
+    const val = Number.parseInt(part, 8);
+    return Number.isFinite(val) ? val : null;
+  }
+  if (/^(0|[1-9]\d*)$/.test(part)) {
+    const val = Number.parseInt(part, 10);
+    return Number.isFinite(val) ? val : null;
+  }
+  return null;
+}
+
+function normalizeAlternateIpv4(host: string): string | null {
+  const parts = host.split('.');
+  if (parts.length === 1) {
+    const n = parseIpv4Part(parts[0]);
+    if (n === null || n < 0 || n > 0xffffffff) return null;
+    return [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ].join('.');
+  }
+  if (parts.length === 4) {
+    const nums = parts.map(parseIpv4Part);
+    if (nums.some((n) => n === null || n < 0 || n > 255)) return null;
+    return nums.join('.');
+  }
+  return null;
+}
+
 function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
+  const allowPrivate = mockAllowPrivateTargets;
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -1119,7 +1994,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: null,
       resolved: [],
       reason: 'URL must be a valid http or https URL',
@@ -1131,7 +2006,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: parsed.hostname || null,
       resolved: [],
       reason: 'URL must not contain embedded credentials (user:pass@)',
@@ -1143,7 +2018,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: parsed.hostname || null,
       resolved: [],
       reason: 'URL scheme must be http or https',
@@ -1152,11 +2027,11 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
   }
 
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
-  if (port !== 80 && port !== 443) {
+  if (!allowPrivate && port !== 80 && port !== 443) {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: parsed.hostname,
       resolved: [],
       reason: `Port ${port} is not in SSRF_ALLOWED_PORTS (80, 443)`,
@@ -1167,58 +2042,185 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
   const host = parsed.hostname.toLowerCase();
   const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 
-  const classifyIpv4Str = (ip: string): { ip: string; allowed: boolean; category: SsrfCategory; reason?: string } | null => {
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return null;
-    }
-    const [a, b] = parts;
-    if (a === 169 && b === 254 && parts[2] === 169 && parts[3] === 254) {
-      return { ip, allowed: false, category: 'cloud_metadata', reason: `Blocked ${ip}: cloud metadata endpoint (169.254.169.254) is always forbidden` };
+  const classifyIpv4Str = (
+    ip: string,
+  ): { ip: string; allowed: boolean; category: SsrfCategory; reason?: string } | null => {
+    const normalized = normalizeAlternateIpv4(ip);
+    if (!normalized) return null;
+    const parts = normalized.split('.').map(Number);
+    const [a, b, c, d] = parts;
+    if (a === 169 && b === 254 && c === 169 && d === 254) {
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'cloud_metadata',
+        reason: `Blocked ${normalized}: cloud metadata endpoint (169.254.169.254) is always forbidden`,
+      };
     }
     if (a === 169 && b === 254) {
-      return { ip, allowed: false, category: 'link_local', reason: `Blocked ${ip}: link-local address (169.254.0.0/16)` };
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'link_local',
+        reason: `Blocked ${normalized}: link-local address (169.254.0.0/16) is always forbidden`,
+      };
     }
     if (a === 127) {
-      return { ip, allowed: false, category: 'loopback', reason: `Blocked ${ip}: loopback address (127.0.0.0/8)` };
+      return {
+        ip: normalized,
+        allowed: allowPrivate,
+        category: 'loopback',
+        reason: allowPrivate
+          ? undefined
+          : `Blocked ${normalized}: loopback address (127.0.0.0/8)`,
+      };
     }
     if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
-      return { ip, allowed: false, category: 'private', reason: `Blocked ${ip}: private RFC1918 address` };
+      return {
+        ip: normalized,
+        allowed: allowPrivate,
+        category: 'private',
+        reason: allowPrivate ? undefined : `Blocked ${normalized}: private RFC1918 address`,
+      };
     }
     if (a === 100 && b >= 64 && b <= 127) {
-      return { ip, allowed: false, category: 'cgnat', reason: `Blocked ${ip}: CGNAT address space (100.64.0.0/10)` };
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'cgnat',
+        reason: `Blocked ${normalized}: CGNAT address space (100.64.0.0/10)`,
+      };
     }
     if (a === 0) {
-      return { ip, allowed: false, category: 'unspecified', reason: `Blocked ${ip}: unspecified address (0.0.0.0/8)` };
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'unspecified',
+        reason: `Blocked ${normalized}: unspecified address (0.0.0.0/8)`,
+      };
     }
     if (a >= 224 && a <= 239) {
-      return { ip, allowed: false, category: 'multicast', reason: `Blocked ${ip}: multicast address` };
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'multicast',
+        reason: `Blocked ${normalized}: multicast address (224.0.0.0/4)`,
+      };
     }
-    if (a >= 240) {
-      return { ip, allowed: false, category: 'reserved', reason: `Blocked ${ip}: reserved address` };
+    if ((a === 192 && b === 0 && c === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 240) {
+      return {
+        ip: normalized,
+        allowed: false,
+        category: 'reserved',
+        reason: `Blocked ${normalized}: reserved address`,
+      };
     }
-    return { ip, allowed: true, category: 'public' };
+    return { ip: normalized, allowed: true, category: 'public' };
   };
 
-  if (bareHost === '::1') {
-    const verdict: ResolvedIpVerdict = { ip: '::1', allowed: false, category: 'loopback' };
+  if (bareHost === '::' || bareHost === '0:0:0:0:0:0:0:0') {
+    const verdict: ResolvedIpVerdict = { ip: '::', allowed: false, category: 'unspecified' };
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: parsed.hostname,
       resolved: [verdict],
-      reason: 'Blocked IPv6 literal ::1: loopback address',
-      category: 'loopback',
+      reason: 'Blocked IPv6 literal ::: unspecified address (::/128)',
+      category: 'unspecified',
     };
   }
 
-  if (bareHost.startsWith('::ffff:') || bareHost.startsWith('0:0:0:0:0:ffff:')) {
-    const verdict: ResolvedIpVerdict = { ip: bareHost, allowed: false, category: 'ipv6_embedded_v4' };
+  if (bareHost === '::1') {
+    const verdict: ResolvedIpVerdict = { ip: '::1', allowed: allowPrivate, category: 'loopback' };
+    return {
+      url: rawUrl,
+      allowed: allowPrivate,
+      allow_private_targets: allowPrivate,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: allowPrivate ? null : 'Blocked IPv6 literal ::1: loopback address',
+      category: allowPrivate ? null : 'loopback',
+    };
+  }
+
+  if (bareHost === 'fd00:ec2::254') {
+    const verdict: ResolvedIpVerdict = {
+      ip: bareHost,
+      allowed: false,
+      category: 'cloud_metadata',
+    };
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: 'Blocked IPv6 literal fd00:ec2::254: cloud metadata endpoint is always forbidden',
+      category: 'cloud_metadata',
+    };
+  }
+
+  if (/^fe[89ab][0-9a-f]?:/i.test(bareHost)) {
+    const verdict: ResolvedIpVerdict = { ip: bareHost, allowed: false, category: 'link_local' };
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: allowPrivate,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: `Blocked IPv6 literal ${bareHost}: link-local address (fe80::/10) is always forbidden`,
+      category: 'link_local',
+    };
+  }
+
+  if (/^f[cd][0-9a-f]{2}:/i.test(bareHost)) {
+    const verdict: ResolvedIpVerdict = {
+      ip: bareHost,
+      allowed: allowPrivate,
+      category: 'ipv6_ula',
+    };
+    return {
+      url: rawUrl,
+      allowed: allowPrivate,
+      allow_private_targets: allowPrivate,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: allowPrivate ? null : `Blocked IPv6 literal ${bareHost}: IPv6 ULA (fc00::/7)`,
+      category: allowPrivate ? null : 'ipv6_ula',
+    };
+  }
+
+  if (/^ff[0-9a-f]{2}:/i.test(bareHost)) {
+    const verdict: ResolvedIpVerdict = { ip: bareHost, allowed: false, category: 'multicast' };
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: allowPrivate,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: `Blocked IPv6 literal ${bareHost}: multicast address (ff00::/8)`,
+      category: 'multicast',
+    };
+  }
+
+  if (
+    bareHost.startsWith('::ffff:') ||
+    bareHost.startsWith('0:0:0:0:0:ffff:') ||
+    bareHost.startsWith('64:ff9b:') ||
+    bareHost.startsWith('2002:') ||
+    bareHost === '2001::' ||
+    bareHost.startsWith('2001:0:')
+  ) {
+    const verdict: ResolvedIpVerdict = {
+      ip: bareHost,
+      allowed: false,
+      category: 'ipv6_embedded_v4',
+    };
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: allowPrivate,
       host: parsed.hostname,
       resolved: [verdict],
       reason: `Blocked IPv6 literal ${bareHost}: IPv6 address embedding IPv4 is forbidden`,
@@ -1226,15 +2228,27 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     };
   }
 
-  if (bareHost === 'localhost' || bareHost.endsWith('.localhost')) {
+  if (bareHost === 'metadata.google.internal') {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: bareHost,
-      resolved: [{ ip: '127.0.0.1', allowed: false, category: 'loopback' }],
-      reason: 'Blocked resolved IP 127.0.0.1: loopback address (127.0.0.0/8)',
-      category: 'loopback',
+      resolved: [{ ip: '169.254.169.254', allowed: false, category: 'cloud_metadata' }],
+      reason: 'Blocked resolved IP 169.254.169.254: cloud metadata endpoint (169.254.169.254) is always forbidden',
+      category: 'cloud_metadata',
+    };
+  }
+
+  if (bareHost === 'localhost' || bareHost.endsWith('.localhost')) {
+    return {
+      url: rawUrl,
+      allowed: allowPrivate,
+      allow_private_targets: allowPrivate,
+      host: bareHost,
+      resolved: [{ ip: '127.0.0.1', allowed: allowPrivate, category: 'loopback' }],
+      reason: allowPrivate ? null : 'Blocked resolved IP 127.0.0.1: loopback address (127.0.0.0/8)',
+      category: allowPrivate ? null : 'loopback',
     };
   }
 
@@ -1243,7 +2257,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     return {
       url: rawUrl,
       allowed: ipv4.allowed,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: bareHost,
       resolved: [{ ip: ipv4.ip, allowed: ipv4.allowed, category: ipv4.category }],
       reason: ipv4.reason ?? null,
@@ -1255,7 +2269,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
     return {
       url: rawUrl,
       allowed: false,
-      allow_private_targets: false,
+      allow_private_targets: allowPrivate,
       host: bareHost,
       resolved: [],
       reason: 'Hostname could not be resolved',
@@ -1266,7 +2280,7 @@ function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
   return {
     url: rawUrl,
     allowed: true,
-    allow_private_targets: false,
+    allow_private_targets: allowPrivate,
     host: bareHost,
     resolved: [{ ip: '93.184.216.34', allowed: true, category: 'public' }],
     reason: null,
@@ -1300,6 +2314,7 @@ export const mockApi = {
       ]);
     }
     const createdAt = new Date().toISOString();
+    const secret = generateSecret();
     const endpoint: Endpoint = {
       id: makeUuid(),
       url: input.url.trim(),
@@ -1311,9 +2326,17 @@ export const mockApi = {
       circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
     };
     store.endpoints = [endpoint, ...store.endpoints];
+    store.secretsByEndpoint.set(endpoint.id, [
+      { secret, createdAt, expiresAt: null },
+    ]);
+    store.circuitMetaByEndpoint.set(endpoint.id, {
+      openCount: 0,
+      probeInFlight: false,
+      openTimerId: null,
+    });
     return {
       ...endpoint,
-      secret: generateSecret(),
+      secret,
     };
   },
 
@@ -1330,7 +2353,25 @@ export const mockApi = {
     if (!found) {
       throw new ApiHttpError(404, 'not_found', `Endpoint ${endpointId} not found.`);
     }
-    return { secret: generateSecret() };
+
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expireIso = new Date(nowMs + overlapSecs * 1000).toISOString();
+    const existing = store.secretsByEndpoint.get(endpointId) ?? [];
+    const updatedSecrets = existing.map((rec) => {
+      const stillActive = rec.expiresAt === null || Date.parse(rec.expiresAt) > nowMs;
+      if (!stillActive) return rec;
+      const nextExpiry =
+        rec.expiresAt === null || Date.parse(rec.expiresAt) > nowMs + overlapSecs * 1000
+          ? expireIso
+          : rec.expiresAt;
+      return { ...rec, expiresAt: nextExpiry };
+    });
+
+    const newSecret = generateSecret();
+    updatedSecrets.push({ secret: newSecret, createdAt, expiresAt: null });
+    store.secretsByEndpoint.set(endpointId, updatedSecrets);
+    return { secret: newSecret };
   },
 
   async resetEndpointCircuit(endpointId: string): Promise<Endpoint> {
@@ -1338,6 +2379,11 @@ export const mockApi = {
     if (idx === -1) {
       throw new ApiHttpError(404, 'not_found', `Endpoint ${endpointId} not found.`);
     }
+    const meta = getOrCreateCircuitMeta(store, endpointId);
+    clearCircuitOpenTimer(meta);
+    meta.openCount = 0;
+    meta.probeInFlight = false;
+
     const ep = store.endpoints[idx];
     const updated: Endpoint = {
       ...ep,
@@ -1350,6 +2396,7 @@ export const mockApi = {
       endpoint_id: updated.id,
       circuit: updated.circuit,
     });
+    wakeHeldDeliveriesForEndpoint(store, endpointId, false);
     return updated;
   },
 
@@ -1440,7 +2487,7 @@ export const mockApi = {
 
     const matchingEndpoints = activeState.endpoints.filter(
       (ep) =>
-        ep.status === 'active' &&
+        ep.status !== 'disabled' &&
         (ep.event_types.length === 0 || ep.event_types.includes(event.type)),
     );
 
@@ -1470,6 +2517,11 @@ export const mockApi = {
     activeState.deliveries = [...newDeliveries, ...activeState.deliveries];
     if (idemKey !== undefined) {
       activeState.idempotencyByKey.set(idemKey, { hash: bodyHash, eventId: event.id });
+    }
+
+    emitMockSse({ type: 'event.created', event });
+    for (const del of newDeliveries) {
+      emitMockSse({ type: 'delivery.updated', delivery: del });
     }
 
     return {
@@ -1605,5 +2657,137 @@ export const mockApi = {
       deliveries: counts,
       oldest_pending_age_secs,
     };
+  },
+};
+
+function validateMockWhsec(secret: string): string | null {
+  const trimmed = secret.trim();
+  if (!trimmed.startsWith('whsec_')) {
+    return "signing_secret must start with 'whsec_'";
+  }
+  const encoded = trimmed.slice('whsec_'.length);
+  if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+    return "signing_secret must contain valid base64 after 'whsec_'";
+  }
+  try {
+    const bin = atob(encoded);
+    if (bin.length === 0) return 'signing_secret decoded key must not be empty';
+  } catch {
+    return "signing_secret must contain valid base64 after 'whsec_'";
+  }
+  return null;
+}
+
+export const mockReceiverApi = {
+  async getConfig(name: string): Promise<MockReceiverConfig> {
+    const slot = getOrCreateMockReceiverSlot(store, name.trim());
+    return { ...slot.config };
+  },
+
+  async updateConfig(
+    name: string,
+    config: Partial<MockReceiverConfig>,
+  ): Promise<MockReceiverConfig> {
+    const slot = getOrCreateMockReceiverSlot(store, name.trim());
+    const next: MockReceiverConfig = {
+      failure_rate: config.failure_rate ?? slot.config.failure_rate,
+      fail_status: config.fail_status ?? slot.config.fail_status,
+      latency_ms: config.latency_ms ?? slot.config.latency_ms,
+      signing_secret:
+        config.signing_secret !== undefined
+          ? config.signing_secret
+            ? config.signing_secret.trim()
+            : null
+          : slot.config.signing_secret,
+      reject_invalid: config.reject_invalid ?? slot.config.reject_invalid,
+    };
+
+    if (
+      !Number.isFinite(next.failure_rate) ||
+      next.failure_rate < 0 ||
+      next.failure_rate > 1
+    ) {
+      throw new Error('failure_rate must be between 0.0 and 1.0');
+    }
+    if (!Number.isInteger(next.fail_status) || next.fail_status < 100 || next.fail_status > 599) {
+      throw new Error('fail_status must be between 100 and 599');
+    }
+    if (!Number.isInteger(next.latency_ms) || next.latency_ms < 0 || next.latency_ms > 30000) {
+      throw new Error('latency_ms must be between 0 and 30000');
+    }
+    if (next.signing_secret !== null) {
+      const secretErr = validateMockWhsec(next.signing_secret);
+      if (secretErr) {
+        throw new Error(secretErr);
+      }
+    }
+
+    slot.config = next;
+    return { ...slot.config };
+  },
+
+  async listReceived(
+    name: string,
+  ): Promise<{ count: number; data: MockNamedRecordedRequest[] }> {
+    const slot = getOrCreateMockReceiverSlot(store, name.trim());
+    return {
+      count: slot.received.length,
+      data: slot.received.map((item) => ({
+        ...item,
+        headers: { ...item.headers },
+      })),
+    };
+  },
+
+  async clearReceived(name: string): Promise<void> {
+    const slot = getOrCreateMockReceiverSlot(store, name.trim());
+    slot.received = [];
+  },
+
+  async receiveSimulated(
+    name: string,
+    headers: Record<string, string>,
+    body: string,
+    nowUnixSecs?: number,
+  ): Promise<{ status: number; signature_valid: boolean | null }> {
+    const slot = getOrCreateMockReceiverSlot(store, name.trim());
+    const lowerHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      lowerHeaders[k.toLowerCase()] = v;
+    }
+
+    let signatureValid: boolean | null = null;
+    if (slot.config.signing_secret) {
+      signatureValid = verifyStandardWebhookSync(
+        slot.config.signing_secret,
+        lowerHeaders['webhook-id'] ?? '',
+        lowerHeaders['webhook-timestamp'] ?? '',
+        lowerHeaders['webhook-signature'] ?? '',
+        body,
+        nowUnixSecs,
+      );
+    }
+
+    let status = 200;
+    if (signatureValid === false && slot.config.reject_invalid) {
+      status = 401;
+    } else if (
+      slot.config.failure_rate > 0 &&
+      (slot.config.failure_rate >= 1 || Math.random() < slot.config.failure_rate)
+    ) {
+      status = slot.config.fail_status;
+    }
+
+    slot.received.unshift({
+      received_at: new Date().toISOString(),
+      headers: lowerHeaders,
+      body,
+      responded_with: status,
+      signature_valid: signatureValid,
+    });
+    if (slot.received.length > 50) {
+      slot.received.length = 50;
+    }
+    return { status, signature_valid: signatureValid };
   },
 };

@@ -289,3 +289,38 @@
   - `tools/receiver`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> 8 passed, 0 failed.
   - `frontend`: `npm run lint`, `npm run typecheck`, `npm test` (5 test files, 16 tests passed), `npm run build` -> all exited 0.
 
+
+### M3 Anti-Skills Re-Check & Scope Alignment (AGY-2)
+- **Git state observed**: `git pull --rebase origin main` succeeded (`Current branch main is up to date`). Local `main` (`d36367a`) is ahead of `origin/main` (`530b6d8`) by 1 commit (`changes  for milestone 3`), which already contains an initial M3 implementation across backend, receiver, and frontend.
+- **Anti-Skills path check**: `/home/dutta/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills are installed under `/home/dutta/.gemini/config/plugins/skills-*/` (referenced against previously logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`) and `/home/dutta/.gemini/config/skills/kinetic-editorial-frontend/`.
+- **Applicable Anti-Skills for M3**:
+  - **UI**: `kinetic-editorial-frontend` (Mode 2: Product/App/Dashboard UI — `oklch` base + 1 accent, hairlines, `dvh`/`svh`, `tabular-nums`, `<= 300ms` feedback), `baseline-ui` (tailwind defaults, `AlertDialog` for destructive/reset actions, skeletons, `<= 200ms` interaction feedback, empty state next actions), `uxui-principles` & `design-ux` (clear state hierarchy and recovery flows), `react-patterns`, `vitest-skill`.
+  - **Security UX**: `api-security-best-practices` (safe secret/error handling), `frontend-mobile-security-xss-scan` (safe rendering of untrusted headers/bodies/SSRF URLs without XSS), `production-audit` (webhook signing & secret hygiene — one-time secret reveal, client-side Web Crypto verification).
+  - **Accessibility**: `fixing-accessibility` & `accessibility` (WCAG 2.2 AA — `4.5:1`/`3:1` contrast, `24x24` minimum targets, `:focus-visible` outlines, `aria-label` on icon-only controls, `aria-describedby`/`aria-invalid` form errors, `aria-live` announcements without relying solely on toasts, keyboard Tab/`Escape` support).
+  - **Lifecycle**: `concise-planning`, `lint-and-validate`, `verification-before-completion`.
+
+## Task F1: M3 Types, Zod Schemas, Client, Mock Simulation, and EventSource-Like Emitter
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `react-patterns`, `vitest-skill`, `api-security-best-practices`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/api/types.ts](file:///home/dutta/hookrelay/frontend/src/api/types.ts): added `SsrfCheckRequestSchema`, `SseResyncSchema`, `SseEventNameSchema`, and `SseStreamEvent` alongside M3 schemas (`blocked` delivery state & error class, `error_detail`, `EndpointCircuitSchema`, `RotateSecretRequestSchema`/`RotateSecretResponseSchema`, `SsrfCategorySchema`, `SsrfCheckResponseSchema`, and SSE payload schemas).
+  - Upgraded [frontend/src/api/mock.ts](file:///home/dutta/hookrelay/frontend/src/api/mock.ts):
+    - Implemented deterministic Standard Webhooks (`whsec_<base64>`) secret tracking, `rotateEndpointSecret` overlap expiration (`expiresAt`), multi-signature header generation (`signStandardWebhookSync` / `verifyStandardWebhookSync`), and attempt signing result tracking (`getMockAttemptSigningResult`, `getMockEndpointSecretsMeta`).
+    - Implemented durable-style circuit breaker transitions with timers (`closed -> open -> half_open -> closed | open` with doubled backoff up to `circuitMaxOpenSecs`, single probe claim via `probeInFlight`, held `pending`/`retrying` deliveries without consuming `attempt_count`, `resetEndpointCircuit` wake-up, and excluding `blocked` attempts from `consecutive_failures`).
+    - Fixed `executeMockAttempt` to transition send-time SSRF failures to terminal `'blocked'` (`next_attempt_at: null`, `409 invalid_state` on replay) and updated `createEvent` fan-out to include `paused`/`degraded` endpoints and emit `event.created` + `delivery.updated` SSE events.
+    - Added `MockEventSource` (`EventSource`-compatible emitter with `readyState`, `onopen`, `onerror`, `addEventListener`, `removeEventListener`, `close()`, `?endpoint_id=` filtering, and `emitMockSseResync()`).
+    - Expanded `simulateMockSsrfCheck` to cover all 10 Attack Lab presets plus decimal/hex/octal IPv4 normalization and full IPv6 ranges (`::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `::ffff:0:0/96`, `64:ff9b::/96`, `2002::/16`, `2001::/32`, `fd00:ec2::254`).
+    - Added `mockReceiverApi` (`getConfig`, `updateConfig`, `listReceived`, `clearReceived`, `receiveSimulated`) supporting `signing_secret`, `reject_invalid` (`401`), and `signature_valid` (`true | false | null`).
+  - Updated [frontend/src/api/client.ts](file:///home/dutta/hookrelay/frontend/src/api/client.ts) to drive `subscribeStream` through `createMockEventSource(endpointId)` when `USE_MOCK` is enabled so both mock and live modes share the same `EventSource` listener and Zod parsing pipeline.
+  - Updated [frontend/src/api/receiver.ts](file:///home/dutta/hookrelay/frontend/src/api/receiver.ts) with `ReceiverConfigUpdateSchema`, `USE_RECEIVER_MOCK`, and `createReceiverClient(useMock)` delegating to `mockReceiverApi` in mock mode while keeping HTTP `fetch` for live `tools/receiver`.
+  - Added [frontend/src/api/m3ContractAndMock.test.tsx](file:///home/dutta/hookrelay/frontend/src/api/m3ContractAndMock.test.tsx) (7 tests covering SSRF presets & encodings, terminal `blocked` state & `409`, secret rotation & multi-signature headers, circuit timer transitions & reset, `MockEventSource` & `resync`, receiver `signing_secret`/`signature_valid`, and full `<App />` render against the mock).
+- **Assumptions**:
+  - Used deterministic synchronous SHA-256 + HMAC-SHA256 inside `mock.ts` so timer-driven circuit transitions and signing simulations run deterministically under Vitest fake timers without async threadpool jitter, while `standardWebhooks.ts` (Verify Playground) remains on browser Web Crypto (`crypto.subtle`).
+  - Kept `mockAllowPrivateTargets` defaulting to `false` to match backend code defaults and Attack Lab preset blocking; controllable via `setMockAllowPrivateTargets(true)` for dev/test scenarios.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test` -> passed (6 test files, 23/23 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F2 (ready when sent).

@@ -129,6 +129,11 @@ export const SsrfCategorySchema = z.enum([
 ]);
 export type SsrfCategory = z.infer<typeof SsrfCategorySchema>;
 
+export const SsrfCheckRequestSchema = z.object({
+  url: z.string().min(1),
+});
+export type SsrfCheckRequest = z.infer<typeof SsrfCheckRequestSchema>;
+
 export const ResolvedIpVerdictSchema = z.object({
   ip: z.string(),
   allowed: z.boolean(),
@@ -298,6 +303,24 @@ export const SseEndpointCircuitSchema = z.object({
 export const SseEventCreatedSchema = z.object({
   event: EventSchema,
 });
+
+export const SseResyncSchema = z.object({});
+
+export const SseEventNameSchema = z.enum([
+  'delivery.updated',
+  'attempt.created',
+  'endpoint.circuit',
+  'event.created',
+  'resync',
+]);
+export type SseEventName = z.infer<typeof SseEventNameSchema>;
+
+export type SseStreamEvent =
+  | { type: 'delivery.updated'; delivery: Delivery }
+  | { type: 'attempt.created'; delivery_id: string; attempt: Attempt }
+  | { type: 'endpoint.circuit'; endpoint_id: string; circuit: EndpointCircuit }
+  | { type: 'event.created'; event: Event }
+  | { type: 'resync' };
 
 export class ApiHttpError extends Error {
   readonly status: number;

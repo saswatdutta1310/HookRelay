@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { mockReceiverApi } from './mock';
+
+export const USE_RECEIVER_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
 
 export const RECEIVER_BASE_URL = (
   import.meta.env.VITE_RECEIVER_URL || 'http://localhost:9000'
@@ -14,6 +17,15 @@ export const ReceiverConfigSchema = z.object({
   reject_invalid: z.boolean().default(false),
 });
 export type ReceiverConfig = z.infer<typeof ReceiverConfigSchema>;
+
+export const ReceiverConfigUpdateSchema = z.object({
+  failure_rate: z.number().min(0).max(1).optional(),
+  fail_status: z.number().int().min(100).max(599).optional(),
+  latency_ms: z.number().int().min(0).max(30000).optional(),
+  signing_secret: z.string().nullable().optional(),
+  reject_invalid: z.boolean().optional(),
+});
+export type ReceiverConfigUpdate = z.infer<typeof ReceiverConfigUpdateSchema>;
 
 export const NamedRecordedRequestSchema = z.object({
   received_at: z.string(),
@@ -105,37 +117,66 @@ async function requestReceiverJson<T>(
   return parsed.data;
 }
 
-export const receiverClient = {
-  async getConfig(name: string): Promise<ReceiverConfig> {
-    return requestReceiverJson(
-      `/r/${encodeURIComponent(name.trim())}/config`,
-      ReceiverConfigSchema,
+function parseReceiverResponse<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  payload: unknown,
+): T {
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid response from receiver ${path}: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
     );
-  },
+  }
+  return parsed.data;
+}
 
-  async updateConfig(name: string, config: ReceiverConfig): Promise<ReceiverConfig> {
-    return requestReceiverJson(
-      `/r/${encodeURIComponent(name.trim())}/config`,
-      ReceiverConfigSchema,
-      {
+export function createReceiverClient(useMock: boolean) {
+  return {
+    async getConfig(name: string): Promise<ReceiverConfig> {
+      const path = `/r/${encodeURIComponent(name.trim())}/config`;
+      if (useMock) {
+        const data = await mockReceiverApi.getConfig(name);
+        return parseReceiverResponse(path, ReceiverConfigSchema, data);
+      }
+      return requestReceiverJson(path, ReceiverConfigSchema);
+    },
+
+    async updateConfig(
+      name: string,
+      config: ReceiverConfigUpdate,
+    ): Promise<ReceiverConfig> {
+      const path = `/r/${encodeURIComponent(name.trim())}/config`;
+      if (useMock) {
+        const data = await mockReceiverApi.updateConfig(name, config);
+        return parseReceiverResponse(path, ReceiverConfigSchema, data);
+      }
+      return requestReceiverJson(path, ReceiverConfigSchema, {
         method: 'PUT',
         body: JSON.stringify(config),
-      },
-    );
-  },
+      });
+    },
 
-  async listReceived(name: string): Promise<NamedReceivedResponse> {
-    return requestReceiverJson(
-      `/r/${encodeURIComponent(name.trim())}/received`,
-      NamedReceivedResponseSchema,
-    );
-  },
+    async listReceived(name: string): Promise<NamedReceivedResponse> {
+      const path = `/r/${encodeURIComponent(name.trim())}/received`;
+      if (useMock) {
+        const data = await mockReceiverApi.listReceived(name);
+        return parseReceiverResponse(path, NamedReceivedResponseSchema, data);
+      }
+      return requestReceiverJson(path, NamedReceivedResponseSchema);
+    },
 
-  async clearReceived(name: string): Promise<void> {
-    await requestReceiverJson(
-      `/r/${encodeURIComponent(name.trim())}/received`,
-      ClearReceivedResponseSchema,
-      { method: 'DELETE' },
-    );
-  },
-};
+    async clearReceived(name: string): Promise<void> {
+      const path = `/r/${encodeURIComponent(name.trim())}/received`;
+      if (useMock) {
+        await mockReceiverApi.clearReceived(name);
+        return;
+      }
+      await requestReceiverJson(path, ClearReceivedResponseSchema, {
+        method: 'DELETE',
+      });
+    },
+  };
+}
+
+export const receiverClient = createReceiverClient(USE_RECEIVER_MOCK);
