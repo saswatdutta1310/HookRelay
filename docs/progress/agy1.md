@@ -353,3 +353,16 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 23 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (59 passed, 0 failed).
+
+
+### Task C5 Verification & Test Fix Addendum
+
+- **Status**: Complete
+- **Skills used**:
+  - `systematic-debugging` — identified missing `#[tokio::test] async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis()` signature and `rustfmt` drift introduced in commit `6b03788` in `backend/tests/milestone2.rs`.
+  - `postgres-best-practices` & `api-security-best-practices` — re-audited `replay_delivery`, `bulk_replay_deliveries`, and `get_stats` in `backend/src/services/events.rs` and `backend/src/routes.rs` against `docs/PROJECT_SPEC.md` and `frontend/src/api/types.ts`.
+  - `verification-before-completion` — verified `blocked` state 409 handling, bulk replay Redis `hookrelay:wake` publish + attempt history preservation, and all Rust quality gates against live Postgres 16 and Redis 7.
+- **Verification**:
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 24 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (60 passed, 0 failed).
