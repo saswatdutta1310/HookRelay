@@ -284,3 +284,94 @@ pub struct StatsResponse {
     pub deliveries: DeliveryCounts,
     pub oldest_pending_age_secs: Option<i64>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn milestone3_models_serialize_per_spec() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp");
+        let ep_id = Uuid::nil();
+        let endpoint = EndpointResponse {
+            id: ep_id,
+            url: "https://example.com/hook".to_string(),
+            description: "demo".to_string(),
+            event_types: vec!["order.created".to_string()],
+            status: "active".to_string(),
+            timeout_ms: 5000,
+            created_at: now,
+            circuit: EndpointCircuit {
+                state: "closed".to_string(),
+                consecutive_failures: 0,
+                open_until: None,
+            },
+        };
+        let ep_json = serde_json::to_value(&endpoint).expect("serialize endpoint");
+        assert_eq!(
+            ep_json["circuit"],
+            json!({
+                "state": "closed",
+                "consecutive_failures": 0,
+                "open_until": null,
+            })
+        );
+
+        let counts = DeliveryCounts {
+            pending: 1,
+            delivering: 2,
+            retrying: 3,
+            succeeded: 4,
+            dead: 5,
+            blocked: 6,
+        };
+        let stats = StatsResponse {
+            deliveries: counts,
+            oldest_pending_age_secs: Some(12),
+        };
+        assert_eq!(
+            serde_json::to_value(&stats).expect("serialize stats"),
+            json!({
+                "deliveries": {
+                    "pending": 1,
+                    "delivering": 2,
+                    "retrying": 3,
+                    "succeeded": 4,
+                    "dead": 5,
+                    "blocked": 6,
+                },
+                "oldest_pending_age_secs": 12,
+            })
+        );
+
+        let event_item = EventListItemResponse {
+            id: Uuid::nil(),
+            event_type: "order.created".to_string(),
+            data: json!({"id": 1}),
+            created_at: now,
+            delivery_counts: counts,
+        };
+        let event_json = serde_json::to_value(&event_item).expect("serialize event item");
+        assert_eq!(event_json["delivery_counts"]["blocked"], json!(6));
+
+        let attempt = AttemptResponse {
+            id: Uuid::nil(),
+            delivery_id: Uuid::nil(),
+            attempt_no: 1,
+            started_at: now,
+            duration_ms: 4,
+            http_status: None,
+            error_class: "blocked".to_string(),
+            error_detail: Some("link_local destination 169.254.169.254 is blocked".to_string()),
+            response_snippet: None,
+            next_retry_at: None,
+        };
+        let attempt_json = serde_json::to_value(&attempt).expect("serialize attempt");
+        assert_eq!(attempt_json["error_class"], json!("blocked"));
+        assert_eq!(
+            attempt_json["error_detail"],
+            json!("link_local destination 169.254.169.254 is blocked")
+        );
+    }
+}
