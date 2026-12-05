@@ -50,6 +50,16 @@ cd backend
 DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo run
 ```
 
+For fast local dead-letter demos (~8–30s exhaustion into `dead`):
+
+```bash
+cd backend
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+REDIS_URL=redis://localhost:6379 \
+RETRY_SCHEDULE_SECS=1,1,1,1,1,1,1 \
+cargo run
+```
+
 Verify health:
 
 ```bash
@@ -94,12 +104,32 @@ npm run dev
 
 Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:9000/r/demo`, toggle failures on `/r/demo/config`, send an event (optionally with an `Idempotency-Key`), watch jittered retries transition to `dead`, flip `failure_rate` back to `0`, and replay from the console.
 
-## End-to-End Smoke Test
+## Demo Outline
 
-With PostgreSQL, Redis, and the backend running on `:8080`:
+See [docs/DEMO.md](docs/DEMO.md) for the full step-by-step Milestone 2 recording script using the live stack (`Postgres 16` + `Redis 7`, `backend` `:8080`, `tools/receiver` `:9000`, and `VITE_USE_MOCK=false` frontend `:5173`):
+
+1. **Health, Redis Wake-Up & Queue Stats** — verify `API Healthy`, `Redis up`, `LIVE` badge, and live queue counters from `GET /v1/stats`.
+2. **Chaos Receiver Lab & Endpoint Registration** — open **Lab**, register `http://localhost:9000/r/demo` (revealing the one-time `whsec_` secret), and inject `100%` HTTP `503` failures.
+3. **Idempotency-Key, "Send twice" & 409 Conflict** — trigger **Send twice** (`#1 HTTP 202` -> `#2 HTTP 200` with `Idempotent-Replayed: true`), then mutate the payload with the same key to inspect the plain-language `HTTP 409` conflict banner.
+4. **Live Countdowns, Timeline Waterfall & Receiver Log** — watch `Live 2s` polling and per-row `retry in ...` countdowns, inspect proportional attempt bars, backoff gaps, and the accessible **Text list** toggle in the Delivery Detail drawer.
+5. **Dead Letters & Recovery Replay** — watch exhausted attempts land in **Dead letters**, restore **Lab** to **Healthy (0%)**, and recover via single **Replay** or **Replay all dead** with confirmation dialog and preserved attempt history.
+6. **Automated Smoke Verification** — run `./scripts/smoke.sh` (and `./scripts/smoke_m2.sh`).
+
+## End-to-End Smoke Tests
+
+Basic async flow against Postgres, Redis, and a running backend on `:8080`:
 
 ```bash
 ./scripts/smoke.sh
+# Optional custom URL: HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke.sh
+```
+
+Full Milestone 2 demo flow (100% `503` -> 8 attempts -> `dead` -> `404`/`409` -> single & bulk replay -> `200 OK`):
+
+```bash
+./scripts/smoke_m2.sh --spawn-backend
+# Or against an already running backend started with fast RETRY_SCHEDULE_SECS:
+HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke_m2.sh
 ```
 
 ## Quality Gates
@@ -119,6 +149,7 @@ DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=r
 cd frontend
 npm run lint
 npm run typecheck
+npm test
 npm run build
 ```
 
