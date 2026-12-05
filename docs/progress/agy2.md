@@ -240,3 +240,27 @@
   - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
   - Live `hookrelay-receiver` + `receiverClient` + `LabPanel` SSR verification -> passed (`getConfig`, `updateConfig` 503 + latency, `POST /r/demo` returning `503` then `200` with CORS headers, `listReceived`, `clearReceived`, `createEndpoint`, and `LabPanel` / `LeftNavPanel` renders).
+
+## Task D6: CI Workflow, M2 README Quickstart & Demo Outline, Vitest Countdown & Timeline Tests, and Live `docs/DEMO.md` E2E Walkthrough
+- **Status**: Completed
+- **Skills used**: `vitest-skill`, `github-actions`, `react-patterns`, `typescript-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added (`frontend/package.json` devDependencies)**:
+  - `vitest` (`^5.1.2`): Vite-native unit and component test runner for countdown and timeline tests.
+  - `@testing-library/react` (`^16.3.3`), `@testing-library/jest-dom` (`^8.0.0`), `@testing-library/user-event` (`^14.6.14`), and `jsdom` (`^31.0.1`): DOM rendering and accessible query assertions for `DeliveriesTableView` and `DeliveryTimelineWaterfall`.
+- **Summary**:
+  - Updated [.github/workflows/ci.yml](file:///home/dutta/hookrelay/.github/workflows/ci.yml): confirmed `postgres:16-alpine` and `redis:7` services (`DATABASE_URL` + `REDIS_URL`) on the `backend` job (`Backend (Rust + Postgres 16 + Redis 7)`), added `npm test` (Vitest) to the `frontend` job alongside `lint`, `typecheck`, and `build`, and preserved the `receiver` job (`fmt`, `clippy`, `test`, `build`).
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md) from `docs/progress/agy1.md` M2 RUN NOTES: added fast-retry `RETRY_SCHEDULE_SECS=1,1,1,1,1,1,1` demo instructions, the 6-scene **Demo Outline** pointing to [docs/DEMO.md](file:///home/dutta/hookrelay/docs/DEMO.md), `./scripts/smoke_m2.sh --spawn-backend` alongside `./scripts/smoke.sh`, and `npm test` in frontend quality gates.
+  - Added Vitest configuration ([frontend/vitest.config.ts](file:///home/dutta/hookrelay/frontend/vitest.config.ts), [frontend/src/test/setup.ts](file:///home/dutta/hookrelay/frontend/src/test/setup.ts)) and `"test"` / `"test:watch"` scripts in [frontend/package.json](file:///home/dutta/hookrelay/frontend/package.json):
+    - [frontend/src/utils/format.test.ts](file:///home/dutta/hookrelay/frontend/src/utils/format.test.ts): 7 tests covering `formatDurationSecs` and `formatCountdown` (`due now`, partial-second ceiling rounding, multi-minute/hour/day formatting, invalid timestamps).
+    - [frontend/src/components/DeliveriesTableView.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.test.tsx): fake-timer test verifying 1-second live countdown updates on `retrying` and `pending` rows until `due now`.
+    - [frontend/src/components/DeliveryTimelineWaterfall.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveryTimelineWaterfall.test.tsx): 5 tests covering loading skeleton, empty state, proportional attempt bars and click selection, backoff gaps, live scheduled retry marker countdown, in-flight `delivering` banner, `dead: attempts exhausted` + `Replay` action, and accessible `Waterfall` / `Text list` toggle + `sr-only` text alternative.
+  - Added an inline SVG favicon to [frontend/index.html](file:///home/dutta/hookrelay/frontend/index.html) to eliminate `/favicon.ico` 404 noise during live browser walkthroughs.
+  - Walked [docs/DEMO.md](file:///home/dutta/hookrelay/docs/DEMO.md) end to end in headless Firefox (`VITE_USE_MOCK=false` on `:5173`, `backend` on `:8080`, `tools/receiver` on `:9000`, `postgres:16-alpine`, `redis:7`) plus `./scripts/smoke.sh` and `./scripts/smoke_m2.sh`: verified Scenes 1–6 with zero console errors, zero unexpected HTTP errors, and zero contract mismatches.
+- **Assumptions**:
+  - Added `npm test` to both `frontend/package.json` and the `frontend` job in `.github/workflows/ci.yml` so Vitest countdown and timeline tests run automatically in CI alongside `lint`, `typecheck`, and `build`.
+- **Quality gates & verification**:
+  - `.github/workflows/ci.yml` YAML validation -> passed
+  - `frontend`: `npm run lint` -> passed (0 errors, 0 warnings); `npm run typecheck` -> passed; `npm test` -> passed (3 test files, 13 tests); `npm run build` -> passed
+  - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (7/7)
+  - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test --offline` -> passed (60/60)
+  - Live `./scripts/smoke.sh` + `./scripts/smoke_m2.sh` + headless Firefox `docs/DEMO.md` walkthrough (`VITE_USE_MOCK=false`) -> passed with 0 console errors and 0 unexpected HTTP errors.

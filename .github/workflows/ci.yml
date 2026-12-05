@@ -8,7 +8,7 @@ on:
 
 jobs:
   backend:
-    name: Backend (Rust + Postgres 16)
+    name: Backend (Rust + Postgres 16 + Redis 7)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -87,6 +87,9 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Test
+        run: npm test
 
       - name: Build
         run: npm run build
