@@ -1048,7 +1048,12 @@ async fn retry_after_header_actually_delays_retry_attempt_until_elapsed() {
     });
 
     let client = Client::new();
-    register_endpoint(&client, &base, &format!("http://{mock_addr}/retry-after-2s")).await;
+    register_endpoint(
+        &client,
+        &base,
+        &format!("http://{mock_addr}/retry-after-2s"),
+    )
+    .await;
 
     // Schedule bound is 1s, but Retry-After=2s must delay attempt #2 by >= 2s.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1126,6 +1131,9 @@ async fn retry_after_header_actually_delays_retry_attempt_until_elapsed() {
     server.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
     let db = IsolatedDb::new().await;
 
     // Bind and drop an ephemeral port so Redis is guaranteed unreachable (best-effort publish).
@@ -1524,7 +1532,7 @@ async fn single_replay_errors_and_attempt_preservation_with_wake_publish() {
         .unwrap();
 
     // Non-dead states must all return 409 invalid_state.
-    for non_dead in ["pending", "delivering", "retrying", "succeeded"] {
+    for non_dead in ["pending", "delivering", "retrying", "succeeded", "blocked"] {
         let did = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
@@ -1764,6 +1772,70 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
         .await
         .unwrap();
     assert_eq!(retrying_state, "retrying");
+
+    // Seed an attempt on a dead delivery, verify bulk replay preserves attempt history and publishes Redis wake-up.
+    let d_with_attempt = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         VALUES ($1, $2, $3, 'dead', 1, 1, 'http_5xx')",
+    )
+    .bind(d_with_attempt)
+    .bind(ev_new)
+    .bind(ep_b)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet) \
+         VALUES ($1, $2, 1, now(), 15, 500, 'http_5xx', 'err')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(d_with_attempt)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut wake_pubsub = if let Ok(r_client) = redis::Client::open(redis_url.as_str())
+        && let Ok(mut ps) = r_client.get_async_pubsub().await
+        && ps
+            .subscribe(hookrelay::services::redis::WAKE_CHANNEL)
+            .await
+            .is_ok()
+    {
+        Some(ps)
+    } else {
+        None
+    };
+
+    let wake_replay: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({ "endpoint_id": ep_b, "event_id": ev_new }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wake_replay["replayed"], 1);
+
+    if let Some(ref mut ps) = wake_pubsub {
+        use futures_util::StreamExt as _;
+        let mut stream = ps.on_message();
+        let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("expected Redis wake publish on bulk replay");
+        assert!(msg.is_some());
+    }
+
+    let preserved_attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{d_with_attempt}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preserved_attempts["data"].as_array().unwrap().len(), 1);
 
     // Verify 1000-row cap with empty filter `{}` when 1005 dead rows exist.
     let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::new_v4()).collect();
