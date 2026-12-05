@@ -1,0 +1,1156 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use chrono::Utc;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::retry::RetryPolicy;
+use hookrelay::services::signing::{DEFAULT_SIGNATURE_TOLERANCE_SECS, verify_webhook_signature};
+use hookrelay::services::sse::SseHub;
+use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
+use hookrelay::services::worker::{WorkerConfig, run_worker};
+use hookrelay::{AppState, build_app};
+
+struct IsolatedDb {
+    pool: PgPool,
+    schema: String,
+    admin_url: String,
+}
+
+impl IsolatedDb {
+    async fn new() -> Self {
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string()
+        });
+        let schema = format!("test_m3_{}", Uuid::new_v4().simple());
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&database_url)
+            .await
+            .expect("connect to Postgres admin pool");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+        admin_pool.close().await;
+
+        let schema_clone = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(20)
+            .acquire_timeout(Duration::from_secs(5))
+            .after_connect(move |conn, _meta| {
+                let schema_name = schema_clone.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(&schema_name)
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url)
+            .await
+            .expect("connect to isolated schema pool");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations in isolated schema");
+
+        Self {
+            pool,
+            schema,
+            admin_url: database_url,
+        }
+    }
+
+    async fn cleanup(self) {
+        self.pool.close().await;
+        if let Ok(admin_pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&self.admin_url)
+            .await
+        {
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&admin_pool)
+            .await;
+            admin_pool.close().await;
+        }
+    }
+}
+
+struct SequenceDnsLookup {
+    routes: Mutex<HashMap<String, Vec<Vec<IpAddr>>>>,
+    calls: Mutex<HashMap<String, usize>>,
+}
+
+impl SequenceDnsLookup {
+    fn new(entries: Vec<(&str, Vec<Vec<IpAddr>>)>) -> Arc<Self> {
+        let mut routes = HashMap::new();
+        for (host, seq) in entries {
+            routes.insert(host.to_string(), seq);
+        }
+        Arc::new(Self {
+            routes: Mutex::new(routes),
+            calls: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+impl DnsLookup for SequenceDnsLookup {
+    fn lookup<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut calls = self.calls.lock().unwrap();
+            let idx = *calls.get(host).unwrap_or(&0);
+            calls.insert(host.to_string(), idx + 1);
+            drop(calls);
+
+            let routes = self.routes.lock().unwrap();
+            let Some(seq) = routes.get(host) else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "unknown host"));
+            };
+            let ips = seq
+                .get(idx)
+                .or_else(|| seq.last())
+                .cloned()
+                .unwrap_or_default();
+            Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect())
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct CapturedWebhook {
+    headers: HashMap<String, String>,
+    raw_body: Vec<u8>,
+}
+
+async fn start_api_with(
+    pool: PgPool,
+    ssrf: Arc<SsrfGuard>,
+    cb: CircuitBreakerConfig,
+    sse: SseHub,
+) -> (String, AppState, tokio::task::JoinHandle<()>) {
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let state = AppState::with_components(pool, &redis_url, ssrf, cb, sse).expect("AppState");
+    let app = build_app(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state, server)
+}
+
+#[tokio::test]
+async fn signing_and_secret_rotation_overlap_and_zero_overlap() {
+    let db = IsolatedDb::new().await;
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    let (base, state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf.clone(),
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .await;
+
+    let captured: Arc<Mutex<Vec<CapturedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let mock_app = Router::new()
+        .route(
+            "/hook",
+            post(
+                move |AxumState(cap): AxumState<Arc<Mutex<Vec<CapturedWebhook>>>>,
+                      headers: HeaderMap,
+                      body: axum::body::Bytes| async move {
+                    let mut hmap = HashMap::new();
+                    for (k, v) in &headers {
+                        if let Ok(s) = v.to_str() {
+                            hmap.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                        }
+                    }
+                    cap.lock().unwrap().push(CapturedWebhook {
+                        headers: hmap,
+                        raw_body: body.to_vec(),
+                    });
+                    (StatusCode::OK, "ok")
+                },
+            ),
+        )
+        .with_state(cap_clone);
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let create_ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id = create_ep["id"].as_str().unwrap().to_string();
+    let secret_1 = create_ep["secret"].as_str().unwrap().to_string();
+    assert!(secret_1.starts_with("whsec_"));
+
+    // 1. Send first event -> single signature verifying with secret_1.
+    let ev1: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.created", "data": { "n": 1 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del1_id = ev1["deliveries"][0]["id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{del1_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("first delivery succeeded");
+
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1);
+        let c = &caps[0];
+        let now = Utc::now().timestamp();
+        verify_webhook_signature(
+            &secret_1,
+            &c.headers["webhook-id"],
+            &c.headers["webhook-timestamp"],
+            &c.raw_body,
+            &c.headers["webhook-signature"],
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("secret_1 verifies first delivery");
+        assert!(!c.headers["webhook-signature"].contains(' '));
+    }
+
+    // 2. Rotate secret with invalid overlap -> 422.
+    let bad_rot = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/rotate-secret"))
+        .json(&json!({ "overlap_secs": 604801 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rot.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Rotate secret with 3600s overlap -> returns secret_2 once; both verify!
+    let rot_resp = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/rotate-secret"))
+        .json(&json!({ "overlap_secs": 3600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), StatusCode::OK);
+    let rot_body: Value = rot_resp.json().await.unwrap();
+    let secret_2 = rot_body["secret"].as_str().unwrap().to_string();
+    assert_ne!(secret_1, secret_2);
+
+    // GET /v1/endpoints/{id} never exposes secrets.
+    let ep_get: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ep_get.get("secret").is_none());
+
+    let ev2: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.created", "data": { "n": 2 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del2_id = ev2["deliveries"][0]["id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{del2_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("second delivery succeeded");
+
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 2);
+        let c = &caps[1];
+        let sig_hdr = &c.headers["webhook-signature"];
+        assert!(sig_hdr.contains(' '), "expected two signatures: {sig_hdr}");
+        let now = Utc::now().timestamp();
+        verify_webhook_signature(
+            &secret_1,
+            &c.headers["webhook-id"],
+            &c.headers["webhook-timestamp"],
+            &c.raw_body,
+            sig_hdr,
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("old secret verifies during overlap");
+        verify_webhook_signature(
+            &secret_2,
+            &c.headers["webhook-id"],
+            &c.headers["webhook-timestamp"],
+            &c.raw_body,
+            sig_hdr,
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("new secret verifies during overlap");
+    }
+
+    // 4. Rotate with overlap_secs=0 -> immediately expires secret_1 and secret_2.
+    let rot0: Value = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/rotate-secret"))
+        .json(&json!({ "overlap_secs": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_3 = rot0["secret"].as_str().unwrap().to_string();
+
+    let ev3: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.created", "data": { "n": 3 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del3_id = ev3["deliveries"][0]["id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{del3_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("third delivery succeeded");
+
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 3);
+        let c = &caps[2];
+        let sig_hdr = &c.headers["webhook-signature"];
+        assert!(
+            !sig_hdr.contains(' '),
+            "expected single signature: {sig_hdr}"
+        );
+        let now = Utc::now().timestamp();
+        verify_webhook_signature(
+            &secret_3,
+            &c.headers["webhook-id"],
+            &c.headers["webhook-timestamp"],
+            &c.raw_body,
+            sig_hdr,
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("secret_3 verifies");
+        assert!(
+            verify_webhook_signature(
+                &secret_1,
+                &c.headers["webhook-id"],
+                &c.headers["webhook-timestamp"],
+                &c.raw_body,
+                sig_hdr,
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_webhook_signature(
+                &secret_2,
+                &c.headers["webhook-id"],
+                &c.headers["webhook-timestamp"],
+                &c.raw_body,
+                sig_hdr,
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .is_err()
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ssrf_check_and_registration_block_every_attack_preset_without_connecting() {
+    let db = IsolatedDb::new().await;
+    let dns = SequenceDnsLookup::new(vec![
+        ("localhost", vec![vec!["127.0.0.1".parse().unwrap()]]),
+        ("example.com", vec![vec!["93.184.216.34".parse().unwrap()]]),
+    ]);
+    let ssrf = Arc::new(SsrfGuard::with_lookup(SsrfConfig::default(), dns));
+    let (base, _state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf,
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .await;
+
+    // Bind a local listener to prove POST /v1/ssrf/check NEVER connects.
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_clone = Arc::clone(&trap_hits);
+    let trap_task = tokio::spawn(async move {
+        while trap_listener.accept().await.is_ok() {
+            trap_hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let client = Client::new();
+    let presets = [
+        "http://localhost/hook",
+        "http://127.0.0.1/hook",
+        "http://169.254.169.254/latest/meta-data",
+        "http://2130706433/hook",
+        "http://[::1]/hook",
+        "http://[::ffff:127.0.0.1]/hook",
+        "http://10.0.0.1/hook",
+        "http://100.64.0.1/hook",
+        "http://user:pass@example.com/hook",
+        "http://example.com:22/hook",
+        &format!("http://{trap_addr}/hook"),
+    ];
+
+    for preset in presets {
+        let check_resp = client
+            .post(format!("{base}/v1/ssrf/check"))
+            .json(&json!({ "url": preset }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(check_resp.status(), StatusCode::OK, "preset {preset}");
+        let check_body: Value = check_resp.json().await.unwrap();
+        assert_eq!(
+            check_body["allowed"], false,
+            "preset {preset}: {check_body}"
+        );
+        assert_eq!(check_body["allow_private_targets"], false);
+
+        let reg_resp = client
+            .post(format!("{base}/v1/endpoints"))
+            .json(&json!({ "url": preset }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reg_resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "preset {preset}"
+        );
+        let reg_body: Value = reg_resp.json().await.unwrap();
+        assert_eq!(reg_body["error"]["code"], "validation_error");
+        assert_eq!(reg_body["error"]["details"][0]["field"], "url");
+    }
+
+    assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+    trap_task.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked() {
+    let db = IsolatedDb::new().await;
+    // Call 1 (registration) -> public IP 93.184.216.34 (allowed).
+    // Call 2 (send time) -> rebinds to 127.0.0.1 (forbidden)!
+    let dns = SequenceDnsLookup::new(vec![(
+        "rebind.example.test",
+        vec![
+            vec!["93.184.216.34".parse().unwrap()],
+            vec!["127.0.0.1".parse().unwrap()],
+        ],
+    )]);
+    let ssrf = Arc::new(SsrfGuard::with_lookup(SsrfConfig::default(), dns));
+    let (base, state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf.clone(),
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let create_ep = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": "https://rebind.example.test/hook" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ep.status(), StatusCode::CREATED);
+    let ep_body: Value = create_ep.json().await.unwrap();
+    let ep_id = ep_body["id"].as_str().unwrap().to_string();
+
+    let ev_body: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "rebind.test", "data": { "x": 1 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let delivery_id = ev_body["deliveries"][0]["id"].as_str().unwrap().to_string();
+
+    let final_del = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{delivery_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "blocked" {
+                break d;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("delivery reached terminal blocked state");
+
+    assert_eq!(final_del["attempt_count"], 1);
+    assert_eq!(final_del["last_error_class"], "blocked");
+    assert_eq!(final_del["next_attempt_at"], Value::Null);
+
+    let attempts: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}/attempts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(attempts["data"].as_array().unwrap().len(), 1);
+    assert_eq!(attempts["data"][0]["error_class"], "blocked");
+    assert!(
+        attempts["data"][0]["error_detail"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1")
+    );
+
+    // Blocked deliveries are NOT replayable -> 409 invalid_state.
+    let replay_resp = client
+        .post(format!("{base}/v1/deliveries/{delivery_id}/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::CONFLICT);
+    let replay_err: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replay_err["error"]["code"], "invalid_state");
+
+    // Blocked attempts do NOT count toward circuit breaker.
+    let ep_after: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep_after["status"], "active");
+    assert_eq!(ep_after["circuit"]["state"], "closed");
+    assert_eq!(ep_after["circuit"]["consecutive_failures"], 0);
+
+    // GET /v1/stats includes blocked=1.
+    let stats: Value = client
+        .get(format!("{base}/v1/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["deliveries"]["blocked"], 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
+    let db = IsolatedDb::new().await;
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 3,
+        open_secs: 2,
+        max_open_secs: 8,
+    };
+    let (base, state, server) =
+        start_api_with(db.pool.clone(), ssrf.clone(), cb, SseHub::default()).await;
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fail_flag = Arc::clone(&should_fail);
+    let hits_clone = Arc::clone(&hits);
+
+    let mock_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let fail = Arc::clone(&fail_flag);
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    (StatusCode::SERVICE_UNAVAILABLE, "down").into_response()
+                } else {
+                    (StatusCode::OK, "ok").into_response()
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1, 1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_circuit_breaker(cb)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id = ep["id"].as_str().unwrap().to_string();
+
+    // 1. Send 3 events -> 3 consecutive failures -> circuit opens!
+    for i in 0..3 {
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({ "type": "cb.fail", "data": { "i": i } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    let opened_ep = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e: Value = client
+                .get(format!("{base}/v1/endpoints/{ep_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if e["circuit"]["state"] == "open" {
+                break e;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("circuit opened after 3 failures");
+    assert_eq!(opened_ep["status"], "paused");
+    assert_eq!(opened_ep["circuit"]["consecutive_failures"], 3);
+    assert!(opened_ep["circuit"]["open_until"].is_string());
+
+    // 2. While open, send 2 held events -> NOT dropped, NOT attempted, attempt_count remains 0!
+    let hits_at_open = hits.load(Ordering::SeqCst);
+    let mut held_ids = Vec::new();
+    for i in 0..2 {
+        let ev: Value = client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({ "type": "cb.held", "data": { "i": i } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        held_ids.push(ev["deliveries"][0]["id"].as_str().unwrap().to_string());
+    }
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_at_open,
+        "no attempts while circuit is open"
+    );
+    for hid in &held_ids {
+        let d: Value = client
+            .get(format!("{base}/v1/deliveries/{hid}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(d["state"], "pending");
+        assert_eq!(d["attempt_count"], 0);
+    }
+
+    // 3. Wait for open_until (~2s) while receiver STILL fails -> exactly ONE probe runs,
+    // fails, and re-opens with doubled duration (~4s).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if hits.load(Ordering::SeqCst) > hits_at_open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("half-open probe executed after open_until");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_at_open + 1,
+        "half_open allows ONLY ONE probe delivery"
+    );
+
+    let reopened_ep: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopened_ep["circuit"]["state"], "open");
+    assert_eq!(reopened_ep["circuit"]["consecutive_failures"], 4);
+
+    // 4. Flip receiver healthy, then test natural recovery after doubled open_until (~4s)
+    // OR test circuit/reset -> first verify held deliveries stay unconsumed until reset, then
+    // test reset AND natural half-open probe recovery!
+    should_fail.store(false, Ordering::SeqCst);
+
+    // Reset endpoint circuit immediately via POST /v1/endpoints/{id}/circuit/reset -> closes & drains held!
+    let reset_resp = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/circuit/reset"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    let reset_body: Value = reset_resp.json().await.unwrap();
+    assert_eq!(reset_body["status"], "active");
+    assert_eq!(reset_body["circuit"]["state"], "closed");
+    assert_eq!(reset_body["circuit"]["consecutive_failures"], 0);
+    assert_eq!(reset_body["circuit"]["open_until"], Value::Null);
+
+    // Held deliveries drain to succeeded.
+    for hid in &held_ids {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let d: Value = client
+                    .get(format!("{base}/v1/deliveries/{hid}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if d["state"] == "succeeded" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("held delivery drained after circuit reset");
+    }
+
+    // 5. Trip circuit again, then recover NATURALLY via half-open probe!
+    should_fail.store(true, Ordering::SeqCst);
+    for i in 0..3 {
+        client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({ "type": "cb.trip2", "data": { "i": i } }))
+            .send()
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e: Value = client
+                .get(format!("{base}/v1/endpoints/{ep_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if e["circuit"]["state"] == "open" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("circuit tripped second time");
+
+    let held_natural: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "cb.recover", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let held_natural_id = held_natural["deliveries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    should_fail.store(false, Ordering::SeqCst);
+    // Wait for open_secs (2s) -> probe succeeds -> circuit closes -> held_natural succeeds!
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{held_natural_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let e: Value = client
+                .get(format!("{base}/v1/endpoints/{ep_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" && e["circuit"]["state"] == "closed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("circuit recovered naturally via half-open probe");
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
+    let db = IsolatedDb::new().await;
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    // Small broadcast capacity (4) so we can deterministically exercise lag -> resync.
+    let sse = SseHub::with_capacity(5, 4);
+    let (base, state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf.clone(),
+        CircuitBreakerConfig::default(),
+        sse,
+    )
+    .await;
+
+    let mock_app = Router::new().route("/hook", post(|| async { (StatusCode::OK, "ok") }));
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    let ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id = ep["id"].as_str().unwrap().to_string();
+
+    // Connect SSE stream filtered to this endpoint.
+    let mut sse_resp = client
+        .get(format!("{base}/v1/stream?endpoint_id={ep_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Send event and collect SSE chunks until attempt.created & delivery.updated (succeeded) arrive.
+    client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "sse.test", "data": { "live": true } }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut buffer = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(bytes) = sse_resp.chunk().await.unwrap() {
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            if buffer.contains("event: event.created")
+                && buffer.contains("event: attempt.created")
+                && buffer.contains("event: delivery.updated")
+                && buffer.contains("\"succeeded\"")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("received live SSE events for event.created, attempt.created, and delivery.updated");
+
+    // Trigger circuit reset -> emits endpoint.circuit.
+    client
+        .post(format!("{base}/v1/endpoints/{ep_id}/circuit/reset"))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(bytes) = sse_resp.chunk().await.unwrap() {
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            if buffer.contains("event: endpoint.circuit") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("received endpoint.circuit SSE event");
+
+    // Overflow broadcast capacity (4) while client isn't draining -> triggers `event: resync`.
+    let mut lag_resp = client
+        .get(format!("{base}/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lag_resp.status(), StatusCode::OK);
+
+    for i in 0..8 {
+        state.sse.publish_endpoint_circuit(
+            Uuid::parse_str(&ep_id).unwrap(),
+            &hookrelay::models::EndpointCircuit {
+                state: "closed".to_string(),
+                consecutive_failures: i,
+                open_until: None,
+            },
+        );
+    }
+
+    let mut lag_buf = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(bytes) = lag_resp.chunk().await.unwrap() {
+            lag_buf.push_str(&String::from_utf8_lossy(&bytes));
+            if lag_buf.contains("event: resync") && lag_buf.contains("data: {}") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("lagging SSE client received resync event");
+
+    // Verify SSE_MAX_CLIENTS (5) is enforced via HTTP and released when streams drop.
+    let mut extra_streams = Vec::new();
+    for _ in 0..3 {
+        let r = client
+            .get(format!("{base}/v1/stream"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        extra_streams.push(r);
+    }
+    let rejected = client
+        .get(format!("{base}/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    drop(sse_resp);
+    drop(lag_resp);
+    drop(extra_streams);
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}

@@ -8,9 +8,14 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::services::delivery::{DeliveryTarget, deliver_to_endpoint};
+use crate::config::{CircuitBreakerConfig, SsrfConfig};
+use crate::models::{AttemptResponse, DeliveryResponse, EndpointCircuit};
+use crate::services::circuit;
+use crate::services::delivery::{DeliveryTarget, deliver_to_endpoint_with_ssrf};
 use crate::services::redis::RedisBus;
 use crate::services::retry::{RetryDecision, RetryInput, RetryPolicy, RetryRng, ThreadRetryRng};
+use crate::services::sse::SseHub;
+use crate::services::ssrf::SsrfGuard;
 
 pub type RngFactory = Arc<dyn Fn() -> Box<dyn RetryRng> + Send + Sync>;
 
@@ -23,6 +28,9 @@ pub struct WorkerConfig {
     pub shutdown_grace: Duration,
     pub retry_policy: RetryPolicy,
     pub rng_factory: RngFactory,
+    pub ssrf: Arc<SsrfGuard>,
+    pub circuit_breaker: CircuitBreakerConfig,
+    pub sse: SseHub,
 }
 
 impl WorkerConfig {
@@ -39,6 +47,12 @@ impl WorkerConfig {
             shutdown_grace: Duration::from_secs(30),
             retry_policy,
             rng_factory: Arc::new(|| Box::new(ThreadRetryRng)),
+            ssrf: Arc::new(SsrfGuard::new(SsrfConfig {
+                allow_private_targets: true,
+                ..SsrfConfig::default()
+            })),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            sse: SseHub::default(),
         }
     }
 
@@ -49,6 +63,21 @@ impl WorkerConfig {
 
     pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
         self.shutdown_grace = grace;
+        self
+    }
+
+    pub fn with_ssrf(mut self, ssrf: Arc<SsrfGuard>) -> Self {
+        self.ssrf = ssrf;
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, cb: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = cb;
+        self
+    }
+
+    pub fn with_sse(mut self, sse: SseHub) -> Self {
+        self.sse = sse;
         self
     }
 }
@@ -62,6 +91,7 @@ pub struct ClaimedDelivery {
     pub max_attempts: i32,
     pub previous_state: String,
     pub recovered_lease: bool,
+    pub is_circuit_probe: bool,
     pub endpoint_url: String,
     pub timeout_ms: i32,
     pub event_type: String,
@@ -69,11 +99,29 @@ pub struct ClaimedDelivery {
     pub event_created_at: DateTime<Utc>,
 }
 
-/// Atomically claim up to `limit` due or lease-expired deliveries via `FOR UPDATE SKIP LOCKED`.
+#[derive(Debug, FromRow)]
+struct ClaimedProbeEndpoint {
+    id: Uuid,
+    consecutive_failures: i32,
+    circuit_open_until: Option<DateTime<Utc>>,
+}
+
+/// Atomically claim up to `limit` due or lease-expired deliveries via `FOR UPDATE SKIP LOCKED`,
+/// respecting circuit breakers (holding open endpoints and allowing at most one half-open probe).
 pub async fn claim_deliveries(
     pool: &PgPool,
     limit: usize,
     lease_secs: u64,
+) -> Result<Vec<ClaimedDelivery>, sqlx::Error> {
+    claim_deliveries_with_sse(pool, limit, lease_secs, None).await
+}
+
+/// Claim deliveries and publish `endpoint.circuit` / `delivery.updated` SSE events if configured.
+pub async fn claim_deliveries_with_sse(
+    pool: &PgPool,
+    limit: usize,
+    lease_secs: u64,
+    sse: Option<&SseHub>,
 ) -> Result<Vec<ClaimedDelivery>, sqlx::Error> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -82,30 +130,44 @@ pub async fn claim_deliveries(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let lease_i64 = i64::try_from(lease_secs).unwrap_or(60);
 
-    let claimed = sqlx::query_as::<_, ClaimedDelivery>(
+    let mut claimed = sqlx::query_as::<_, ClaimedDelivery>(
         "WITH due AS ( \
-             SELECT id, state AS previous_state, (state = 'delivering') AS recovered_lease \
-             FROM deliveries \
-             WHERE ( \
-                 state IN ('pending', 'retrying') \
-                 AND (next_attempt_at IS NULL OR next_attempt_at <= now()) \
-             ) OR ( \
-                 state = 'delivering' \
-                 AND locked_until < now() \
-             ) \
-             ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC \
+             SELECT d.id, \
+                    d.state AS previous_state, \
+                    (d.state = 'delivering') AS recovered_lease, \
+                    (d.state = 'delivering' AND d.is_circuit_probe) AS probe_flag \
+             FROM deliveries d \
+             INNER JOIN endpoints ep ON ep.id = d.endpoint_id \
+             WHERE ep.status <> 'disabled' \
+               AND ( \
+                   ( \
+                       ep.circuit_state = 'closed' \
+                       AND ep.status <> 'paused' \
+                       AND ( \
+                           (d.state IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())) \
+                           OR (d.state = 'delivering' AND d.locked_until < now()) \
+                       ) \
+                   ) OR ( \
+                       ep.circuit_state = 'half_open' \
+                       AND d.state = 'delivering' \
+                       AND d.is_circuit_probe = true \
+                       AND d.locked_until < now() \
+                   ) \
+               ) \
+             ORDER BY COALESCE(d.next_attempt_at, d.created_at) ASC, d.created_at ASC, d.id ASC \
              LIMIT $1 \
-             FOR UPDATE SKIP LOCKED \
+             FOR UPDATE OF d SKIP LOCKED \
          ), \
          claimed AS ( \
              UPDATE deliveries d \
              SET state = 'delivering', \
                  locked_until = now() + ($2::bigint * interval '1 second'), \
+                 is_circuit_probe = due.probe_flag, \
                  updated_at = now() \
              FROM due \
              WHERE d.id = due.id \
              RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
-                       due.previous_state, due.recovered_lease \
+                       due.previous_state, due.recovered_lease, d.is_circuit_probe \
          ) \
          SELECT \
              c.id AS delivery_id, \
@@ -115,6 +177,7 @@ pub async fn claim_deliveries(
              c.max_attempts, \
              c.previous_state, \
              c.recovered_lease, \
+             c.is_circuit_probe, \
              ep.url AS endpoint_url, \
              ep.timeout_ms, \
              ev.type AS event_type, \
@@ -129,6 +192,141 @@ pub async fn claim_deliveries(
     .fetch_all(pool)
     .await?;
 
+    let remaining = limit.saturating_sub(claimed.len());
+    if remaining > 0 {
+        let remaining_i64 = i64::try_from(remaining).unwrap_or(i64::MAX);
+        let mut tx = pool.begin().await?;
+
+        let probe_eps = sqlx::query_as::<_, ClaimedProbeEndpoint>(
+            "WITH eligible_ep AS ( \
+                 SELECT ep.id \
+                 FROM endpoints ep \
+                 WHERE ep.status <> 'disabled' \
+                   AND ( \
+                       (ep.circuit_state = 'open' AND ep.circuit_open_until <= now()) \
+                       OR (ep.circuit_state = 'half_open' AND ep.circuit_probe_in_flight = false) \
+                   ) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM deliveries d \
+                       WHERE d.endpoint_id = ep.id \
+                         AND ( \
+                             (d.state IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())) \
+                             OR (d.state = 'delivering' AND d.locked_until < now()) \
+                         ) \
+                   ) \
+                 ORDER BY ep.circuit_open_until ASC NULLS FIRST, ep.id ASC \
+                 LIMIT $1 \
+                 FOR UPDATE OF ep SKIP LOCKED \
+             ), \
+             updated_ep AS ( \
+                 UPDATE endpoints ep \
+                 SET circuit_state = 'half_open', \
+                     status = 'degraded', \
+                     circuit_probe_in_flight = true \
+                 FROM eligible_ep \
+                 WHERE ep.id = eligible_ep.id \
+                 RETURNING ep.id, ep.consecutive_failures, ep.circuit_open_until \
+             ) \
+             SELECT id, consecutive_failures, circuit_open_until FROM updated_ep",
+        )
+        .bind(remaining_i64)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !probe_eps.is_empty() {
+            let ep_ids: Vec<Uuid> = probe_eps.iter().map(|ep| ep.id).collect();
+            let probe_deliveries = sqlx::query_as::<_, ClaimedDelivery>(
+                "WITH due_probe AS ( \
+                     SELECT chosen.id, \
+                            chosen.state AS previous_state, \
+                            (chosen.state = 'delivering') AS recovered_lease \
+                     FROM UNNEST($1::uuid[]) AS ep_list(id) \
+                     CROSS JOIN LATERAL ( \
+                         SELECT d.id, d.state \
+                         FROM deliveries d \
+                         WHERE d.endpoint_id = ep_list.id \
+                           AND ( \
+                               (d.state IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())) \
+                               OR (d.state = 'delivering' AND d.locked_until < now()) \
+                           ) \
+                         ORDER BY COALESCE(d.next_attempt_at, d.created_at) ASC, d.created_at ASC, d.id ASC \
+                         LIMIT 1 \
+                         FOR UPDATE OF d SKIP LOCKED \
+                     ) AS chosen \
+                 ), \
+                 claimed_probe AS ( \
+                     UPDATE deliveries d \
+                     SET state = 'delivering', \
+                         locked_until = now() + ($2::bigint * interval '1 second'), \
+                         is_circuit_probe = true, \
+                         updated_at = now() \
+                     FROM due_probe \
+                     WHERE d.id = due_probe.id \
+                     RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
+                               due_probe.previous_state, due_probe.recovered_lease, d.is_circuit_probe \
+                 ) \
+                 SELECT \
+                     c.id AS delivery_id, \
+                     c.event_id, \
+                     c.endpoint_id, \
+                     c.attempt_count, \
+                     c.max_attempts, \
+                     c.previous_state, \
+                     c.recovered_lease, \
+                     c.is_circuit_probe, \
+                     ep.url AS endpoint_url, \
+                     ep.timeout_ms, \
+                     ev.type AS event_type, \
+                     ev.payload AS event_data, \
+                     ev.created_at AS event_created_at \
+                 FROM claimed_probe c \
+                 INNER JOIN endpoints ep ON ep.id = c.endpoint_id \
+                 INNER JOIN events ev ON ev.id = c.event_id",
+            )
+            .bind(&ep_ids)
+            .bind(lease_i64)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // Release probe_in_flight if any candidate endpoint ended up with no claimable row.
+            let claimed_ep_ids: Vec<Uuid> =
+                probe_deliveries.iter().map(|d| d.endpoint_id).collect();
+            let unclaimed_ep_ids: Vec<Uuid> = ep_ids
+                .into_iter()
+                .filter(|id| !claimed_ep_ids.contains(id))
+                .collect();
+            if !unclaimed_ep_ids.is_empty() {
+                sqlx::query(
+                    "UPDATE endpoints SET circuit_probe_in_flight = false WHERE id = ANY($1::uuid[])",
+                )
+                .bind(&unclaimed_ep_ids)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            tx.commit().await?;
+
+            if let Some(hub) = sse {
+                for ep in probe_eps {
+                    if claimed_ep_ids.contains(&ep.id) {
+                        hub.publish_endpoint_circuit(
+                            ep.id,
+                            &EndpointCircuit {
+                                state: "half_open".to_string(),
+                                consecutive_failures: ep.consecutive_failures,
+                                open_until: ep.circuit_open_until,
+                            },
+                        );
+                    }
+                }
+            }
+
+            claimed.extend(probe_deliveries);
+        } else {
+            tx.rollback().await?;
+        }
+    }
+
     for item in &claimed {
         if item.recovered_lease {
             tracing::warn!(
@@ -138,6 +336,7 @@ pub async fn claim_deliveries(
                 next_attempt_no = item.attempt_count + 1,
                 from_state = %item.previous_state,
                 to_state = "delivering",
+                is_circuit_probe = item.is_circuit_probe,
                 "recovered expired delivery lease"
             );
         } else {
@@ -149,6 +348,7 @@ pub async fn claim_deliveries(
                 from_state = %item.previous_state,
                 to_state = "delivering",
                 recovered_lease = false,
+                is_circuit_probe = item.is_circuit_probe,
                 "claimed delivery"
             );
         }
@@ -157,7 +357,7 @@ pub async fn claim_deliveries(
     Ok(claimed)
 }
 
-/// Execute one claimed delivery and record attempt + state transition in a single transaction.
+/// Execute one claimed delivery with default permissive local SSRF guard (kept for M2 tests).
 pub async fn process_claimed_delivery(
     pool: &PgPool,
     http: &reqwest::Client,
@@ -165,7 +365,49 @@ pub async fn process_claimed_delivery(
     rng: &mut dyn RetryRng,
     claimed: ClaimedDelivery,
 ) -> Result<(), sqlx::Error> {
+    let ssrf = SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    });
+    let _ = process_claimed_delivery_with_context(
+        pool,
+        http,
+        &ssrf,
+        CircuitBreakerConfig::default(),
+        None,
+        retry_policy,
+        rng,
+        claimed,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Execute one claimed delivery with SSRF guard, Standard Webhooks signing, durable circuit
+/// breaker transitions, and optional SSE event publishing. Returns `true` if the circuit closed.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_claimed_delivery_with_context(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    ssrf: &SsrfGuard,
+    cb_config: CircuitBreakerConfig,
+    sse: Option<&SseHub>,
+    retry_policy: &RetryPolicy,
+    rng: &mut dyn RetryRng,
+    claimed: ClaimedDelivery,
+) -> Result<bool, sqlx::Error> {
     let attempt_no = claimed.attempt_count + 1;
+    let signing_secrets: Vec<String> = sqlx::query_scalar(
+        "SELECT secret \
+         FROM endpoint_secrets \
+         WHERE endpoint_id = $1 \
+           AND (expires_at IS NULL OR expires_at > now()) \
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(claimed.endpoint_id)
+    .fetch_all(pool)
+    .await?;
+
     let target = DeliveryTarget {
         url: &claimed.endpoint_url,
         timeout_ms: claimed.timeout_ms,
@@ -175,6 +417,7 @@ pub async fn process_claimed_delivery(
         data: &claimed.event_data,
         delivery_id: claimed.delivery_id,
         attempt_no,
+        signing_secrets: &signing_secrets,
     };
 
     tracing::debug!(
@@ -183,10 +426,11 @@ pub async fn process_claimed_delivery(
         endpoint_id = %claimed.endpoint_id,
         attempt_no,
         max_attempts = claimed.max_attempts,
+        is_circuit_probe = claimed.is_circuit_probe,
         "starting delivery attempt"
     );
 
-    let outcome = deliver_to_endpoint(http, &target).await;
+    let outcome = deliver_to_endpoint_with_ssrf(http, ssrf, &target).await;
     let now = Utc::now();
 
     let (next_state, next_attempt_at, next_retry_at) = match retry_policy.decide(
@@ -201,6 +445,7 @@ pub async fn process_claimed_delivery(
         rng,
     ) {
         RetryDecision::Succeeded => ("succeeded", None, None),
+        RetryDecision::Blocked => ("blocked", None, None),
         RetryDecision::Exhausted => ("dead", None, None),
         RetryDecision::Retry { next_retry_at, .. } => {
             ("retrying", Some(next_retry_at), Some(next_retry_at))
@@ -212,10 +457,11 @@ pub async fn process_claimed_delivery(
 
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    let inserted_attempt = sqlx::query_as::<_, AttemptResponse>(
         "INSERT INTO delivery_attempts \
-         (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet, next_retry_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, error_detail, response_snippet, next_retry_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         RETURNING id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, error_detail, response_snippet, next_retry_at",
     )
     .bind(attempt_id)
     .bind(claimed.delivery_id)
@@ -224,32 +470,77 @@ pub async fn process_claimed_delivery(
     .bind(outcome.duration_ms)
     .bind(outcome.http_status)
     .bind(error_class)
+    .bind(&outcome.error_detail)
     .bind(&outcome.response_snippet)
     .bind(next_retry_at)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query(
+    let updated_delivery = sqlx::query_as::<_, DeliveryResponse>(
         "UPDATE deliveries \
          SET state = $2, \
              attempt_count = $3, \
              next_attempt_at = $4, \
              last_error_class = $5, \
              locked_until = NULL, \
+             is_circuit_probe = false, \
              updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 \
+         RETURNING \
+             id, \
+             event_id, \
+             endpoint_id, \
+             $6::text AS endpoint_url, \
+             state, \
+             attempt_count, \
+             max_attempts, \
+             next_attempt_at, \
+             $7::int AS last_http_status, \
+             last_error_class, \
+             $8::int AS last_duration_ms, \
+             created_at, \
+             updated_at",
     )
     .bind(claimed.delivery_id)
     .bind(next_state)
     .bind(attempt_no)
     .bind(next_attempt_at)
     .bind(error_class)
-    .execute(&mut *tx)
+    .bind(&claimed.endpoint_url)
+    .bind(outcome.http_status)
+    .bind(outcome.duration_ms)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let circuit_update = circuit::apply_attempt_outcome_tx(
+        &mut tx,
+        claimed.endpoint_id,
+        claimed.is_circuit_probe,
+        outcome.error_class,
+        cb_config,
+    )
     .await?;
 
     tx.commit().await?;
 
-    if next_state == "dead" {
+    if let Some(hub) = sse {
+        hub.publish_attempt_created(claimed.endpoint_id, claimed.delivery_id, &inserted_attempt);
+        hub.publish_delivery_updated(&updated_delivery);
+        if let Some(ref circuit) = circuit_update {
+            hub.publish_endpoint_circuit(claimed.endpoint_id, circuit);
+        }
+    }
+
+    if next_state == "blocked" {
+        tracing::warn!(
+            delivery_id = %claimed.delivery_id,
+            event_id = %claimed.event_id,
+            endpoint_id = %claimed.endpoint_id,
+            attempt_no,
+            error_detail = ?outcome.error_detail,
+            "delivery blocked by SSRF egress policy"
+        );
+    } else if next_state == "dead" {
         tracing::warn!(
             delivery_id = %claimed.delivery_id,
             event_id = %claimed.event_id,
@@ -277,7 +568,10 @@ pub async fn process_claimed_delivery(
         );
     }
 
-    Ok(())
+    let circuit_closed = circuit_update
+        .as_ref()
+        .is_some_and(|c| c.state == "closed" && claimed.is_circuit_probe);
+    Ok(circuit_closed)
 }
 
 /// Run the background delivery worker until `shutdown` signals true, then drain in-flight tasks.
@@ -341,7 +635,9 @@ pub async fn run_worker(
                 continue;
             }
 
-            match claim_deliveries(&pool, available, config.lease_secs).await {
+            match claim_deliveries_with_sse(&pool, available, config.lease_secs, Some(&config.sse))
+                .await
+            {
                 Ok(claimed) => {
                     let count = claimed.len();
                     for item in claimed {
@@ -352,8 +648,8 @@ pub async fn run_worker(
                             &mut join_set,
                             pool.clone(),
                             http.clone(),
-                            config.retry_policy.clone(),
-                            Arc::clone(&config.rng_factory),
+                            &config,
+                            Arc::clone(&wake_notify),
                             permit,
                             item,
                         );
@@ -404,23 +700,45 @@ fn spawn_delivery_task(
     join_set: &mut JoinSet<()>,
     pool: PgPool,
     http: reqwest::Client,
-    retry_policy: RetryPolicy,
-    rng_factory: RngFactory,
+    config: &WorkerConfig,
+    wake_notify: Arc<Notify>,
     permit: OwnedSemaphorePermit,
     item: ClaimedDelivery,
 ) {
+    let retry_policy = config.retry_policy.clone();
+    let rng_factory = Arc::clone(&config.rng_factory);
+    let ssrf = Arc::clone(&config.ssrf);
+    let cb_config = config.circuit_breaker;
+    let sse = config.sse.clone();
+
     join_set.spawn(async move {
         let _permit = permit;
         let delivery_id = item.delivery_id;
         let mut rng = rng_factory();
-        if let Err(err) =
-            process_claimed_delivery(&pool, &http, &retry_policy, &mut *rng, item).await
+        match process_claimed_delivery_with_context(
+            &pool,
+            &http,
+            &ssrf,
+            cb_config,
+            Some(&sse),
+            &retry_policy,
+            &mut *rng,
+            item,
+        )
+        .await
         {
-            tracing::error!(
-                delivery_id = %delivery_id,
-                error = %err,
-                "failed to persist delivery attempt outcome; lease expiry will recover"
-            );
+            Ok(circuit_closed) => {
+                if circuit_closed {
+                    wake_notify.notify_one();
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    delivery_id = %delivery_id,
+                    error = %err,
+                    "failed to persist delivery attempt outcome; lease expiry will recover"
+                );
+            }
         }
     });
 }

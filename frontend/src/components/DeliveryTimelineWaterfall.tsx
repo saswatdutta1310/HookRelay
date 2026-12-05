@@ -4,7 +4,9 @@ import {
   Clock,
   List,
   Loader2,
+  PauseCircle,
   RotateCcw,
+  ShieldBan,
   Skull,
   Timer,
 } from 'lucide-react';
@@ -12,6 +14,7 @@ import {
   ERROR_CLASS_EXPLANATIONS,
   type Attempt,
   type Delivery,
+  type Endpoint,
   type ErrorClass,
 } from '../api/types';
 import {
@@ -62,6 +65,11 @@ const ERROR_CLASS_STYLES: Record<ErrorClass, ErrorVisualStyle> = {
     pillClass: 'text-fuchsia-700 dark:text-fuchsia-300',
     plainLabel: 'TLS handshake failed',
   },
+  blocked: {
+    barClass: 'bg-fuchsia-600',
+    pillClass: 'text-fuchsia-700 dark:text-fuchsia-300',
+    plainLabel: 'Blocked by SSRF policy',
+  },
   other: {
     barClass: 'bg-slate-500',
     pillClass: 'text-slate-700 dark:text-slate-300',
@@ -109,6 +117,7 @@ function computeBackoffGap(
 interface DeliveryTimelineWaterfallProps {
   delivery: Delivery;
   attempts: Attempt[];
+  endpoint?: Endpoint;
   loading: boolean;
   replayingId: string | null;
   selectedAttemptId?: string | null;
@@ -119,6 +128,7 @@ interface DeliveryTimelineWaterfallProps {
 export function DeliveryTimelineWaterfall({
   delivery,
   attempts,
+  endpoint,
   loading,
   replayingId,
   selectedAttemptId = null,
@@ -128,7 +138,12 @@ export function DeliveryTimelineWaterfall({
   const [viewMode, setViewMode] = useState<'waterfall' | 'text'>('waterfall');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  const isHeldCircuitOpen =
+    (delivery.state === 'pending' || delivery.state === 'retrying') &&
+    endpoint?.circuit.state === 'open';
+
   const hasScheduledNext =
+    !isHeldCircuitOpen &&
     (delivery.state === 'retrying' || delivery.state === 'pending') &&
     delivery.next_attempt_at !== null;
 
@@ -294,7 +309,18 @@ export function DeliveryTimelineWaterfall({
                   );
                 })}
 
-                {nextMarkerText && delivery.next_attempt_at && (
+                {isHeldCircuitOpen && (
+                  <div className="pt-1">
+                    <div className="flex items-center gap-2 rounded-md border border-dashed border-amber-500/50 bg-amber-500/10 px-2.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                      <PauseCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        held: circuit open (attempts paused without dropping or consuming budget)
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+              {nextMarkerText && delivery.next_attempt_at && (
                   <div className="pt-1">
                     <div
                       className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-amber-500/50 bg-amber-500/5 px-2.5 py-2 text-xs"
@@ -327,7 +353,27 @@ export function DeliveryTimelineWaterfall({
                   </div>
                 )}
 
-                {delivery.state === 'dead' && (
+                {delivery.state === 'blocked' && (
+                  <div className="pt-1.5">
+                    <div className="flex items-start gap-2 rounded-md border border-fuchsia-500/40 bg-fuchsia-500/10 px-3 py-2.5 text-xs">
+                      <ShieldBan
+                        className="mt-0.5 h-4 w-4 shrink-0 text-fuchsia-600 dark:text-fuchsia-300"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="font-semibold text-fuchsia-900 dark:text-fuchsia-100">
+                          blocked: SSRF egress policy
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-fuchsia-800/90 dark:text-fuchsia-200/90">
+                          {attempts[attempts.length - 1]?.error_detail ??
+                            'Delivery blocked by SSRF guard and is not replayable.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+              {delivery.state === 'dead' && (
                   <div className="pt-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs">
                       <div className="flex items-start gap-2">
@@ -405,6 +451,12 @@ export function DeliveryTimelineWaterfall({
                 );
               })}
 
+              {isHeldCircuitOpen && (
+                <li className="font-medium text-amber-800 dark:text-amber-200">
+                  held: circuit open (endpoint circuit breaker is open; delivery queued safely).
+                </li>
+              )}
+
               {nextMarkerText && delivery.next_attempt_at && (
                 <li className="font-medium text-amber-800 dark:text-amber-200">
                   Scheduled attempt #{delivery.attempt_count + 1}: {nextMarkerText} (
@@ -415,6 +467,15 @@ export function DeliveryTimelineWaterfall({
               {delivery.state === 'delivering' && (
                 <li className="font-medium text-sky-800 dark:text-sky-200">
                   Attempt #{delivery.attempt_count + 1} currently in flight.
+                </li>
+              )}
+
+              {delivery.state === 'blocked' && (
+                <li className="font-semibold text-fuchsia-800 dark:text-fuchsia-200">
+                  End state: blocked by SSRF egress policy
+                  {attempts[attempts.length - 1]?.error_detail
+                    ? ` (${attempts[attempts.length - 1]?.error_detail})`
+                    : '.'}
                 </li>
               )}
 

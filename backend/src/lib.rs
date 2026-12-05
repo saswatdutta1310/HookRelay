@@ -4,6 +4,8 @@ pub mod models;
 pub mod routes;
 pub mod services;
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::http::{HeaderName, Method, Request};
 use reqwest::redirect::Policy;
@@ -14,8 +16,10 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
-use crate::config::DEFAULT_REDIS_URL;
+use crate::config::{CircuitBreakerConfig, Config, DEFAULT_REDIS_URL, SsrfConfig};
 use crate::services::redis::RedisBus;
+use crate::services::sse::SseHub;
+use crate::services::ssrf::{SsrfDnsResolver, SsrfGuard};
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -23,6 +27,9 @@ pub struct AppState {
     pub db: PgPool,
     pub http: reqwest::Client,
     pub redis: RedisBus,
+    pub ssrf: Arc<SsrfGuard>,
+    pub circuit_breaker: CircuitBreakerConfig,
+    pub sse: SseHub,
 }
 
 impl AppState {
@@ -31,15 +38,61 @@ impl AppState {
     }
 
     pub fn with_redis_url(db: PgPool, redis_url: &str) -> Result<Self, reqwest::Error> {
-        let http = build_http_client()?;
+        let ssrf = Arc::new(SsrfGuard::new(SsrfConfig::default()));
+        Self::with_components(
+            db,
+            redis_url,
+            ssrf,
+            CircuitBreakerConfig::default(),
+            SseHub::default(),
+        )
+    }
+
+    pub fn from_config(db: PgPool, config: &Config) -> Result<Self, reqwest::Error> {
+        let ssrf = Arc::new(SsrfGuard::new(config.ssrf.clone()));
+        Self::with_components(
+            db,
+            &config.redis_url,
+            ssrf,
+            config.circuit_breaker,
+            SseHub::new(config.sse_max_clients),
+        )
+    }
+
+    pub fn with_components(
+        db: PgPool,
+        redis_url: &str,
+        ssrf: Arc<SsrfGuard>,
+        circuit_breaker: CircuitBreakerConfig,
+        sse: SseHub,
+    ) -> Result<Self, reqwest::Error> {
+        let http = build_http_client_with_ssrf(Arc::clone(&ssrf))?;
         let redis = RedisBus::new(redis_url);
-        Ok(Self { db, http, redis })
+        Ok(Self {
+            db,
+            http,
+            redis,
+            ssrf,
+            circuit_breaker,
+            sse,
+        })
     }
 }
 
-/// Build the shared outbound HTTP client with rustls and redirects disabled.
+/// Build the shared outbound HTTP client with rustls, redirects disabled, and SSRF DNS pinning.
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().redirect(Policy::none()).build()
+    build_http_client_with_ssrf(Arc::new(SsrfGuard::new(SsrfConfig::default())))
+}
+
+/// Build the outbound HTTP client pinned to the provided [`SsrfGuard`].
+pub fn build_http_client_with_ssrf(
+    ssrf: Arc<SsrfGuard>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(SsrfDnsResolver::new(ssrf)))
+        .build()
 }
 
 /// Build the Axum router with request-id tracing, propagation, and dev CORS.

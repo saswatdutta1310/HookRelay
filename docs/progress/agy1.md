@@ -484,3 +484,30 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 27 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (63 passed, 0 failed).
+
+---
+
+## Milestone 3: Secure & Resilient Delivery (AGY-1)
+
+- **Scope**: Implemented Milestone 3 backend & infra per `docs/MILESTONE_3.md` (Standard Webhooks signing & secret rotation, shared-policy SSRF guard & DNS pinning, durable PostgreSQL circuit breakers, and SSE `/v1/stream`).
+- **Skills used**: `api-security-best-practices`, `rust-pro`, `postgres-best-practices`, `test-driven-development`, `verification-before-completion`. (Anti-Skills SHA `518d844842614ce6f033bceb02f78e29712a9b41`.)
+- **Dependencies added (`backend/Cargo.toml`)**:
+  - `hmac@0.13.0`: Standard Webhooks HMAC-SHA256 signing and verification helper.
+  - `subtle@2.6.1`: Constant-time MAC signature comparison in `services::signing::verify_webhook_signature`.
+  - `tokio-stream@0.1.19` (`features = ["sync"]`): Broadcast stream wrapper for `GET /v1/stream` SSE fan-out and lag detection.
+- **Files added / updated**:
+  - `.env.example`, `README.md`, `backend/migrations/0006_milestone_3.sql`
+  - `backend/src/{config.rs,error.rs,lib.rs,main.rs,models.rs,routes.rs}`
+  - `backend/src/services/{signing.rs,ssrf.rs,circuit.rs,sse.rs,delivery.rs,retry.rs,endpoints.rs,events.rs,worker.rs}`
+  - `backend/tests/{endpoints.rs,events.rs,healthz.rs,milestone2.rs,milestone3.rs,secret_redaction.rs}`
+  - `scripts/verify_standard_webhooks.mjs`
+- **Key assumptions**:
+  - In `.env.example`, `ALLOW_PRIVATE_TARGETS=true` is enabled for local development (`127.0.0.1` / `localhost` receivers) while code defaults remain `false`; link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata, CGNAT, and DNS pinning remain enforced in both modes.
+  - Existing M1/M2 integration tests pass `allow_private_targets: true` and `StubTestDns` so loopback test receivers work offline without host DNS resolution.
+  - Endpoints manually paused (`status = 'paused'` with `circuit_state = 'closed'`) remain excluded from event fan-out, whereas circuit-open endpoints (`status = 'paused'` with `circuit_state = 'open'`) still receive queued `pending` deliveries that are held without consuming `attempt_count` until half-open probe recovery.
+- **Verification**:
+  - `node scripts/verify_standard_webhooks.mjs` -> exit 0 (`[ok] Spec vector matches: v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=`)
+  - `./scripts/smoke.sh` (live backend on `:18080`) -> exit 0 (`[smoke] PASS: All Milestone 2 smoke checks succeeded!`)
+  - Live Milestone 3 E2E verification (`signing`, `rotate-secret` multi-signature overlap, `circuit` open/hold/half-open recovery, `ssrf/check`, `/v1/stream` 28 SSE events, and strict `ALLOW_PRIVATE_TARGETS=false` across all 10 Attack Lab presets) -> exit 0.
+  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` (46 lib unit tests + 32 integration tests = 78 passed, 0 failed) -> see final gate check.
+

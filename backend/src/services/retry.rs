@@ -41,6 +41,8 @@ pub struct RetryInput<'a> {
 pub enum RetryDecision {
     /// Delivery succeeded (`ErrorClass::None` / HTTP 2xx).
     Succeeded,
+    /// Delivery was blocked by SSRF egress policy and must terminate as `blocked`.
+    Blocked,
     /// Delivery failed and attempts remain; retry after `delay` at `next_retry_at`.
     Retry {
         delay: Duration,
@@ -52,10 +54,10 @@ pub enum RetryDecision {
 
 /// Return whether a failed delivery `ErrorClass` is eligible for retry.
 ///
-/// All non-`None` error classes (`dns`, `connect`, `tls`, `timeout`, `http_4xx`,
-/// `http_5xx`, `other`) are retried until `max_attempts` is exhausted.
+/// All non-`None`, non-`Blocked` error classes (`dns`, `connect`, `tls`, `timeout`,
+/// `http_4xx`, `http_5xx`, `other`) are retried until `max_attempts` is exhausted.
 pub const fn is_retryable_failure(error_class: ErrorClass) -> bool {
-    !matches!(error_class, ErrorClass::None)
+    !matches!(error_class, ErrorClass::None | ErrorClass::Blocked)
 }
 
 /// Retry scheduling policy driven by `RETRY_SCHEDULE_SECS` and `RETRY_AFTER_CAP_SECS`.
@@ -144,10 +146,13 @@ impl RetryPolicy {
         jittered
     }
 
-    /// Decide whether an attempt outcome succeeded, should retry, or exhausted `max_attempts`.
+    /// Decide whether an attempt outcome succeeded, was blocked, should retry, or exhausted `max_attempts`.
     pub fn decide(&self, input: RetryInput<'_>, rng: &mut dyn RetryRng) -> RetryDecision {
-        if !is_retryable_failure(input.error_class) {
+        if matches!(input.error_class, ErrorClass::None) {
             return RetryDecision::Succeeded;
+        }
+        if matches!(input.error_class, ErrorClass::Blocked) {
+            return RetryDecision::Blocked;
         }
         if input.attempt_no >= input.max_attempts {
             return RetryDecision::Exhausted;

@@ -1,9 +1,9 @@
 # HookRelay
 
 HookRelay is a self-hosted webhook delivery gateway and observability console.
-Producers `POST` JSON events to HookRelay; the gateway delivers them asynchronously to registered HTTP/HTTPS endpoints (at-least-once delivery), retries failures with exponential backoff and full jitter, routes exhausted deliveries to a dead-letter state (`dead`) with one-click or bulk replay, and surfaces deliveries, attempts, and queue stats in a React console.
+Producers `POST` JSON events to HookRelay; the gateway delivers them asynchronously to registered HTTP/HTTPS endpoints (at-least-once delivery), signs every attempt with Standard Webhooks (`whsec_` HMAC-SHA256 + secret rotation overlap), guards outbound connections against SSRF with DNS pinning, protects unhealthy destinations with durable per-endpoint circuit breakers, retries failures with exponential backoff and full jitter, routes exhausted deliveries to a dead-letter state (`dead`) with one-click or bulk replay, and streams live updates via SSE into a React console.
 
-> **Milestone 2 (Reliable Async Delivery)**: `POST /v1/events` returns `202 Accepted` (with optional `Idempotency-Key` deduplication), PostgreSQL acts as source of truth and work scheduler (`FOR UPDATE SKIP LOCKED` + lease recovery), Redis (`hookrelay:wake`) acts strictly as an optional wake-up accelerator, and a Tokio background worker executes deliveries with jittered exponential backoff and `Retry-After` handling.
+> **Milestone 3 (Secure & Resilient Delivery)**: Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature` with multi-signature secret rotation), shared-policy SSRF guard (`POST /v1/ssrf/check` + `reqwest::dns::Resolve` pinning + `blocked` terminal state), durable PostgreSQL circuit breakers (`closed`/`open`/`half_open` with single-probe recovery + `POST /v1/endpoints/{id}/circuit/reset`), and live Server-Sent Events (`GET /v1/stream`).
 
 ## Prerequisites
 
@@ -40,10 +40,17 @@ Defaults in `.env.example`:
 - `LEASE_SECS=60`
 - `RETRY_SCHEDULE_SECS=10,60,300,1800,7200,21600,43200`
 - `RETRY_AFTER_CAP_SECS=21600`
+- `ALLOW_PRIVATE_TARGETS=true` (`.env.example` sets `true` for local `localhost`/`127.0.0.1` receivers; code default is `false` — link-local and cloud metadata `169.254.0.0/16`, `fe80::/10` are **always** blocked and DNS pinning remains active)
+- `SSRF_ALLOWED_PORTS=80,443`
+- `SSRF_REQUIRE_HTTPS=false`
+- `CB_FAILURE_THRESHOLD=5`
+- `CB_OPEN_SECS=60`
+- `CB_MAX_OPEN_SECS=900`
+- `SSE_MAX_CLIENTS=100`
 
 ### 3. Start the Rust backend + worker (`:8080`)
 
-SQLx migrations (`backend/migrations/0001..0005`) run automatically at startup:
+SQLx migrations (`backend/migrations/0001..0006`) run automatically at startup:
 
 ```bash
 cd backend
@@ -78,10 +85,10 @@ M1 routes:
 
 - `/ok`, `/status/{code}`, `/slow/{ms}`, `/flaky?p=0.5`, `GET /received`
 
-M2 chaos receiver routes (CORS enabled):
+M2/M3 chaos & signature-verifying receiver routes (CORS enabled):
 
-- `ANY /r/{name}` — behaves per `/r/{name}/config` and records the last 50 requests
-- `GET /r/{name}/config` / `PUT /r/{name}/config` — `{"failure_rate":0.0,"fail_status":500,"latency_ms":0}`
+- `ANY /r/{name}` — behaves per `/r/{name}/config` and records the last 50 requests (including `signature_valid`)
+- `GET /r/{name}/config` / `PUT /r/{name}/config` — `{"failure_rate":0.0,"fail_status":500,"latency_ms":0,"signing_secret":null,"reject_invalid":false}`
 - `GET /r/{name}/received` / `DELETE /r/{name}/received`
 
 ### 5. Start the React console (`:5173`)
@@ -103,6 +110,16 @@ npm run dev
 ```
 
 Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:9000/r/demo`, toggle failures on `/r/demo/config`, send an event (optionally with an `Idempotency-Key`), watch jittered retries transition to `dead`, flip `failure_rate` back to `0`, and replay from the console.
+
+## Milestone 3 Endpoints & Console Capabilities
+
+- **Signing & Secret Rotation**: `POST /v1/endpoints/{id}/rotate-secret` (`{"overlap_secs": 86400}`) generates a new `whsec_` secret, sets `expires_at` on prior secrets, and signs every attempt with all non-expired secrets. Cross-check against the Standard Webhooks test vector:
+  ```bash
+  node scripts/verify_standard_webhooks.mjs
+  ```
+- **SSRF Guard & Attack Lab**: `POST /v1/ssrf/check` (`{"url": "..."}`) performs DNS resolution without connecting and returns per-IP verdicts and categories. Blocked attempts settle in terminal `blocked` state (non-replayable `409 invalid_state`).
+- **Circuit Breaker**: Durable per-endpoint circuit state (`closed` / `open` / `half_open`, `POST /v1/endpoints/{id}/circuit/reset`). Held deliveries stay queued without consuming `attempt_count` until a single half-open probe succeeds.
+- **Live SSE Stream & Verify Playground**: `GET /v1/stream` (`?endpoint_id=...`) streams `delivery.updated`, `attempt.created`, `endpoint.circuit`, `event.created`, and `resync` events; the UI includes a client-side Web Crypto signature Verify Playground, copy-verify snippets (Node, Python, Go), Attack Lab presets, and live `EventSource` updates with polling fallback.
 
 ## Demo Outline
 

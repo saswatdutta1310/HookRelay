@@ -17,6 +17,7 @@ import {
   type DeliveryListResponse,
   type DeliveryState,
   type Endpoint,
+  type EndpointCircuit,
   type EndpointListResponse,
   type ErrorClass,
   type Event,
@@ -24,6 +25,10 @@ import {
   type EventListResponse,
   type HealthzResponse,
   type PaginationParams,
+  type ResolvedIpVerdict,
+  type RotateSecretResponse,
+  type SsrfCategory,
+  type SsrfCheckResponse,
   type StatsResponse,
 } from './types';
 import {
@@ -233,6 +238,7 @@ function paginate<T>(items: T[], params?: PaginationParams): { data: T[]; next_c
 
 interface SimulatedOutcome {
   errorClass: ErrorClass;
+  errorDetail: string | null;
   httpStatus: number | null;
   durationMs: number;
   snippet: string | null;
@@ -243,9 +249,18 @@ function defaultFailureOutcome(
   rule?: MockFailureRule,
 ): SimulatedOutcome {
   switch (errorClass) {
+    case 'blocked':
+      return {
+        errorClass: 'blocked',
+        errorDetail: rule?.responseSnippet ?? 'Blocked by SSRF egress policy',
+        httpStatus: null,
+        durationMs: rule?.durationMs ?? 2,
+        snippet: null,
+      };
     case 'timeout':
       return {
         errorClass: 'timeout',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? null,
         durationMs: rule?.durationMs ?? 3012,
         snippet: rule?.responseSnippet ?? null,
@@ -253,6 +268,7 @@ function defaultFailureOutcome(
     case 'dns':
       return {
         errorClass: 'dns',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? null,
         durationMs: rule?.durationMs ?? 42,
         snippet: rule?.responseSnippet ?? null,
@@ -260,6 +276,7 @@ function defaultFailureOutcome(
     case 'tls':
       return {
         errorClass: 'tls',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? null,
         durationMs: rule?.durationMs ?? 68,
         snippet: rule?.responseSnippet ?? null,
@@ -267,6 +284,7 @@ function defaultFailureOutcome(
     case 'connect':
       return {
         errorClass: 'connect',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? null,
         durationMs: rule?.durationMs ?? 19,
         snippet: rule?.responseSnippet ?? null,
@@ -274,6 +292,7 @@ function defaultFailureOutcome(
     case 'http_4xx':
       return {
         errorClass: 'http_4xx',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? 400,
         durationMs: rule?.durationMs ?? 114,
         snippet:
@@ -283,6 +302,7 @@ function defaultFailureOutcome(
     case 'http_5xx':
       return {
         errorClass: 'http_5xx',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? 503,
         durationMs: rule?.durationMs ?? 245,
         snippet:
@@ -292,6 +312,7 @@ function defaultFailureOutcome(
     case 'other':
       return {
         errorClass: 'other',
+        errorDetail: null,
         httpStatus: rule?.httpStatus ?? null,
         durationMs: rule?.durationMs ?? 95,
         snippet: rule?.responseSnippet ?? 'unexpected transport error',
@@ -322,6 +343,7 @@ function simulateDeliveryOutcome(
   if (rule.mode === 'succeed') {
     return {
       errorClass: 'none',
+      errorDetail: null,
       httpStatus: rule.httpStatus ?? 200,
       durationMs: rule.durationMs ?? 84,
       snippet: rule.responseSnippet ?? '{"received":true}',
@@ -337,6 +359,7 @@ function simulateDeliveryOutcome(
     }
     return {
       errorClass: 'none',
+      errorDetail: null,
       httpStatus: 200,
       durationMs: rule.durationMs ?? 84,
       snippet: rule.responseSnippet ?? '{"received":true}',
@@ -349,6 +372,7 @@ function simulateDeliveryOutcome(
     }
     return {
       errorClass: 'none',
+      errorDetail: null,
       httpStatus: 200,
       durationMs: rule.durationMs ?? 84,
       snippet: rule.responseSnippet ?? '{"received":true}',
@@ -376,6 +400,7 @@ function simulateDeliveryOutcome(
   }
   return {
     errorClass: 'none',
+    errorDetail: null,
     httpStatus: 200,
     durationMs: 84,
     snippet: '{"received":true}',
@@ -398,6 +423,7 @@ function createInitialState(): MockState {
       status: 'active',
       timeout_ms: 10000,
       created_at: '2026-12-02T12:15:00Z',
+      circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
     },
     {
       id: epAuditId,
@@ -407,6 +433,7 @@ function createInitialState(): MockState {
       status: 'active',
       timeout_ms: 5000,
       created_at: '2026-12-02T12:10:00Z',
+      circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
     },
     {
       id: epBillingFailId,
@@ -416,6 +443,7 @@ function createInitialState(): MockState {
       status: 'active',
       timeout_ms: 8000,
       created_at: '2026-12-02T12:05:00Z',
+      circuit: { state: 'closed', consecutive_failures: 3, open_until: null },
     },
     {
       id: epTimeoutId,
@@ -425,15 +453,21 @@ function createInitialState(): MockState {
       status: 'active',
       timeout_ms: 3000,
       created_at: '2026-12-02T12:00:00Z',
+      circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
     },
     {
       id: epPausedId,
       url: 'https://analytics-paused.example/v1/hook',
-      description: 'Paused analytics stream (excluded from fan-out)',
+      description: 'Analytics stream (circuit open demo)',
       event_types: [],
       status: 'paused',
       timeout_ms: 10000,
       created_at: '2026-12-02T11:50:00Z',
+      circuit: {
+        state: 'open',
+        consecutive_failures: 5,
+        open_until: new Date(Date.now() + 48_000).toISOString(),
+      },
     },
   ];
 
@@ -514,6 +548,8 @@ function createInitialState(): MockState {
   const del5Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd5';
   const del6Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd6';
   const del7Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd7';
+  const del8Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd8';
+  const del9Id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd9';
   const retryingNextIso = new Date(Date.now() + 252_000).toISOString();
 
   const deliveries: Delivery[] = [
@@ -622,6 +658,36 @@ function createInitialState(): MockState {
       created_at: '2026-12-02T12:18:00Z',
       updated_at: '2026-12-02T12:18:00Z',
     },
+    {
+      id: del8Id,
+      event_id: ev4Id,
+      endpoint_id: epAuditId,
+      endpoint_url: 'https://rebind-attack.example/metadata',
+      state: 'blocked',
+      attempt_count: 1,
+      max_attempts: 8,
+      next_attempt_at: null,
+      last_http_status: null,
+      last_error_class: 'blocked',
+      last_duration_ms: 2,
+      created_at: '2026-12-02T12:14:00Z',
+      updated_at: '2026-12-02T12:14:00Z',
+    },
+    {
+      id: del9Id,
+      event_id: ev5Id,
+      endpoint_id: epPausedId,
+      endpoint_url: endpoints[4].url,
+      state: 'pending',
+      attempt_count: 0,
+      max_attempts: 8,
+      next_attempt_at: '2026-12-02T12:10:00Z',
+      last_http_status: null,
+      last_error_class: null,
+      last_duration_ms: null,
+      created_at: '2026-12-02T12:10:00Z',
+      updated_at: '2026-12-02T12:10:00Z',
+    },
   ];
 
   const attemptsByDelivery = new Map<string, Attempt[]>([
@@ -636,6 +702,7 @@ function createInitialState(): MockState {
           duration_ms: 76,
           http_status: 200,
           error_class: 'none',
+          error_detail: null,
           response_snippet: '{"status":"accepted","order_id":"ord_9042"}',
           next_retry_at: null,
         },
@@ -652,6 +719,7 @@ function createInitialState(): MockState {
           duration_ms: 210,
           http_status: 503,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '{"error":"service_unavailable"}',
           next_retry_at: '2026-12-02T12:28:08Z',
         },
@@ -663,6 +731,7 @@ function createInitialState(): MockState {
           duration_ms: 198,
           http_status: 503,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '{"error":"service_unavailable"}',
           next_retry_at: '2026-12-02T12:30:10Z',
         },
@@ -674,6 +743,7 @@ function createInitialState(): MockState {
           duration_ms: 245,
           http_status: 503,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '{"error":"service_unavailable","detail":"postgres connection pool exhausted"}',
           next_retry_at: retryingNextIso,
         },
@@ -690,6 +760,7 @@ function createInitialState(): MockState {
           duration_ms: 420,
           http_status: null,
           error_class: 'connect',
+          error_detail: null,
           response_snippet: 'Connection refused (tcp 10.24.8.14:8443)',
           next_retry_at: '2026-12-02T12:28:09Z',
         },
@@ -701,6 +772,7 @@ function createInitialState(): MockState {
           duration_ms: 1180,
           http_status: 502,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '502 Bad Gateway from upstream ERP proxy',
           next_retry_at: '2026-12-02T12:28:54Z',
         },
@@ -712,6 +784,7 @@ function createInitialState(): MockState {
           duration_ms: 3005,
           http_status: null,
           error_class: 'timeout',
+          error_detail: null,
           response_snippet: 'Request timed out after 3000 ms',
           next_retry_at: '2026-12-02T12:31:15Z',
         },
@@ -723,6 +796,7 @@ function createInitialState(): MockState {
           duration_ms: 2150,
           http_status: 504,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '504 Gateway Timeout',
           next_retry_at: '2026-12-02T12:39:45Z',
         },
@@ -734,6 +808,7 @@ function createInitialState(): MockState {
           duration_ms: 3012,
           http_status: null,
           error_class: 'timeout',
+          error_detail: null,
           response_snippet: 'Request timed out after 3000 ms',
           next_retry_at: '2026-12-02T13:10:00Z',
         },
@@ -745,6 +820,7 @@ function createInitialState(): MockState {
           duration_ms: 1640,
           http_status: 503,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: '{"error":"erp_overloaded","retry_after":3600}',
           next_retry_at: '2026-12-02T14:25:00Z',
         },
@@ -756,6 +832,7 @@ function createInitialState(): MockState {
           duration_ms: 3009,
           http_status: null,
           error_class: 'timeout',
+          error_detail: null,
           response_snippet: 'Request timed out after 3000 ms',
           next_retry_at: '2026-12-03T08:14:57Z',
         },
@@ -767,6 +844,7 @@ function createInitialState(): MockState {
           duration_ms: 3008,
           http_status: null,
           error_class: 'timeout',
+          error_detail: null,
           response_snippet: 'Request timed out after 3000 ms',
           next_retry_at: null,
         },
@@ -783,6 +861,7 @@ function createInitialState(): MockState {
           duration_ms: 61,
           http_status: 200,
           error_class: 'none',
+          error_detail: null,
           response_snippet: '{"archived":true}',
           next_retry_at: null,
         },
@@ -799,7 +878,26 @@ function createInitialState(): MockState {
           duration_ms: 212,
           http_status: 503,
           error_class: 'http_5xx',
+          error_detail: null,
           response_snippet: 'upstream billing worker crashed while handling inv_4410',
+          next_retry_at: null,
+        },
+      ],
+    ],
+    [
+      del8Id,
+      [
+        {
+          id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee8',
+          delivery_id: del8Id,
+          attempt_no: 1,
+          started_at: '2026-12-02T12:14:00Z',
+          duration_ms: 2,
+          http_status: null,
+          error_class: 'blocked',
+          error_detail:
+            'Blocked resolved IP 169.254.169.254: cloud metadata endpoint (169.254.169.254) is always forbidden',
+          response_snippet: null,
           next_retry_at: null,
         },
       ],
@@ -916,6 +1014,7 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
     duration_ms: outcome.durationMs,
     http_status: outcome.httpStatus,
     error_class: outcome.errorClass,
+    error_detail: outcome.errorDetail,
     response_snippet: outcome.snippet ? outcome.snippet.slice(0, 2048) : null,
     next_retry_at: nextRetryAt,
   };
@@ -923,7 +1022,7 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
   const existing = activeState.attemptsByDelivery.get(deliveryId) ?? [];
   activeState.attemptsByDelivery.set(deliveryId, [...existing, attempt]);
 
-  activeState.deliveries[idx] = {
+  const updatedDelivery: Delivery = {
     ...delivery,
     state: nextState,
     attempt_count: attemptNo,
@@ -933,6 +1032,10 @@ function executeMockAttempt(activeState: MockState, deliveryId: string): void {
     last_duration_ms: outcome.durationMs,
     updated_at: now,
   };
+  activeState.deliveries[idx] = updatedDelivery;
+
+  emitMockSse({ type: 'attempt.created', delivery_id: deliveryId, attempt });
+  emitMockSse({ type: 'delivery.updated', delivery: updatedDelivery });
 
   if (nextState === 'retrying' && retryDelayMs !== null) {
     scheduleDeliveryCycle(activeState, deliveryId, retryDelayMs);
@@ -945,12 +1048,19 @@ function claimMockDelivery(activeState: MockState, deliveryId: string): void {
   const delivery = activeState.deliveries[idx];
   if (delivery.state !== 'pending' && delivery.state !== 'retrying') return;
 
+  const endpoint = activeState.endpoints.find((ep) => ep.id === delivery.endpoint_id);
+  if (endpoint && endpoint.circuit.state === 'open') {
+    return;
+  }
+
   const now = new Date().toISOString();
-  activeState.deliveries[idx] = {
+  const deliveringRow: Delivery = {
     ...delivery,
     state: 'delivering',
     updated_at: now,
   };
+  activeState.deliveries[idx] = deliveringRow;
+  emitMockSse({ type: 'delivery.updated', delivery: deliveringRow });
 
   trackTimer(
     activeState,
@@ -978,11 +1088,190 @@ function countByState(deliveries: Delivery[]): DeliveryCounts {
     retrying: 0,
     succeeded: 0,
     dead: 0,
+    blocked: 0,
   };
   for (const delivery of deliveries) {
     counts[delivery.state] += 1;
   }
   return counts;
+}
+
+export type MockSseEvent =
+  | { type: 'delivery.updated'; delivery: Delivery }
+  | { type: 'attempt.created'; delivery_id: string; attempt: Attempt }
+  | { type: 'endpoint.circuit'; endpoint_id: string; circuit: EndpointCircuit }
+  | { type: 'event.created'; event: Event }
+  | { type: 'resync' };
+
+const mockSseListeners = new Set<(ev: MockSseEvent) => void>();
+
+function emitMockSse(ev: MockSseEvent): void {
+  for (const listener of mockSseListeners) {
+    listener(ev);
+  }
+}
+
+function simulateMockSsrfCheck(rawUrl: string): SsrfCheckResponse {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: null,
+      resolved: [],
+      reason: 'URL must be a valid http or https URL',
+      category: 'bad_scheme',
+    };
+  }
+
+  if (parsed.username || parsed.password || /^https?:\/\/[^/]*@/.test(rawUrl)) {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: parsed.hostname || null,
+      resolved: [],
+      reason: 'URL must not contain embedded credentials (user:pass@)',
+      category: 'credentials',
+    };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: parsed.hostname || null,
+      resolved: [],
+      reason: 'URL scheme must be http or https',
+      category: 'bad_scheme',
+    };
+  }
+
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  if (port !== 80 && port !== 443) {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: parsed.hostname,
+      resolved: [],
+      reason: `Port ${port} is not in SSRF_ALLOWED_PORTS (80, 443)`,
+      category: 'bad_port',
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+
+  const classifyIpv4Str = (ip: string): { ip: string; allowed: boolean; category: SsrfCategory; reason?: string } | null => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const [a, b] = parts;
+    if (a === 169 && b === 254 && parts[2] === 169 && parts[3] === 254) {
+      return { ip, allowed: false, category: 'cloud_metadata', reason: `Blocked ${ip}: cloud metadata endpoint (169.254.169.254) is always forbidden` };
+    }
+    if (a === 169 && b === 254) {
+      return { ip, allowed: false, category: 'link_local', reason: `Blocked ${ip}: link-local address (169.254.0.0/16)` };
+    }
+    if (a === 127) {
+      return { ip, allowed: false, category: 'loopback', reason: `Blocked ${ip}: loopback address (127.0.0.0/8)` };
+    }
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return { ip, allowed: false, category: 'private', reason: `Blocked ${ip}: private RFC1918 address` };
+    }
+    if (a === 100 && b >= 64 && b <= 127) {
+      return { ip, allowed: false, category: 'cgnat', reason: `Blocked ${ip}: CGNAT address space (100.64.0.0/10)` };
+    }
+    if (a === 0) {
+      return { ip, allowed: false, category: 'unspecified', reason: `Blocked ${ip}: unspecified address (0.0.0.0/8)` };
+    }
+    if (a >= 224 && a <= 239) {
+      return { ip, allowed: false, category: 'multicast', reason: `Blocked ${ip}: multicast address` };
+    }
+    if (a >= 240) {
+      return { ip, allowed: false, category: 'reserved', reason: `Blocked ${ip}: reserved address` };
+    }
+    return { ip, allowed: true, category: 'public' };
+  };
+
+  if (bareHost === '::1') {
+    const verdict: ResolvedIpVerdict = { ip: '::1', allowed: false, category: 'loopback' };
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: 'Blocked IPv6 literal ::1: loopback address',
+      category: 'loopback',
+    };
+  }
+
+  if (bareHost.startsWith('::ffff:') || bareHost.startsWith('0:0:0:0:0:ffff:')) {
+    const verdict: ResolvedIpVerdict = { ip: bareHost, allowed: false, category: 'ipv6_embedded_v4' };
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: parsed.hostname,
+      resolved: [verdict],
+      reason: `Blocked IPv6 literal ${bareHost}: IPv6 address embedding IPv4 is forbidden`,
+      category: 'ipv6_embedded_v4',
+    };
+  }
+
+  if (bareHost === 'localhost' || bareHost.endsWith('.localhost')) {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: bareHost,
+      resolved: [{ ip: '127.0.0.1', allowed: false, category: 'loopback' }],
+      reason: 'Blocked resolved IP 127.0.0.1: loopback address (127.0.0.0/8)',
+      category: 'loopback',
+    };
+  }
+
+  const ipv4 = classifyIpv4Str(bareHost);
+  if (ipv4) {
+    return {
+      url: rawUrl,
+      allowed: ipv4.allowed,
+      allow_private_targets: false,
+      host: bareHost,
+      resolved: [{ ip: ipv4.ip, allowed: ipv4.allowed, category: ipv4.category }],
+      reason: ipv4.reason ?? null,
+      category: ipv4.allowed ? null : ipv4.category,
+    };
+  }
+
+  if (bareHost.endsWith('.invalid')) {
+    return {
+      url: rawUrl,
+      allowed: false,
+      allow_private_targets: false,
+      host: bareHost,
+      resolved: [],
+      reason: 'Hostname could not be resolved',
+      category: 'unresolvable',
+    };
+  }
+
+  return {
+    url: rawUrl,
+    allowed: true,
+    allow_private_targets: false,
+    host: bareHost,
+    resolved: [{ ip: '93.184.216.34', allowed: true, category: 'public' }],
+    reason: null,
+    category: null,
+  };
 }
 
 export const mockApi = {
@@ -1004,6 +1293,12 @@ export const mockApi = {
 
   async createEndpoint(input: CreateEndpointRequest): Promise<CreateEndpointResponse> {
     validateEndpointInput(input);
+    const ssrf = simulateMockSsrfCheck(input.url.trim());
+    if (!ssrf.allowed) {
+      throw new ApiHttpError(422, 'validation_error', 'Validation failed', [
+        { field: 'url', message: ssrf.reason ?? 'URL blocked by SSRF egress policy' },
+      ]);
+    }
     const createdAt = new Date().toISOString();
     const endpoint: Endpoint = {
       id: makeUuid(),
@@ -1013,11 +1308,59 @@ export const mockApi = {
       status: 'active',
       timeout_ms: input.timeout_ms ?? 10000,
       created_at: createdAt,
+      circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
     };
     store.endpoints = [endpoint, ...store.endpoints];
     return {
       ...endpoint,
       secret: generateSecret(),
+    };
+  },
+
+  async rotateEndpointSecret(
+    endpointId: string,
+    overlapSecs = 86400,
+  ): Promise<RotateSecretResponse> {
+    if (!Number.isInteger(overlapSecs) || overlapSecs < 0 || overlapSecs > 604800) {
+      throw new ApiHttpError(422, 'validation_error', 'Validation failed', [
+        { field: 'overlap_secs', message: 'overlap_secs must be between 0 and 604800' },
+      ]);
+    }
+    const found = store.endpoints.find((ep) => ep.id === endpointId);
+    if (!found) {
+      throw new ApiHttpError(404, 'not_found', `Endpoint ${endpointId} not found.`);
+    }
+    return { secret: generateSecret() };
+  },
+
+  async resetEndpointCircuit(endpointId: string): Promise<Endpoint> {
+    const idx = store.endpoints.findIndex((ep) => ep.id === endpointId);
+    if (idx === -1) {
+      throw new ApiHttpError(404, 'not_found', `Endpoint ${endpointId} not found.`);
+    }
+    const ep = store.endpoints[idx];
+    const updated: Endpoint = {
+      ...ep,
+      status: ep.status === 'disabled' ? 'disabled' : 'active',
+      circuit: { state: 'closed', consecutive_failures: 0, open_until: null },
+    };
+    store.endpoints[idx] = updated;
+    emitMockSse({
+      type: 'endpoint.circuit',
+      endpoint_id: updated.id,
+      circuit: updated.circuit,
+    });
+    return updated;
+  },
+
+  async checkSsrf(url: string): Promise<SsrfCheckResponse> {
+    return simulateMockSsrfCheck(url);
+  },
+
+  subscribeMockStream(onEvent: (ev: MockSseEvent) => void): () => void {
+    mockSseListeners.add(onEvent);
+    return () => {
+      mockSseListeners.delete(onEvent);
     };
   },
 

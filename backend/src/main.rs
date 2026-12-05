@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("running database migrations");
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let state = AppState::with_redis_url(pool.clone(), &config.redis_url)?;
+    let state = AppState::from_config(pool.clone(), &config)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let worker_handle = if config.worker_enabled {
@@ -41,11 +41,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_millis(config.worker_poll_ms),
             config.lease_secs,
             retry_policy,
-        );
+        )
+        .with_ssrf(state.ssrf.clone())
+        .with_circuit_breaker(config.circuit_breaker)
+        .with_sse(state.sse.clone());
         tracing::info!(
             concurrency = config.worker_concurrency,
             poll_ms = config.worker_poll_ms,
             lease_secs = config.lease_secs,
+            allow_private_targets = config.ssrf.allow_private_targets,
+            cb_failure_threshold = config.circuit_breaker.failure_threshold,
+            cb_open_secs = config.circuit_breaker.open_secs,
+            cb_max_open_secs = config.circuit_breaker.max_open_secs,
             "starting background delivery worker"
         );
         Some(tokio::spawn(run_worker(

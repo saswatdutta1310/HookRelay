@@ -10,6 +10,7 @@ export const ErrorClassSchema = z.enum([
   'timeout',
   'http_4xx',
   'http_5xx',
+  'blocked',
   'other',
 ]);
 export type ErrorClass = z.infer<typeof ErrorClassSchema>;
@@ -22,12 +23,23 @@ export const EndpointStatusSchema = z.enum([
 ]);
 export type EndpointStatus = z.infer<typeof EndpointStatusSchema>;
 
+export const CircuitStateSchema = z.enum(['closed', 'open', 'half_open']);
+export type CircuitState = z.infer<typeof CircuitStateSchema>;
+
+export const EndpointCircuitSchema = z.object({
+  state: CircuitStateSchema,
+  consecutive_failures: z.number().int().nonnegative(),
+  open_until: z.iso.datetime({ offset: true }).nullable(),
+});
+export type EndpointCircuit = z.infer<typeof EndpointCircuitSchema>;
+
 export const DeliveryStateSchema = z.enum([
   'pending',
   'delivering',
   'retrying',
   'succeeded',
   'dead',
+  'blocked',
 ]);
 export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 
@@ -37,6 +49,7 @@ export const ApiErrorCodeSchema = z.enum([
   'not_found',
   'idempotency_conflict',
   'invalid_state',
+  'service_unavailable',
   'internal',
 ]);
 export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
@@ -70,6 +83,7 @@ export const EndpointSchema = z.object({
   status: EndpointStatusSchema,
   timeout_ms: z.number().int().min(1000).max(30000),
   created_at: z.iso.datetime({ offset: true }),
+  circuit: EndpointCircuitSchema,
 });
 export type Endpoint = z.infer<typeof EndpointSchema>;
 
@@ -86,6 +100,53 @@ export const CreateEndpointResponseSchema = EndpointSchema.extend({
 });
 export type CreateEndpointResponse = z.infer<typeof CreateEndpointResponseSchema>;
 
+export const RotateSecretRequestSchema = z.object({
+  overlap_secs: z.number().int().min(0).max(604800).optional(),
+});
+export type RotateSecretRequest = z.infer<typeof RotateSecretRequestSchema>;
+
+export const RotateSecretResponseSchema = z.object({
+  secret: z.string().startsWith('whsec_'),
+});
+export type RotateSecretResponse = z.infer<typeof RotateSecretResponseSchema>;
+
+export const SsrfCategorySchema = z.enum([
+  'public',
+  'loopback',
+  'private',
+  'link_local',
+  'cloud_metadata',
+  'cgnat',
+  'unspecified',
+  'multicast',
+  'reserved',
+  'ipv6_ula',
+  'ipv6_embedded_v4',
+  'bad_scheme',
+  'bad_port',
+  'credentials',
+  'unresolvable',
+]);
+export type SsrfCategory = z.infer<typeof SsrfCategorySchema>;
+
+export const ResolvedIpVerdictSchema = z.object({
+  ip: z.string(),
+  allowed: z.boolean(),
+  category: SsrfCategorySchema,
+});
+export type ResolvedIpVerdict = z.infer<typeof ResolvedIpVerdictSchema>;
+
+export const SsrfCheckResponseSchema = z.object({
+  url: z.string(),
+  allowed: z.boolean(),
+  allow_private_targets: z.boolean(),
+  host: z.string().nullable(),
+  resolved: z.array(ResolvedIpVerdictSchema),
+  reason: z.string().nullable(),
+  category: SsrfCategorySchema.nullable().optional(),
+});
+export type SsrfCheckResponse = z.infer<typeof SsrfCheckResponseSchema>;
+
 export const EventSchema = z.object({
   id: z.uuid(),
   type: z.string().regex(EVENT_TYPE_REGEX),
@@ -100,6 +161,7 @@ export const DeliveryCountsSchema = z.object({
   retrying: z.number().int().nonnegative(),
   succeeded: z.number().int().nonnegative(),
   dead: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
 });
 export type DeliveryCounts = z.infer<typeof DeliveryCountsSchema>;
 
@@ -151,6 +213,7 @@ export const AttemptSchema = z.object({
   duration_ms: z.number().int().nonnegative(),
   http_status: z.number().int().nullable(),
   error_class: ErrorClassSchema,
+  error_detail: z.string().nullable(),
   response_snippet: z.string().nullable(),
   next_retry_at: z.iso.datetime({ offset: true }).nullable(),
 });
@@ -214,8 +277,27 @@ export const ERROR_CLASS_EXPLANATIONS: Record<ErrorClass, string> = {
   timeout: 'The endpoint did not respond in time.',
   http_4xx: 'The endpoint rejected the request (client error).',
   http_5xx: 'The endpoint failed (server error).',
+  blocked: 'Blocked by SSRF egress policy.',
   other: 'Unexpected error; see the response snippet.',
 };
+
+export const SseDeliveryUpdatedSchema = z.object({
+  delivery: DeliverySchema,
+});
+
+export const SseAttemptCreatedSchema = z.object({
+  delivery_id: z.uuid(),
+  attempt: AttemptSchema,
+});
+
+export const SseEndpointCircuitSchema = z.object({
+  endpoint_id: z.uuid(),
+  circuit: EndpointCircuitSchema,
+});
+
+export const SseEventCreatedSchema = z.object({
+  event: EventSchema,
+});
 
 export class ApiHttpError extends Error {
   readonly status: number;

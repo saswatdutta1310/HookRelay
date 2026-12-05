@@ -1,4 +1,9 @@
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -11,7 +16,29 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::sse::SseHub;
+use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
 use hookrelay::{AppState, build_app};
+
+struct StubPublicDns;
+
+impl DnsLookup for StubPublicDns {
+    fn lookup<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            if host == "example.com" {
+                let ip: IpAddr = "93.184.216.34".parse().unwrap();
+                Ok(vec![SocketAddr::new(ip, port)])
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "unknown host"))
+            }
+        })
+    }
+}
 
 async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>) {
     let database_url = std::env::var("DATABASE_URL")
@@ -29,7 +56,20 @@ async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>) {
         .await
         .expect("run migrations");
 
-    let state = AppState::new(pool.clone()).expect("build AppState");
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let ssrf = Arc::new(SsrfGuard::with_lookup(
+        SsrfConfig::default(),
+        Arc::new(StubPublicDns),
+    ));
+    let state = AppState::with_components(
+        pool.clone(),
+        &redis_url,
+        ssrf,
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .expect("build AppState");
     let app = build_app(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -81,6 +121,7 @@ async fn endpoints_crud_and_secret_once_flow() {
         "status",
         "timeout_ms",
         "created_at",
+        "circuit",
         "secret",
     ]
     .into_iter()
@@ -129,6 +170,7 @@ async fn endpoints_crud_and_secret_once_flow() {
         "status",
         "timeout_ms",
         "created_at",
+        "circuit",
     ]
     .into_iter()
     .map(String::from)

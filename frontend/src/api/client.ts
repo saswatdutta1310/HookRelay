@@ -15,7 +15,14 @@ import {
   EventListResponseSchema,
   EventSchema,
   HealthzResponseSchema,
+  RotateSecretResponseSchema,
+  SseAttemptCreatedSchema,
+  SseDeliveryUpdatedSchema,
+  SseEndpointCircuitSchema,
+  SseEventCreatedSchema,
+  SsrfCheckResponseSchema,
   StatsResponseSchema,
+  type Attempt,
   type AttemptListResponse,
   type BulkReplayRequest,
   type BulkReplayResponse,
@@ -27,11 +34,14 @@ import {
   type DeliveryListParams,
   type DeliveryListResponse,
   type Endpoint,
+  type EndpointCircuit,
   type EndpointListResponse,
   type Event,
   type EventListResponse,
   type HealthzResponse,
   type PaginationParams,
+  type RotateSecretResponse,
+  type SsrfCheckResponse,
   type StatsResponse,
 } from './types';
 
@@ -283,5 +293,157 @@ export const apiClient = {
       ? await mockApi.getStats()
       : await requestJson('/v1/stats', StatsResponseSchema);
     return validateResponse(StatsResponseSchema, data, 'GET /v1/stats');
+  },
+
+  async rotateEndpointSecret(
+    endpointId: string,
+    overlapSecs?: number,
+  ): Promise<RotateSecretResponse> {
+    const body = overlapSecs === undefined ? {} : { overlap_secs: overlapSecs };
+    const data = USE_MOCK
+      ? await mockApi.rotateEndpointSecret(endpointId, overlapSecs)
+      : await requestJson(
+          `/v1/endpoints/${encodeURIComponent(endpointId)}/rotate-secret`,
+          RotateSecretResponseSchema,
+          {
+            method: 'POST',
+            body: JSON.stringify(body),
+          },
+        );
+    return validateResponse(
+      RotateSecretResponseSchema,
+      data,
+      `POST /v1/endpoints/${endpointId}/rotate-secret`,
+    );
+  },
+
+  async resetEndpointCircuit(endpointId: string): Promise<Endpoint> {
+    const data = USE_MOCK
+      ? await mockApi.resetEndpointCircuit(endpointId)
+      : await requestJson(
+          `/v1/endpoints/${encodeURIComponent(endpointId)}/circuit/reset`,
+          EndpointSchema,
+          { method: 'POST' },
+        );
+    return validateResponse(
+      EndpointSchema,
+      data,
+      `POST /v1/endpoints/${endpointId}/circuit/reset`,
+    );
+  },
+
+  async checkSsrf(url: string): Promise<SsrfCheckResponse> {
+    const data = USE_MOCK
+      ? await mockApi.checkSsrf(url)
+      : await requestJson('/v1/ssrf/check', SsrfCheckResponseSchema, {
+          method: 'POST',
+          body: JSON.stringify({ url }),
+        });
+    return validateResponse(SsrfCheckResponseSchema, data, 'POST /v1/ssrf/check');
+  },
+
+  subscribeStream(
+    handlers: {
+      onDeliveryUpdated?: (delivery: Delivery) => void;
+      onAttemptCreated?: (deliveryId: string, attempt: Attempt) => void;
+      onEndpointCircuit?: (endpointId: string, circuit: EndpointCircuit) => void;
+      onEventCreated?: (event: Event) => void;
+      onResync?: () => void;
+      onStatusChange?: (status: 'connected' | 'reconnecting' | 'closed') => void;
+    },
+    endpointId?: string,
+  ): () => void {
+    if (USE_MOCK) {
+      handlers.onStatusChange?.('connected');
+      const unsub = mockApi.subscribeMockStream((ev) => {
+        if (ev.type === 'delivery.updated') {
+          if (!endpointId || ev.delivery.endpoint_id === endpointId) {
+            handlers.onDeliveryUpdated?.(ev.delivery);
+          }
+        } else if (ev.type === 'attempt.created') {
+          handlers.onAttemptCreated?.(ev.delivery_id, ev.attempt);
+        } else if (ev.type === 'endpoint.circuit') {
+          if (!endpointId || ev.endpoint_id === endpointId) {
+            handlers.onEndpointCircuit?.(ev.endpoint_id, ev.circuit);
+          }
+        } else if (ev.type === 'event.created') {
+          handlers.onEventCreated?.(ev.event);
+        } else if (ev.type === 'resync') {
+          handlers.onResync?.();
+        }
+      });
+      return () => {
+        unsub();
+        handlers.onStatusChange?.('closed');
+      };
+    }
+
+    if (typeof EventSource === 'undefined') {
+      handlers.onStatusChange?.('reconnecting');
+      return () => {};
+    }
+
+    const query = buildQueryString({ endpoint_id: endpointId });
+    const es = new EventSource(`/v1/stream${query}`);
+
+    es.onopen = () => {
+      handlers.onStatusChange?.('connected');
+    };
+    es.onerror = () => {
+      handlers.onStatusChange?.('reconnecting');
+    };
+
+    es.addEventListener('delivery.updated', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseDeliveryUpdatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onDeliveryUpdated?.(parsed.data.delivery);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('attempt.created', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseAttemptCreatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onAttemptCreated?.(parsed.data.delivery_id, parsed.data.attempt);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('endpoint.circuit', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseEndpointCircuitSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onEndpointCircuit?.(parsed.data.endpoint_id, parsed.data.circuit);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('event.created', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseEventCreatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onEventCreated?.(parsed.data.event);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('resync', () => {
+      handlers.onResync?.();
+    });
+
+    return () => {
+      es.close();
+      handlers.onStatusChange?.('closed');
+    };
   },
 };

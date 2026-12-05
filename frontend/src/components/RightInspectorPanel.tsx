@@ -7,11 +7,13 @@ import {
   type CreateEndpointResponse,
   type CreateEventResult,
   type Delivery,
+  type Endpoint,
   type EventListItem,
 } from '../api/types';
 import { formatIso } from '../utils/format';
 import type { InspectorTarget } from './CenterStreamPanel';
 import { DeliveryTimelineWaterfall } from './DeliveryTimelineWaterfall';
+import { EndpointDetailSection } from './EndpointDetailSection';
 import { OneTimeSecretCard } from './OneTimeSecretCard';
 import { RegisterEndpointForm } from './RegisterEndpointForm';
 import { SendEventForm } from './SendEventForm';
@@ -30,6 +32,8 @@ export interface EphemeralSecret {
 interface RightInspectorPanelProps {
   target: InspectorTarget;
   events: EventListItem[];
+  endpoints?: Endpoint[];
+  liveAttemptTick?: number;
   oneTimeSecret: EphemeralSecret | null;
   replayingId: string | null;
   onCloseDrawer: () => void;
@@ -37,6 +41,12 @@ interface RightInspectorPanelProps {
   onReplayDelivery: (deliveryId: string) => void;
   onFilterDeliveriesByEvent: (eventId: string) => void;
   onEndpointCreated: (response: CreateEndpointResponse) => void;
+  onEndpointUpdated?: (updated: Endpoint) => void;
+  onNotify?: (
+    variant: 'success' | 'info' | 'warning' | 'error',
+    title: string,
+    message?: string,
+  ) => void;
   onEventSent: (result: CreateEventResult) => void;
   onEventDeliveriesUpdated?: (eventId: string, deliveries: Delivery[]) => void;
   onCancelComposer: () => void;
@@ -46,6 +56,8 @@ interface RightInspectorPanelProps {
 export function RightInspectorPanel({
   target,
   events,
+  endpoints = [],
+  liveAttemptTick = 0,
   oneTimeSecret,
   replayingId,
   onCloseDrawer,
@@ -53,6 +65,8 @@ export function RightInspectorPanel({
   onReplayDelivery,
   onFilterDeliveriesByEvent,
   onEndpointCreated,
+  onEndpointUpdated,
+  onNotify,
   onEventSent,
   onEventDeliveriesUpdated,
   onCancelComposer,
@@ -106,7 +120,7 @@ export function RightInspectorPanel({
     return () => {
       cancelled = true;
     };
-  }, [deliveryId, deliveryAttemptCount, deliveryState]);
+  }, [deliveryId, deliveryAttemptCount, deliveryState, liveAttemptTick]);
 
   useEffect(() => {
     if (!eventId) return;
@@ -156,6 +170,10 @@ export function RightInspectorPanel({
   const linkedDeliveryEvent =
     target?.kind === 'delivery'
       ? events.find((ev) => ev.id === target.item.event_id)
+      : undefined;
+  const linkedDeliveryEndpoint =
+    target?.kind === 'delivery'
+      ? endpoints.find((ep) => ep.id === target.item.endpoint_id)
       : undefined;
 
   const drawerTitle =
@@ -342,6 +360,7 @@ export function RightInspectorPanel({
                 <DeliveryTimelineWaterfall
                   delivery={target.item}
                   attempts={attempts}
+                  endpoint={linkedDeliveryEndpoint}
                   loading={attemptsLoading}
                   replayingId={replayingId}
                   selectedAttemptId={selectedAttemptId}
@@ -395,9 +414,16 @@ export function RightInspectorPanel({
 
                           <div className="mt-2 flex flex-wrap items-start gap-2 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel)] p-2.5 text-xs">
                             <ErrorClassBadge errorClass={attempt.error_class} />
-                            <p className="min-w-0 flex-1 leading-snug text-[var(--hr-text-muted)]">
-                              {ERROR_CLASS_EXPLANATIONS[attempt.error_class]}
-                            </p>
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <p className="leading-snug text-[var(--hr-text-muted)]">
+                                {ERROR_CLASS_EXPLANATIONS[attempt.error_class]}
+                              </p>
+                              {attempt.error_detail && (
+                                <p className="break-words font-mono text-[11px] text-fuchsia-700 dark:text-fuchsia-300">
+                                  {attempt.error_detail}
+                                </p>
+                              )}
+                            </div>
                           </div>
 
                           <p className="mt-2 font-mono text-[11px] text-[var(--hr-text-subtle)]">
@@ -574,6 +600,13 @@ export function RightInspectorPanel({
                     </dd>
                   </div>
                 </dl>
+
+                <EndpointDetailSection
+                  key={target.item.id}
+                  endpoint={target.item}
+                  onEndpointUpdated={(updated) => onEndpointUpdated?.(updated)}
+                  onNotify={(v, t, m) => onNotify?.(v, t, m)}
+                />
               </>
             )}
           </div>
