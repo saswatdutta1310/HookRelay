@@ -454,3 +454,33 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 24 integration tests (60 passed, 0 failed).
+
+---
+
+## Task C7: Live Full-Stack Demo Walkthrough (`VITE_USE_MOCK=false`) & Backlog Polish
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — sequenced `main` pull, live full-stack browser walkthrough of `docs/DEMO.md`, tracing/clippy audit, edge-case integration tests, and quality gate verification.
+  - `rust-testing` & `test-driven-development` — added integration tests for malformed `Idempotency-Key` headers (`""`, whitespace, >255 chars, HTAB control char, non-ASCII UTF-8, duplicate headers, 255-char boundary), >2 MiB oversized request bodies across `/v1/endpoints`, `/v1/events`, and `/v1/deliveries/replay` + >256 KB event `data`, and concurrent single (`16`-way) & bulk (`8`-way) replay races.
+  - `verification-before-completion` — walked all browser scenes in `docs/DEMO.md` in headless Firefox (`VITE_USE_MOCK=false` on `:5173`, `backend` on `:8080`, `tools/receiver` on `:9000`, Postgres 16, Redis 7), ran `./scripts/smoke.sh`, `./scripts/smoke_m2.sh --spawn-backend`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` after final edits.
+- **Dependencies added (`cargo add`)**: None.
+- **Findings**:
+  - Zero contract mismatches or backend/frontend bugs found across Scenes 1–6 of `docs/DEMO.md`: health/Redis indicator, `GET /v1/stats`, Lab `/r/demo` registration + one-time `whsec_` secret reveal, `100% 503` failure injection, `"Send twice"` (`202` -> `200` + `Idempotent-Replayed: true`), `409 idempotency_conflict` banner, live retrying countdowns, Delivery Timeline Waterfall (`Backoff gap:`, `Text list` toggle), `dead: attempts exhausted`, bulk dead-letter replay -> `succeeded` (`HTTP 200`), and `./scripts/smoke.sh`.
+  - Headless Firefox reported `0` console errors and `0` unexpected HTTP `>= 400` responses (only the intentional Scene 3b `409` conflict on `POST /v1/events`).
+- **Backlog completed**:
+  - **Tracing polish**: added structured `tracing` events without secrets/payloads for idempotent event replays (`debug`), `idempotency_conflict` mismatches (`warn`), single/bulk dead-letter replays (`info` / `debug`), expired lease recovery (`warn` in `services/worker.rs`), and dead-letter exhaustion (`warn` in `services/worker.rs`).
+  - **Clippy cleanups**: replaced integer `as` casts in `models.rs` (`build_page`) and `services/delivery.rs` (`deliver_to_endpoint`) with `usize::try_from` / `u64::try_from`, and simplified `map().unwrap_or()` to `map_or()` in `services/events.rs`.
+  - **Extra edge-case tests** (`backend/tests/milestone2.rs`):
+    - `malformed_idempotency_key_headers_return_422_validation_error`
+    - `oversized_bodies_on_endpoints_events_and_bulk_replay_return_spec_envelopes`
+    - `concurrent_single_and_bulk_replay_races_do_not_double_replay`
+- **Assumptions**:
+  - Used headless Firefox WebDriver BiDi (`firefox --headless --remote-debugging-port=9224`) from the scratch directory so `frontend/` and `tools/` files stayed untouched.
+- **Verification**:
+  - Live browser walkthrough (`backend` `:8080` + `tools/receiver` `:9000` + Vite `VITE_USE_MOCK=false` `:5173` + headless Firefox) -> `[walkthrough] PASS: Full Milestone 2 Definition of Done demo walkthrough succeeded cleanly!` (0 console errors, 0 unexpected HTTP >= 400).
+  - `./scripts/smoke.sh` (against live backend) -> exit 0 (`[smoke] PASS: All Milestone 2 smoke checks succeeded!`).
+  - `./scripts/smoke_m2.sh --spawn-backend` (post-edit) -> exit 0 (`[smoke_m2] PASS: All Milestone 2 demo smoke checks succeeded!`).
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 27 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (63 passed, 0 failed).

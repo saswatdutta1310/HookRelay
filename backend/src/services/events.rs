@@ -226,9 +226,7 @@ pub fn validate_create_event(req: &CreateEventRequest) -> Result<ValidatedEvent,
             Value::Null
         }
         Some(val) => {
-            let encoded_len = serde_json::to_vec(val)
-                .map(|bytes| bytes.len())
-                .unwrap_or(usize::MAX);
+            let encoded_len = serde_json::to_vec(val).map_or(usize::MAX, |bytes| bytes.len());
             if encoded_len > MAX_EVENT_DATA_BYTES {
                 details.push(ErrorDetail {
                     field: "data".to_string(),
@@ -411,6 +409,12 @@ pub async fn create_event(
             .ok_or_else(|| {
                 AppError::internal("idempotency conflict detected without existing event")
             })?;
+        tracing::debug!(
+            event_id = %existing.event.id,
+            event_type = %existing.event.event_type,
+            delivery_count = existing.deliveries.len(),
+            "replayed idempotent event"
+        );
         return Ok(CreateEventOutcome {
             response: existing,
             replayed: true,
@@ -509,6 +513,10 @@ async fn lookup_idempotent_event(
     };
 
     if row.request_hash.as_deref() != Some(request_hash) {
+        tracing::warn!(
+            event_id = %row.id,
+            "idempotency key reused with different request payload"
+        );
         return Err(AppError::conflict(
             "idempotency_conflict",
             "Idempotency-Key has already been used with a different request payload",
@@ -731,6 +739,7 @@ pub async fn replay_delivery(
     .await?;
 
     if updated.is_some() {
+        tracing::info!(delivery_id = %delivery_id, "replayed dead delivery");
         return get_delivery(pool, delivery_id).await;
     }
 
@@ -742,10 +751,17 @@ pub async fn replay_delivery(
 
     match current_state {
         None => Err(AppError::not_found("Delivery not found")),
-        Some(state) => Err(AppError::conflict(
-            "invalid_state",
-            format!("Delivery is in '{state}' state; only 'dead' deliveries can be replayed"),
-        )),
+        Some(state) => {
+            tracing::debug!(
+                delivery_id = %delivery_id,
+                current_state = %state,
+                "rejected single delivery replay in non-dead state"
+            );
+            Err(AppError::conflict(
+                "invalid_state",
+                format!("Delivery is in '{state}' state; only 'dead' deliveries can be replayed"),
+            ))
+        }
     }
 }
 
@@ -817,6 +833,14 @@ pub async fn bulk_replay_deliveries(
     .bind(default_max_attempts)
     .fetch_one(pool)
     .await?;
+
+    tracing::info!(
+        replayed,
+        endpoint_id = ?endpoint_id,
+        event_id = ?event_id,
+        has_created_since = created_since.is_some(),
+        "bulk replayed dead deliveries"
+    );
 
     Ok(BulkReplayResponse { replayed })
 }

@@ -112,7 +112,8 @@ pub async fn deliver_to_endpoint(
         };
     }
 
-    let timeout = Duration::from_millis(target.timeout_ms.max(1) as u64);
+    let timeout_ms = u64::try_from(target.timeout_ms.max(1)).unwrap_or(1);
+    let timeout = Duration::from_millis(timeout_ms);
     let envelope = WebhookEnvelope {
         event_type: target.event_type,
         timestamp: target.event_created_at.to_rfc3339(),

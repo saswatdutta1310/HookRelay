@@ -129,7 +129,7 @@ pub fn build_page<T>(
     limit: i64,
     cursor_of: impl FnOnce(&T) -> Cursor,
 ) -> PageResponse<T> {
-    let limit_usize = limit as usize;
+    let limit_usize = usize::try_from(limit).unwrap_or(0);
     let has_more = rows.len() > limit_usize;
     if has_more {
         rows.truncate(limit_usize);

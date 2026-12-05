@@ -130,16 +130,28 @@ pub async fn claim_deliveries(
     .await?;
 
     for item in &claimed {
-        tracing::debug!(
-            delivery_id = %item.delivery_id,
-            event_id = %item.event_id,
-            endpoint_id = %item.endpoint_id,
-            next_attempt_no = item.attempt_count + 1,
-            from_state = %item.previous_state,
-            to_state = "delivering",
-            recovered_lease = item.recovered_lease,
-            "claimed delivery"
-        );
+        if item.recovered_lease {
+            tracing::warn!(
+                delivery_id = %item.delivery_id,
+                event_id = %item.event_id,
+                endpoint_id = %item.endpoint_id,
+                next_attempt_no = item.attempt_count + 1,
+                from_state = %item.previous_state,
+                to_state = "delivering",
+                "recovered expired delivery lease"
+            );
+        } else {
+            tracing::debug!(
+                delivery_id = %item.delivery_id,
+                event_id = %item.event_id,
+                endpoint_id = %item.endpoint_id,
+                next_attempt_no = item.attempt_count + 1,
+                from_state = %item.previous_state,
+                to_state = "delivering",
+                recovered_lease = false,
+                "claimed delivery"
+            );
+        }
     }
 
     Ok(claimed)
@@ -237,19 +249,33 @@ pub async fn process_claimed_delivery(
 
     tx.commit().await?;
 
-    tracing::debug!(
-        delivery_id = %claimed.delivery_id,
-        event_id = %claimed.event_id,
-        endpoint_id = %claimed.endpoint_id,
-        attempt_no,
-        from_state = "delivering",
-        to_state = next_state,
-        http_status = ?outcome.http_status,
-        error_class,
-        duration_ms = outcome.duration_ms,
-        next_retry_at = ?next_retry_at,
-        "recorded delivery attempt and transitioned state"
-    );
+    if next_state == "dead" {
+        tracing::warn!(
+            delivery_id = %claimed.delivery_id,
+            event_id = %claimed.event_id,
+            endpoint_id = %claimed.endpoint_id,
+            attempt_no,
+            max_attempts = claimed.max_attempts,
+            http_status = ?outcome.http_status,
+            error_class,
+            duration_ms = outcome.duration_ms,
+            "delivery exhausted max attempts and moved to dead"
+        );
+    } else {
+        tracing::debug!(
+            delivery_id = %claimed.delivery_id,
+            event_id = %claimed.event_id,
+            endpoint_id = %claimed.endpoint_id,
+            attempt_no,
+            from_state = "delivering",
+            to_state = next_state,
+            http_status = ?outcome.http_status,
+            error_class,
+            duration_ms = outcome.duration_ms,
+            next_retry_at = ?next_retry_at,
+            "recorded delivery attempt and transitioned state"
+        );
+    }
 
     Ok(())
 }

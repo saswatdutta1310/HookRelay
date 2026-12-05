@@ -2092,3 +2092,301 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
     server.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn malformed_idempotency_key_headers_return_422_validation_error() {
+    use reqwest::header::HeaderValue;
+
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    let over_255 = "k".repeat(256);
+    let invalid_cases: Vec<(&str, HeaderValue)> = vec![
+        ("empty", HeaderValue::from_static("")),
+        ("whitespace_only", HeaderValue::from_static("   \t ")),
+        (
+            "too_long_256",
+            HeaderValue::from_str(&over_255).expect("valid header bytes"),
+        ),
+        (
+            "tab_control_char",
+            HeaderValue::from_bytes(b"bad\tkey").expect("valid HTTP header bytes with HTAB"),
+        ),
+        (
+            "non_ascii_utf8",
+            HeaderValue::from_bytes("café".as_bytes()).expect("valid opaque header bytes"),
+        ),
+    ];
+
+    for (label, hdr_val) in invalid_cases {
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .header("Idempotency-Key", hdr_val)
+            .json(&json!({ "type": "order.created", "data": { "case": label } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for malformed Idempotency-Key ({label})"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "validation_error");
+        assert_eq!(body["error"]["details"][0]["field"], "idempotency_key");
+    }
+
+    // Duplicate Idempotency-Key headers must also return 422 validation_error.
+    let dup_resp = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", "key-one")
+        .header("Idempotency-Key", "key-two")
+        .json(&json!({ "type": "order.created", "data": { "case": "dup_hdr" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let dup_body: Value = dup_resp.json().await.unwrap();
+    assert_eq!(dup_body["error"]["code"], "validation_error");
+    assert_eq!(dup_body["error"]["details"][0]["field"], "idempotency_key");
+
+    let persisted_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted_count, 0);
+
+    // Boundary: exact 255-char printable ASCII key succeeds with 202 then 200 replay.
+    let exact_255 = "k".repeat(255);
+    let first = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &exact_255)
+        .json(&json!({ "type": "order.created", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    let replay = client
+        .post(format!("{base}/v1/events"))
+        .header("Idempotency-Key", &exact_255)
+        .json(&json!({ "type": "order.created", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        replay
+            .headers()
+            .get("idempotent-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn oversized_bodies_on_endpoints_events_and_bulk_replay_return_spec_envelopes() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    // >2 MiB body on POST /v1/endpoints, POST /v1/events, and POST /v1/deliveries/replay
+    // must be rejected cleanly with 400 bad_request JSON envelopes (no plain-text 413).
+    let huge_pad = "x".repeat(2_200_000);
+    let oversized_cases = [
+        (
+            format!("{base}/v1/endpoints"),
+            format!(r#"{{"url":"https://example.com/hook","description":"{huge_pad}"}}"#),
+        ),
+        (
+            format!("{base}/v1/events"),
+            format!(r#"{{"type":"order.created","data":{{"blob":"{huge_pad}"}}}}"#),
+        ),
+        (
+            format!("{base}/v1/deliveries/replay"),
+            format!(r#"{{"endpoint_id":"{huge_pad}"}}"#),
+        ),
+    ];
+
+    for (url, raw_body) in oversized_cases {
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(raw_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "url: {url}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert!(body["error"]["details"].is_array());
+    }
+
+    // Event data >256 KB but under 2 MiB returns 422 validation_error on field "data".
+    let over_256kb = "y".repeat(256 * 1024);
+    let event_resp = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.created", "data": { "blob": over_256kb } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(event_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let event_body: Value = event_resp.json().await.unwrap();
+    assert_eq!(event_body["error"]["code"], "validation_error");
+    assert_eq!(event_body["error"]["details"][0]["field"], "data");
+
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_single_and_bulk_replay_races_do_not_double_replay() {
+    let db = IsolatedDb::new().await;
+    let redis_url =
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+    let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
+    let client = Client::new();
+
+    let ep_id = register_endpoint(&client, &base, "https://example.com/replay-race").await;
+    let ev_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'race.test', '{}'::jsonb)")
+        .bind(ev_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Part A: 16 concurrent single replays against the same dead delivery.
+    let single_dead_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         VALUES ($1, $2, $3, 'dead', 3, 3, 'http_5xx')",
+    )
+    .bind(single_dead_id)
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for attempt_no in 1..=3 {
+        sqlx::query(
+            "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, response_snippet) \
+             VALUES ($1, $2, $3, now(), 15, 503, 'http_5xx', 'down')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(single_dead_id)
+        .bind(attempt_no)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let n_single = 16;
+    let single_barrier = Arc::new(tokio::sync::Barrier::new(n_single));
+    let mut single_handles = Vec::with_capacity(n_single);
+    for _ in 0..n_single {
+        let c = client.clone();
+        let b = base.clone();
+        let bar = Arc::clone(&single_barrier);
+        single_handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            let resp = c
+                .post(format!("{b}/v1/deliveries/{single_dead_id}/replay"))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap();
+            (status, body)
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut conflict_count = 0usize;
+    for h in single_handles {
+        let (status, body) = h.await.unwrap();
+        if status == StatusCode::OK {
+            ok_count += 1;
+            assert_eq!(body["state"], "pending");
+            assert_eq!(body["attempt_count"], 3);
+            assert_eq!(body["max_attempts"], 11);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], "invalid_state");
+            conflict_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one concurrent replay may win");
+    assert_eq!(conflict_count, n_single - 1);
+
+    let preserved_attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM delivery_attempts WHERE delivery_id = $1")
+            .bind(single_dead_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(preserved_attempts, 3);
+
+    // Part B: 8 concurrent bulk replays over 10 dead deliveries for the same endpoint.
+    let bulk_ids: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         SELECT id, $2, $3, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
+    )
+    .bind(&bulk_ids)
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let n_bulk = 8;
+    let bulk_barrier = Arc::new(tokio::sync::Barrier::new(n_bulk));
+    let mut bulk_handles = Vec::with_capacity(n_bulk);
+    for _ in 0..n_bulk {
+        let c = client.clone();
+        let b = base.clone();
+        let bar = Arc::clone(&bulk_barrier);
+        bulk_handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            let resp = c
+                .post(format!("{b}/v1/deliveries/replay"))
+                .json(&json!({ "endpoint_id": ep_id }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = resp.json().await.unwrap();
+            body["replayed"].as_i64().unwrap()
+        }));
+    }
+
+    let mut total_replayed = 0i64;
+    for h in bulk_handles {
+        total_replayed += h.await.unwrap();
+    }
+    assert_eq!(
+        total_replayed, 10,
+        "sum of concurrent bulk replays must equal exact dead count"
+    );
+
+    let remaining_dead: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliveries WHERE endpoint_id = $1 AND state = 'dead'",
+    )
+    .bind(ep_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_dead, 0);
+
+    server.abort();
+    db.cleanup().await;
+}
