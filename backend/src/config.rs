@@ -311,4 +311,19 @@ mod tests {
         assert!(parse_allowed_ports("0").is_err());
         assert!(parse_allowed_ports("80,abc").is_err());
     }
+
+    #[test]
+    fn milestone3_config_defaults_match_spec() {
+        let ssrf = SsrfConfig::default();
+        assert_eq!(ssrf.allowed_ports, vec![80, 443]);
+        assert!(!ssrf.allow_private_targets);
+        assert!(!ssrf.require_https);
+
+        let cb = CircuitBreakerConfig::default();
+        assert_eq!(cb.failure_threshold, 5);
+        assert_eq!(cb.open_secs, 60);
+        assert_eq!(cb.max_open_secs, 900);
+
+        assert_eq!(DEFAULT_SSE_MAX_CLIENTS, 100);
+    }
 }

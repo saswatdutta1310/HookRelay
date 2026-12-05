@@ -511,3 +511,39 @@
   - Live Milestone 3 E2E verification (`signing`, `rotate-secret` multi-signature overlap, `circuit` open/hold/half-open recovery, `ssrf/check`, `/v1/stream` 28 SSE events, and strict `ALLOW_PRIVATE_TARGETS=false` across all 10 Attack Lab presets) -> exit 0.
   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` (46 lib unit tests + 32 integration tests = 78 passed, 0 failed) -> see final gate check.
 
+---
+
+## Milestone 3 Kickoff / Pre-E1 Check (AGY-1)
+
+- **Git status**: Pulled `origin/main` (`Already up to date.`; local `HEAD` is `d36367a04d076774caa0d7ab7f227973d5ff9cab`, 1 commit ahead of `origin/main` `530b6d8`).
+- **Anti-Skills re-check** (`/home/dutta/agent-skills/Anti-Skills`, SHA `518d844842614ce6f033bceb02f78e29712a9b41`):
+  - **Security**: `essentials/api-security-best-practices`, `security-pentest/hunt-ssrf`, `security-pentest/threat-modeling-expert`, `security-pentest/api-security`, `databases-data/database-security`
+  - **Networking & Async/DB**: `backend-apis/rust-async-patterns`, `security-pentest/hunt-tls-network`, `databases-data/postgres-best-practices`
+  - **Testing & Verification**: `testing-qa/rust-testing`, `essentials/test-driven-development`, `essentials/systematic-debugging`, `essentials/verification-before-completion`
+- **Next task**: Ready for Task E1 upon user instruction.
+
+---
+
+## Task E1: Migration 0006, Config Values, Model Changes & Standard Webhooks Spec Review
+
+- **Status**: Complete
+- **Skills used**:
+  - `postgres-best-practices` / `migration` — verified forward-only `0006_milestone_3.sql` constraint updates and M2 -> M3 schema upgrade safety.
+  - `api-security-best-practices` / `threat-modeling-expert` — cross-checked Standard Webhooks v1.0.0 spec requirements (dot-free `webhook-id`, integer `webhook-timestamp`, constant-time verify, key length 24–64B, no redirects).
+  - `rust-testing` / `verification-before-completion` — added unit tests (`milestone3_config_defaults_match_spec`, `milestone3_models_serialize_per_spec`) and integration test (`migration_0006_applies_on_m2_database_with_circuit_and_blocked_constraints`) and verified full backend suite.
+- **Standard Webhooks spec review** (`https://raw.githubusercontent.com/standard-webhooks/standard-webhooks/main/spec/standard-webhooks.md`, v1.0.0):
+  - **Signed content & exact body bytes**: Symmetric `v1` signature uses `base64(HMAC-SHA256(key=decoded_whsec, msg="{webhook-id}.{webhook-timestamp}.{raw_body}"))`. Because whitespace or JSON re-serialization invalidates HMACs, HookRelay serializes `WebhookEnvelope` once (`serde_json::to_vec`) and sends/signs the exact same bytes.
+  - **Dot-free identifiers & per-attempt metadata**: Spec mandates `webhook-id` and `webhook-timestamp` must not contain `.` (satisfied by `evt_{uuid}` and integer unix seconds). `webhook-id` remains fixed across retries while `webhook-timestamp` and `webhook-signature` update on every attempt.
+  - **Key size & rotation**: Symmetric secrets must be 24–64 random bytes base64-encoded with `whsec_` prefix (HookRelay generates 32 bytes). Zero-downtime rotation emits space-delimited `v1,<sig>` tokens in `webhook-signature`; receivers verify all non-v2a/v1 tokens using constant-time comparison and check timestamp tolerance (300s) before treating `webhook-id` as idempotency key.
+  - **HTTP etiquette**: Redirects (`3xx`) are treated as failures (`Policy::none()`). `410 Gone` endpoint disabling is explicitly deferred to M4 per `docs/MILESTONE_3.md`.
+- **Files verified / updated**:
+  - Verified [backend/migrations/0006_milestone_3.sql](file:///home/dutta/hookrelay/backend/migrations/0006_milestone_3.sql), [backend/src/config.rs](file:///home/dutta/hookrelay/backend/src/config.rs), [backend/src/models.rs](file:///home/dutta/hookrelay/backend/src/models.rs)
+  - Updated `backend/src/config.rs` (`milestone3_config_defaults_match_spec`), `backend/src/models.rs` (`milestone3_models_serialize_per_spec`), `backend/tests/healthz.rs` (`migration_0006_applies_on_m2_database_with_circuit_and_blocked_constraints`)
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 48 unit tests + 33 integration tests = 81 passed, 0 failed.
+- **Next task**: Task E2 (Signing / Rotation / Verification helper) when requested.
+
+
+

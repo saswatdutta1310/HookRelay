@@ -267,3 +267,170 @@ async fn migration_0005_upgrades_existing_m1_data_and_migrates_failed_to_dead() 
     .await;
     admin_pool.close().await;
 }
+
+#[tokio::test]
+async fn migration_0006_applies_on_m2_database_with_circuit_and_blocked_constraints() {
+    let database_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string());
+    let schema = format!("test_m2_to_m3_{}", Uuid::new_v4().simple());
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&database_url)
+        .await
+        .expect("connect admin pool");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin_pool)
+        .await
+        .expect("create schema");
+
+    let schema_clone = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(Duration::from_secs(5))
+        .after_connect(move |conn, _meta| {
+            let s = schema_clone.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(&s)
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url)
+        .await
+        .expect("connect schema pool");
+
+    for sql in [
+        include_str!("../migrations/0001_create_endpoints.sql"),
+        include_str!("../migrations/0002_create_events.sql"),
+        include_str!("../migrations/0003_create_deliveries.sql"),
+        include_str!("../migrations/0004_create_delivery_attempts.sql"),
+        include_str!("../migrations/0005_milestone_2.sql"),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .expect("apply M1+M2 SQL");
+    }
+
+    let ep_id = Uuid::new_v4();
+    let ev_id = Uuid::new_v4();
+    let del_id = Uuid::new_v4();
+    let att_id = Uuid::new_v4();
+
+    sqlx::query("INSERT INTO endpoints (id, url) VALUES ($1, 'https://example.com/hook')")
+        .bind(ep_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, type, payload) VALUES ($1, 'order.created', '{\"id\":1}'::jsonb)",
+    )
+    .bind(ev_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, last_error_class) \
+         VALUES ($1, $2, $3, 'dead', 2, 'http_5xx')",
+    )
+    .bind(del_id)
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class) \
+         VALUES ($1, $2, 1, now(), 25, 503, 'http_5xx')",
+    )
+    .bind(att_id)
+    .bind(del_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+        "../migrations/0006_milestone_3.sql"
+    )))
+    .execute(&pool)
+    .await
+    .expect("apply M3 migration 0006 on M2 database");
+
+    #[derive(sqlx::FromRow)]
+    struct CircuitColumns {
+        circuit_state: String,
+        consecutive_failures: i32,
+        circuit_opened_at: Option<chrono::DateTime<chrono::Utc>>,
+        circuit_open_until: Option<chrono::DateTime<chrono::Utc>>,
+        circuit_probe_in_flight: bool,
+        circuit_open_count: i32,
+    }
+
+    let circuit: CircuitColumns = sqlx::query_as(
+        "SELECT circuit_state, consecutive_failures, circuit_opened_at, \
+         circuit_open_until, circuit_probe_in_flight, circuit_open_count \
+         FROM endpoints WHERE id = $1",
+    )
+    .bind(ep_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(circuit.circuit_state, "closed");
+    assert_eq!(circuit.consecutive_failures, 0);
+    assert!(circuit.circuit_opened_at.is_none());
+    assert!(circuit.circuit_open_until.is_none());
+    assert!(!circuit.circuit_probe_in_flight);
+    assert_eq!(circuit.circuit_open_count, 0);
+
+    let is_circuit_probe: bool =
+        sqlx::query_scalar("SELECT is_circuit_probe FROM deliveries WHERE id = $1")
+            .bind(del_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!is_circuit_probe);
+
+    let existing_error_detail: Option<String> =
+        sqlx::query_scalar("SELECT error_detail FROM delivery_attempts WHERE id = $1")
+            .bind(att_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(existing_error_detail.is_none());
+
+    // Blocked delivery and attempt error_class + error_detail are accepted after 0006.
+    let blocked_del_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, last_error_class) \
+         VALUES ($1, $2, $3, 'blocked', 1, 'blocked')",
+    )
+    .bind(blocked_del_id)
+    .bind(ev_id)
+    .bind(ep_id)
+    .execute(&pool)
+    .await
+    .expect("blocked delivery state and error class allowed");
+
+    sqlx::query(
+        "INSERT INTO delivery_attempts (id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, error_detail) \
+         VALUES ($1, $2, 1, now(), 2, NULL, 'blocked', 'link_local destination blocked')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(blocked_del_id)
+    .execute(&pool)
+    .await
+    .expect("blocked attempt error_class and error_detail allowed");
+
+    pool.close().await;
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE"
+    )))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
+}
