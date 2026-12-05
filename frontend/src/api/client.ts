@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { mockApi } from './mock';
+import { createMockEventSource, mockApi } from './mock';
 import {
   ApiErrorBodySchema,
   ApiHttpError,
@@ -353,38 +353,19 @@ export const apiClient = {
     },
     endpointId?: string,
   ): () => void {
-    if (USE_MOCK) {
-      handlers.onStatusChange?.('connected');
-      const unsub = mockApi.subscribeMockStream((ev) => {
-        if (ev.type === 'delivery.updated') {
-          if (!endpointId || ev.delivery.endpoint_id === endpointId) {
-            handlers.onDeliveryUpdated?.(ev.delivery);
-          }
-        } else if (ev.type === 'attempt.created') {
-          handlers.onAttemptCreated?.(ev.delivery_id, ev.attempt);
-        } else if (ev.type === 'endpoint.circuit') {
-          if (!endpointId || ev.endpoint_id === endpointId) {
-            handlers.onEndpointCircuit?.(ev.endpoint_id, ev.circuit);
-          }
-        } else if (ev.type === 'event.created') {
-          handlers.onEventCreated?.(ev.event);
-        } else if (ev.type === 'resync') {
-          handlers.onResync?.();
-        }
-      });
-      return () => {
-        unsub();
-        handlers.onStatusChange?.('closed');
-      };
-    }
-
-    if (typeof EventSource === 'undefined') {
+    if (!USE_MOCK && typeof EventSource === 'undefined') {
       handlers.onStatusChange?.('reconnecting');
       return () => {};
     }
 
     const query = buildQueryString({ endpoint_id: endpointId });
-    const es = new EventSource(`/v1/stream${query}`);
+    const es = USE_MOCK
+      ? createMockEventSource(endpointId)
+      : new EventSource(`/v1/stream${query}`);
+
+    if (USE_MOCK) {
+      handlers.onStatusChange?.('connected');
+    }
 
     es.onopen = () => {
       handlers.onStatusChange?.('connected');
