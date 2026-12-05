@@ -842,6 +842,134 @@ async fn redis_down_and_flushed_loses_nothing() {
     server3.abort();
     drop_server.abort();
 
+    // Part D: Start with Redis up via a local TCP proxy, then kill the proxy mid-run.
+    if let Ok(parsed_url) = reqwest::Url::parse(&live_redis_url.replace("redis://", "http://"))
+        && let Some(host) = parsed_url.host_str()
+    {
+        let port = parsed_url.port().unwrap_or(6379);
+        let target_addr = format!("{host}:{port}");
+        if tokio::net::TcpStream::connect(&target_addr).await.is_ok() {
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let (proxy_stop_tx, proxy_stop_rx) = watch::channel(false);
+            let target_owned = target_addr.clone();
+            let proxy_task = tokio::spawn(async move {
+                let mut stop_rx = proxy_stop_rx;
+                let mut conns = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = proxy_listener.accept() => {
+                            let Ok((mut client_sock, _)) = accepted else { break; };
+                            let target = target_owned.clone();
+                            let mut conn_stop = stop_rx.clone();
+                            conns.push(tokio::spawn(async move {
+                                if let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await {
+                                    tokio::select! {
+                                        _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream) => {}
+                                        _ = conn_stop.changed() => {}
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                }
+                for h in conns {
+                    h.abort();
+                }
+            });
+
+            let proxy_redis_url = format!("redis://{proxy_addr}");
+            let (base4, state4, server4) = start_api(db.pool.clone(), &proxy_redis_url).await;
+            let (shutdown_tx4, shutdown_rx4) = watch::channel(false);
+            let worker4 = tokio::spawn(run_worker(
+                db.pool.clone(),
+                state4.http.clone(),
+                state4.redis.clone(),
+                WorkerConfig::new(
+                    4,
+                    Duration::from_millis(60),
+                    60,
+                    RetryPolicy::new(vec![1], 10),
+                ),
+                shutdown_rx4,
+            ));
+
+            let hz_up: Value = client
+                .get(format!("{base4}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(hz_up, json!({ "status": "ok", "redis": "up" }));
+
+            // Deliver first event while Redis is healthy.
+            let ev4a: Value = client
+                .post(format!("{base4}/v1/events"))
+                .json(&json!({ "type": "redis.midrun.before_stop", "data": {} }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let del4a = ev4a["deliveries"][0]["id"].as_str().unwrap();
+
+            // Immediately stop Redis mid-run and queue another event.
+            let _ = proxy_stop_tx.send(true);
+            let _ = proxy_task.await;
+
+            let ev4b: Value = client
+                .post(format!("{base4}/v1/events"))
+                .json(&json!({ "type": "redis.midrun.after_stop", "data": {} }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let del4b = ev4b["deliveries"][0]["id"].as_str().unwrap();
+
+            let hz_down: Value = client
+                .get(format!("{base4}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(hz_down, json!({ "status": "ok", "redis": "down" }));
+
+            let deadline4 = tokio::time::Instant::now() + Duration::from_secs(5);
+            for did in [del4a, del4b] {
+                loop {
+                    let d: Value = client
+                        .get(format!("{base4}/v1/deliveries/{did}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if d["state"] == "succeeded" {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline4,
+                        "mid-run Redis stop delivery {did} did not complete: {d}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+
+            let _ = shutdown_tx4.send(true);
+            let _ = worker4.await;
+            server4.abort();
+        }
+    }
+
     mock_server.abort();
     db.cleanup().await;
 }

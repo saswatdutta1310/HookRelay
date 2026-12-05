@@ -366,3 +366,91 @@
   - `cargo fmt --check` -> exit 0.
   - `cargo clippy --all-targets -- -D warnings` -> exit 0.
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 24 integration tests across `endpoints`, `events`, `healthz`, `milestone2`, and `secret_redaction` (60 passed, 0 failed).
+
+---
+
+## RUN NOTES (Milestone 2 Complete Reference)
+
+### Prerequisites
+- Docker & Docker Compose (`docker compose`)
+- Rust stable toolchain (`cargo`, `rustc`, `rustfmt`, `clippy`)
+- `curl` and `python3` (used by `scripts/smoke.sh` and `scripts/smoke_m2.sh`)
+
+### Services & Ports
+- `5432`: PostgreSQL 16 (`hookrelay-postgres` in `docker-compose.yml`)
+- `6379`: Redis 7 (`hookrelay-redis` in `docker-compose.yml`, non-fatal `hookrelay:wake` pub/sub accelerator)
+- `8080`: HookRelay Rust backend + Tokio worker (`BIND_ADDR=0.0.0.0:8080`)
+- `9000`: Standalone Chaos Test Receiver (`tools/receiver`)
+
+### Environment Variables (`.env.example`)
+- `DATABASE_URL` (**required**, `.env.example`: `postgres://hookrelay:hookrelay@localhost:5432/hookrelay`)
+- `BIND_ADDR` (optional, default `0.0.0.0:8080`)
+- `RUST_LOG` (optional, default `info,hookrelay=debug`)
+- `REDIS_URL` (optional, default `redis://localhost:6379`)
+- `WORKER_ENABLED` (optional, default `true`)
+- `WORKER_CONCURRENCY` (optional, default `16`)
+- `WORKER_POLL_MS` (optional, default `1000`)
+- `LEASE_SECS` (optional, default `60`, must be `>= 31`)
+- `RETRY_SCHEDULE_SECS` (optional, default `10,60,300,1800,7200,21600,43200`)
+- `RETRY_AFTER_CAP_SECS` (optional, default `21600`)
+
+### Commands
+1. Start PostgreSQL 16 and Redis 7 (wait until healthy):
+   ```bash
+   docker compose up -d --wait
+   ```
+2. Run the backend + async worker (applies `0001..0005` migrations on startup):
+   ```bash
+   cd backend
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+   REDIS_URL=redis://localhost:6379 \
+   cargo run
+   ```
+   For fast local dead-letter demos (~8s exhaustion):
+   ```bash
+   cd backend
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+   REDIS_URL=redis://localhost:6379 \
+   RETRY_SCHEDULE_SECS=1,1,1,1,1,1,1 \
+   cargo run
+   ```
+3. Run the Milestone 2 smoke checks:
+   - Basic async flow against a running backend (`:8080`):
+     ```bash
+     ./scripts/smoke.sh
+     ```
+   - Full Milestone 2 demo flow (100% 503 -> 8 attempts -> `dead` -> `404`/`409` -> single & bulk replay -> `200 OK`):
+     ```bash
+     ./scripts/smoke_m2.sh --spawn-backend
+     # Or against an already running backend started with fast RETRY_SCHEDULE_SECS:
+     HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke_m2.sh
+     ```
+4. Run backend quality gates (requires healthy Postgres & Redis):
+   ```bash
+   cd backend
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test
+   ```
+
+---
+
+## Task C6: Headline Reliability Tests, `scripts/smoke_m2.sh`, & Final Run Notes
+
+- **Status**: Complete
+- **Skills used**:
+  - `concise-planning` — sequenced headline-claim verification, mid-run Redis stop proxy test, `scripts/smoke_m2.sh`, 5x reliability test loop, and RUN NOTES update.
+  - `rust-async-patterns` & `rust-testing` — verified lease recovery after worker kill (`kill_worker_mid_delivery_loses_nothing_via_lease_recovery`), Redis-down / `FLUSHALL` / mid-run proxy-stop resilience (`redis_down_and_flushed_loses_nothing` Parts A–D), bounded concurrency (`worker_concurrency_semaphore_bounds_in_flight_deliveries`), and `Retry-After` capping + elapsed delay (`retry_after_header_on_429_sets_bounded_next_retry_at_in_db`, `retry_after_header_actually_delays_retry_attempt_until_elapsed`).
+  - `bash-scripting` — built `scripts/smoke_m2.sh` with `set -euo pipefail`, `--help`, `--spawn-backend`, cleanup traps, an ephemeral Python chaos receiver (`PUT /r/demo/config`), `Idempotency-Key` 202/200/409 assertions, 8-attempt `dead` exhaustion, `404`/`409` replay checks, and single + bulk replay recovery.
+  - `verification-before-completion` — ran `cargo test --test milestone2` 5 consecutive times, full `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `./scripts/smoke_m2.sh --spawn-backend`.
+- **Dependencies added (`cargo add`)**: None.
+- **Assumptions**:
+  - `redis_down_and_flushed_loses_nothing` Part D uses an in-process TCP proxy to live Redis and aborts it mid-run instead of stopping the shared Docker Redis container, keeping parallel test runs isolated and deterministic.
+  - `scripts/smoke_m2.sh` targets `HOOKRELAY_URL` (`http://127.0.0.1:8080`) by default and also supports `--spawn-backend` (ephemeral local backend with `RETRY_SCHEDULE_SECS=1,1,1,1,1,1,1` and `WORKER_POLL_MS=100`) so it runs cleanly even without a pre-started backend.
+- **Verification**:
+  - `bash -n scripts/smoke_m2.sh` & `./scripts/smoke_m2.sh --help` -> exit 0.
+  - `./scripts/smoke_m2.sh --spawn-backend` -> exit 0 (`[smoke_m2] PASS: All Milestone 2 demo smoke checks succeeded!`).
+  - 5 consecutive runs of `cargo test --test milestone2` -> all 5 runs 13 passed, 0 failed.
+  - `cargo fmt --check` -> exit 0.
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0.
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 36 unit tests + 24 integration tests (60 passed, 0 failed).
