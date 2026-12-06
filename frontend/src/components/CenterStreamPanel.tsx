@@ -46,6 +46,7 @@ interface CenterStreamPanelProps {
   onOpenSendEvent: () => void;
   deliveries: Delivery[];
   deliveriesCursor: string | null;
+  blockedErrorDetails?: Record<string, string>;
   stats: StatsResponse | null;
   onSelectStatsState: (state: DeliveryState) => void;
   onLoadMoreDeliveries: () => void;
@@ -90,6 +91,7 @@ export function CenterStreamPanel({
   onOpenSendEvent,
   deliveries,
   deliveriesCursor,
+  blockedErrorDetails,
   stats,
   onSelectStatsState,
   onLoadMoreDeliveries,
@@ -190,21 +192,32 @@ export function CenterStreamPanel({
             type="button"
             role="switch"
             aria-checked={autoRefreshEnabled}
-            aria-label="Toggle automatic 2-second polling while work is in flight"
+            aria-label="Toggle live EventSource updates and polling fallback"
+            title={
+              autoRefreshEnabled
+                ? sseStatus === 'connected'
+                  ? 'EventSource live stream connected'
+                  : 'EventSource reconnecting with polling fallback'
+                : 'Live updates paused'
+            }
             onClick={onToggleAutoRefresh}
             className={
               autoRefreshEnabled
-                ? 'inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300'
+                ? sseStatus === 'connected'
+                  ? 'inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300'
+                  : 'inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300'
                 : 'inline-flex items-center gap-1.5 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] px-2.5 py-1.5 text-xs font-medium text-[var(--hr-text-muted)] hover:bg-[var(--hr-panel-muted)] hover:text-[var(--hr-text)]'
             }
           >
             <span
               className={
-                autoRefreshEnabled && hasWorkInFlight
-                  ? 'h-2 w-2 animate-pulse rounded-full bg-emerald-500'
-                  : autoRefreshEnabled
-                    ? 'h-2 w-2 rounded-full bg-emerald-500/60'
-                    : 'h-2 w-2 rounded-full bg-slate-400'
+                !autoRefreshEnabled
+                  ? 'h-2 w-2 rounded-full bg-slate-400'
+                  : sseStatus !== 'connected'
+                    ? 'h-2 w-2 animate-pulse rounded-full bg-amber-500'
+                    : hasWorkInFlight
+                      ? 'h-2 w-2 animate-pulse rounded-full bg-emerald-500'
+                      : 'h-2 w-2 rounded-full bg-emerald-500/80'
               }
             />
             {autoRefreshEnabled
@@ -266,6 +279,7 @@ export function CenterStreamPanel({
             endpoints={endpoints}
             events={events}
             stats={stats}
+            blockedErrorDetails={blockedErrorDetails}
             nextCursor={deliveriesCursor}
             loading={loading}
             loadingMore={loadingMore}

@@ -136,6 +136,166 @@ async function requestJson<T>(
   return data;
 }
 
+export interface StreamHandlers {
+  onDeliveryUpdated?: (delivery: Delivery) => void;
+  onAttemptCreated?: (deliveryId: string, attempt: Attempt) => void;
+  onEndpointCircuit?: (endpointId: string, circuit: EndpointCircuit) => void;
+  onEventCreated?: (event: Event) => void;
+  onResync?: () => void;
+  onStatusChange?: (status: 'connected' | 'reconnecting' | 'closed') => void;
+}
+
+export interface StreamEventSourceLike {
+  onopen: ((ev: globalThis.Event) => unknown) | null;
+  onerror: ((ev: globalThis.Event) => unknown) | null;
+  addEventListener: (
+    type: string,
+    listener: (ev: MessageEvent<string>) => void,
+  ) => void;
+  close: () => void;
+}
+
+const STREAM_BACKOFF_BASE_MS = 1000;
+const STREAM_BACKOFF_MAX_MS = 30_000;
+
+export function computeStreamReconnectDelayMs(
+  attempt: number,
+  baseMs = STREAM_BACKOFF_BASE_MS,
+  maxMs = STREAM_BACKOFF_MAX_MS,
+): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
+  return exp;
+}
+
+export function connectStreamWithBackoff(
+  createSource: () => StreamEventSourceLike,
+  handlers: StreamHandlers,
+  options?: {
+    initialConnected?: boolean;
+    baseBackoffMs?: number;
+    maxBackoffMs?: number;
+  },
+): () => void {
+  let disposed = false;
+  let retryAttempt = 0;
+  let hasOpenedOnce = false;
+  let needsResyncOnOpen = false;
+  let currentEs: StreamEventSourceLike | null = null;
+  let reconnectTimerId: number | null = null;
+
+  const baseMs = options?.baseBackoffMs ?? STREAM_BACKOFF_BASE_MS;
+  const maxMs = options?.maxBackoffMs ?? STREAM_BACKOFF_MAX_MS;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimerId !== null) {
+      window.clearTimeout(reconnectTimerId);
+      reconnectTimerId = null;
+    }
+  };
+
+  const attachListeners = (es: StreamEventSourceLike) => {
+    es.onopen = () => {
+      if (disposed) return;
+      const shouldResync = hasOpenedOnce && needsResyncOnOpen;
+      hasOpenedOnce = true;
+      needsResyncOnOpen = false;
+      retryAttempt = 0;
+      handlers.onStatusChange?.('connected');
+      if (shouldResync) {
+        handlers.onResync?.();
+      }
+    };
+
+    es.onerror = () => {
+      if (disposed) return;
+      needsResyncOnOpen = true;
+      handlers.onStatusChange?.('reconnecting');
+      es.close();
+      if (currentEs === es) {
+        currentEs = null;
+      }
+      if (reconnectTimerId !== null) return;
+      const delayMs = computeStreamReconnectDelayMs(retryAttempt, baseMs, maxMs);
+      retryAttempt += 1;
+      reconnectTimerId = window.setTimeout(() => {
+        reconnectTimerId = null;
+        if (!disposed) {
+          connect();
+        }
+      }, delayMs);
+    };
+
+    es.addEventListener('delivery.updated', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseDeliveryUpdatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onDeliveryUpdated?.(parsed.data.delivery);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('attempt.created', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseAttemptCreatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onAttemptCreated?.(parsed.data.delivery_id, parsed.data.attempt);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('endpoint.circuit', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseEndpointCircuitSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onEndpointCircuit?.(parsed.data.endpoint_id, parsed.data.circuit);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('event.created', (event: MessageEvent<string>) => {
+      try {
+        const parsed = SseEventCreatedSchema.safeParse(JSON.parse(event.data));
+        if (parsed.success) {
+          handlers.onEventCreated?.(parsed.data.event);
+        }
+      } catch {
+        // Ignore malformed SSE JSON frames.
+      }
+    });
+
+    es.addEventListener('resync', () => {
+      handlers.onResync?.();
+    });
+  };
+
+  const connect = () => {
+    if (disposed) return;
+    const es = createSource();
+    currentEs = es;
+    attachListeners(es);
+  };
+
+  if (options?.initialConnected) {
+    hasOpenedOnce = true;
+    handlers.onStatusChange?.('connected');
+  }
+  connect();
+
+  return () => {
+    disposed = true;
+    clearReconnectTimer();
+    currentEs?.close();
+    currentEs = null;
+    handlers.onStatusChange?.('closed');
+  };
+}
+
 export const apiClient = {
   async getHealthz(): Promise<HealthzResponse> {
     const data = USE_MOCK
@@ -342,89 +502,20 @@ export const apiClient = {
     return validateResponse(SsrfCheckResponseSchema, data, 'POST /v1/ssrf/check');
   },
 
-  subscribeStream(
-    handlers: {
-      onDeliveryUpdated?: (delivery: Delivery) => void;
-      onAttemptCreated?: (deliveryId: string, attempt: Attempt) => void;
-      onEndpointCircuit?: (endpointId: string, circuit: EndpointCircuit) => void;
-      onEventCreated?: (event: Event) => void;
-      onResync?: () => void;
-      onStatusChange?: (status: 'connected' | 'reconnecting' | 'closed') => void;
-    },
-    endpointId?: string,
-  ): () => void {
+  subscribeStream(handlers: StreamHandlers, endpointId?: string): () => void {
     if (!USE_MOCK && typeof EventSource === 'undefined') {
       handlers.onStatusChange?.('reconnecting');
       return () => {};
     }
 
     const query = buildQueryString({ endpoint_id: endpointId });
-    const es = USE_MOCK
-      ? createMockEventSource(endpointId)
-      : new EventSource(`/v1/stream${query}`);
-
-    if (USE_MOCK) {
-      handlers.onStatusChange?.('connected');
-    }
-
-    es.onopen = () => {
-      handlers.onStatusChange?.('connected');
-    };
-    es.onerror = () => {
-      handlers.onStatusChange?.('reconnecting');
-    };
-
-    es.addEventListener('delivery.updated', (event: MessageEvent<string>) => {
-      try {
-        const parsed = SseDeliveryUpdatedSchema.safeParse(JSON.parse(event.data));
-        if (parsed.success) {
-          handlers.onDeliveryUpdated?.(parsed.data.delivery);
-        }
-      } catch {
-        // Ignore malformed SSE JSON frames.
-      }
-    });
-
-    es.addEventListener('attempt.created', (event: MessageEvent<string>) => {
-      try {
-        const parsed = SseAttemptCreatedSchema.safeParse(JSON.parse(event.data));
-        if (parsed.success) {
-          handlers.onAttemptCreated?.(parsed.data.delivery_id, parsed.data.attempt);
-        }
-      } catch {
-        // Ignore malformed SSE JSON frames.
-      }
-    });
-
-    es.addEventListener('endpoint.circuit', (event: MessageEvent<string>) => {
-      try {
-        const parsed = SseEndpointCircuitSchema.safeParse(JSON.parse(event.data));
-        if (parsed.success) {
-          handlers.onEndpointCircuit?.(parsed.data.endpoint_id, parsed.data.circuit);
-        }
-      } catch {
-        // Ignore malformed SSE JSON frames.
-      }
-    });
-
-    es.addEventListener('event.created', (event: MessageEvent<string>) => {
-      try {
-        const parsed = SseEventCreatedSchema.safeParse(JSON.parse(event.data));
-        if (parsed.success) {
-          handlers.onEventCreated?.(parsed.data.event);
-        }
-      } catch {
-        // Ignore malformed SSE JSON frames.
-      }
-    });
-
-    es.addEventListener('resync', () => {
-      handlers.onResync?.();
-    });
-
-    return () => {
-      es.close();
-      handlers.onStatusChange?.('closed');
-    };
+    return connectStreamWithBackoff(
+      () =>
+        USE_MOCK
+          ? createMockEventSource(endpointId)
+          : (new EventSource(`/v1/stream${query}`) as StreamEventSourceLike),
+      handlers,
+      { initialConnected: USE_MOCK },
+    );
   },
 };

@@ -264,4 +264,83 @@ describe('DeliveryTimelineWaterfall', () => {
     );
     expect(screen.getByRole('button', { name: 'Replay' })).toBeDisabled();
   });
+
+  it('renders blocked (not retried + error_detail) and held: circuit open until X in timeline and text list', () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse('2026-12-06T12:00:00.000Z');
+    vi.setSystemTime(baseMs);
+    const openUntil = new Date(baseMs + 25_000).toISOString();
+
+    const blockedAttempt = makeAttempt({
+      attempt_no: 1,
+      http_status: null,
+      error_class: 'blocked',
+      error_detail: 'Blocked resolved IP 169.254.169.254: cloud metadata endpoint',
+      next_retry_at: null,
+    });
+
+    const { rerender } = render(
+      <DeliveryTimelineWaterfall
+        delivery={makeDelivery({
+          state: 'blocked',
+          attempt_count: 1,
+          last_http_status: null,
+          last_error_class: 'blocked',
+          next_attempt_at: null,
+        })}
+        attempts={[blockedAttempt]}
+        loading={false}
+        replayingId={null}
+        onReplayDelivery={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText('blocked: not retried (SSRF egress policy)'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(
+        'Blocked resolved IP 169.254.169.254: cloud metadata endpoint',
+      ).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    rerender(
+      <DeliveryTimelineWaterfall
+        delivery={makeDelivery({
+          state: 'pending',
+          attempt_count: 0,
+          next_attempt_at: null,
+        })}
+        attempts={[]}
+        endpoint={{
+          id: '00000000-0000-4000-8000-000000000301',
+          url: 'http://localhost:9000/r/demo',
+          description: 'Paused demo',
+          event_types: [],
+          status: 'paused',
+          timeout_ms: 5000,
+          created_at: '2026-12-06T11:00:00.000Z',
+          circuit: {
+            state: 'open',
+            consecutive_failures: 5,
+            open_until: openUntil,
+          },
+        }}
+        loading={false}
+        replayingId={null}
+        onReplayDelivery={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getAllByText(/held: circuit open until .* \(in 25s\)/).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(
+      screen.getAllByText(/held: circuit open until .* \(in 20s\)/).length,
+    ).toBeGreaterThanOrEqual(2);
+  });
 });
