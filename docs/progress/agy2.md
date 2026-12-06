@@ -352,3 +352,26 @@
   - `npm --prefix frontend test -- --run` -> passed (7 test files, 28/28 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F3 (ready when sent).
+
+
+## Task F3: Client-Side Web Crypto Verify Playground, Multi-Signature Support, and Spec-Vector Tests
+- **Status**: Completed
+- **Skills used**: `vitest-skill`, `api-security-best-practices`, `react-patterns`, `fixing-accessibility`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/utils/standardWebhooks.ts](file:///home/dutta/hookrelay/frontend/src/utils/standardWebhooks.ts):
+    - Added explicit `webhook-id` emptiness and non-integer `webhook-timestamp` (`malformed header`) checks plus safe-integer overflow check (`timestamp outside tolerance`), while preserving exact 300s inclusive tolerance boundaries.
+    - Exposed `matchedIndex` and `signatureCount` on `VerifyPlaygroundResult` so multi-signature headers (`v1,<old> v1,<new>`, plus ignored unknown versions like `v2a,...`) report which signature matched.
+    - Expanded `body altered (whitespace/encoding)` detection with CRLF/LF normalization and UTF-8 BOM stripping/insertion alongside JSON re-serialization and `lastVerifiedBody` comparison.
+  - Updated [frontend/src/components/VerifyPlaygroundPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/VerifyPlaygroundPanel.tsx):
+    - Named the primary reset/demo CTA `"Load example"`, added `"Test multi-sig (rotation)"` alongside `"Mutate whitespace (format JSON)"`, `"Expire timestamp (-10m)"`, `"Test wrong secret"`, `"Test bad secret encoding"`, and `"Test malformed header"`.
+    - Displayed multi-signature match badges (`N signatures · #M matched`), eliminated initial mount `malformed header` flash by tracking `ready`, and linked input helper hints (`aria-describedby`).
+  - Expanded [frontend/src/utils/standardWebhooks.test.ts](file:///home/dutta/hookrelay/frontend/src/utils/standardWebhooks.test.ts) (4 tests covering the official Standard Webhooks spec vector, 32-byte UTF-8 vector, multi-signature + `v2a` headers, ±300s/±301s tolerance boundaries, and all 5 failure reasons) and added [frontend/src/components/VerifyPlaygroundPanel.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/VerifyPlaygroundPanel.test.tsx).
+- **Assumptions**:
+  - Non-integer or empty `webhook-timestamp` and empty `webhook-id` headers classify as `'malformed header'`, reserving `'timestamp outside tolerance'` for valid integer timestamps outside ±300s (or out of safe integer bounds).
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (8 test files, 31/31 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F4 (ready when sent).
