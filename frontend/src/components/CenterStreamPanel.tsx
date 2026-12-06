@@ -364,7 +364,10 @@ export function CenterStreamPanel({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <EndpointStatusBadge status={endpoint.status} />
-                            <CircuitStateBadge state={endpoint.circuit.state} />
+                            <CircuitStateBadge
+                              state={endpoint.circuit.state}
+                              openUntil={endpoint.circuit.open_until}
+                            />
                             <span className="font-mono text-xs text-[var(--hr-text-subtle)]">
                               timeout {endpoint.timeout_ms}ms
                             </span>

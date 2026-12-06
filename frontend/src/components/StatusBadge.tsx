@@ -76,7 +76,7 @@ export function EndpointStatusBadge({ status }: { status: EndpointStatus }) {
       );
     case 'paused':
       return (
-        <span className="inline-flex items-center gap-1 rounded-md border border-slate-500/25 bg-slate-500/10 px-2 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+        <span className="inline-flex items-center gap-1 rounded-md border border-orange-500/30 bg-orange-500/10 px-2 py-0.5 text-xs font-medium text-orange-800 dark:text-orange-300">
           <PauseCircle className="h-3 w-3" aria-hidden="true" />
           paused
         </span>

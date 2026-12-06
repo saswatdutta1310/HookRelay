@@ -268,7 +268,10 @@ export function LeftNavPanel({
                   <div className="flex items-center gap-1">
                     <EndpointStatusBadge status={ep.status} />
                     {ep.circuit.state !== 'closed' && (
-                      <CircuitStateBadge state={ep.circuit.state} />
+                      <CircuitStateBadge
+                        state={ep.circuit.state}
+                        openUntil={ep.circuit.open_until}
+                      />
                     )}
                   </div>
                   <span className="font-mono text-[10px] text-[var(--hr-text-subtle)]">
