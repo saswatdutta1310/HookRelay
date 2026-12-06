@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   FlaskConical,
   Inbox,
+  KeyRound,
   Loader2,
   Plus,
   RefreshCw,
   Send,
+  ShieldBan,
   Sliders,
   Trash2,
 } from 'lucide-react';
@@ -94,6 +96,7 @@ export function LabPanel({
     url: string;
     secret: string;
   } | null>(null);
+  const [sessionSecretsByUrl, setSessionSecretsByUrl] = useState<Record<string, string>>({});
 
   const configSaveTimerRef = useRef<number | null>(null);
   const pollInFlightRef = useRef<boolean>(false);
@@ -242,6 +245,7 @@ export function LabPanel({
       });
       onEndpointCreated(created);
       setCreatedSecret({ url: created.url, secret: created.secret });
+      setSessionSecretsByUrl((prev) => ({ ...prev, [created.url]: created.secret }));
       onNotify(
         'success',
         'Endpoint registered for Lab receiver',
@@ -574,29 +578,36 @@ export function LabPanel({
 
             <div className="space-y-2 border-t border-[var(--hr-border)] pt-2.5">
               <div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label
                     htmlFor="lab-signing-secret"
-                    className="text-xs font-medium text-[var(--hr-text)]"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--hr-text)]"
                   >
-                    Signing Secret Verification (<code className="font-mono">whsec_…</code>)
+                    <KeyRound className="h-3.5 w-3.5 text-[var(--hr-accent-text)]" aria-hidden="true" />
+                    <span>
+                      signing_secret (<code className="font-mono">whsec_…</code>)
+                    </span>
                   </label>
-                  {createdSecret && createdSecret.url === receiverUrl && (
+                  {receiverUrl && (sessionSecretsByUrl[receiverUrl] || (createdSecret?.url === receiverUrl ? createdSecret.secret : null)) && (
                     <button
                       type="button"
-                      onClick={() =>
-                        scheduleConfigUpdate(
-                          { ...config, signing_secret: createdSecret.secret },
-                          true,
-                        )
-                      }
-                      className="text-[11px] font-medium text-[var(--hr-accent-text)] hover:underline"
+                      onClick={() => {
+                        const secret =
+                          sessionSecretsByUrl[receiverUrl] ?? createdSecret?.secret ?? null;
+                        if (secret) {
+                          scheduleConfigUpdate(
+                            { ...config, signing_secret: secret },
+                            true,
+                          );
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--hr-accent)]/40 bg-[var(--hr-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--hr-accent-text)] hover:opacity-90"
                     >
-                      Use created secret
+                      Use this endpoint&apos;s secret
                     </button>
                   )}
                 </div>
-                <div className="mt-1 flex gap-1.5">
+                <div className="mt-1.5 flex gap-1.5">
                   <input
                     id="lab-signing-secret"
                     type="text"
@@ -625,8 +636,12 @@ export function LabPanel({
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-[var(--hr-text)]">
+              <label
+                htmlFor="lab-reject-invalid"
+                className="flex cursor-pointer items-center gap-2 text-xs text-[var(--hr-text)]"
+              >
                 <input
+                  id="lab-reject-invalid"
                   type="checkbox"
                   disabled={!validName}
                   checked={config.reject_invalid}
@@ -638,7 +653,7 @@ export function LabPanel({
                   }
                   className="h-3.5 w-3.5 rounded border-[var(--hr-border)]"
                 />
-                <span>Reject invalid signatures with HTTP 401</span>
+                <span>Reject invalid signatures with HTTP 401 (reject_invalid)</span>
               </label>
             </div>
 
@@ -783,81 +798,111 @@ export function LabPanel({
                 </p>
               </div>
             ) : (
-              <ol className="space-y-2.5">
-                {received.map((entry, idx) => {
-                  const isOk = entry.responded_with >= 200 && entry.responded_with < 300;
-                  const attemptHdr = entry.headers['hookrelay-attempt'];
-                  const deliveryHdr = entry.headers['hookrelay-delivery-id'];
-                  const webhookIdHdr = entry.headers['webhook-id'];
-                  return (
-                    <li
-                      key={`${entry.received_at}-${idx}`}
-                      className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={
-                              isOk
-                                ? 'rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300'
-                                : 'rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-rose-700 dark:text-rose-300'
-                            }
-                          >
-                            HTTP {entry.responded_with}
-                          </span>
-                          {entry.signature_valid !== null && (
+              <div className="overflow-x-auto rounded-lg border border-[var(--hr-border)]">
+                <table
+                  aria-label="Received requests log"
+                  className="w-full min-w-[38rem] border-collapse text-left text-xs"
+                >
+                  <thead>
+                    <tr className="border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
+                      <th scope="col" className="px-3 py-2">
+                        Status
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        signature_valid
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Attempt / ID
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Received
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Payload &amp; Headers
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--hr-border)] bg-[var(--hr-panel)]">
+                    {received.map((entry, idx) => {
+                      const isOk = entry.responded_with >= 200 && entry.responded_with < 300;
+                      const attemptHdr = entry.headers['hookrelay-attempt'];
+                      const deliveryHdr = entry.headers['hookrelay-delivery-id'];
+                      const webhookIdHdr = entry.headers['webhook-id'];
+                      return (
+                        <tr key={`${entry.received_at}-${idx}`} className="align-top">
+                          <td className="whitespace-nowrap px-3 py-2.5">
                             <span
                               className={
-                                entry.signature_valid
-                                  ? 'rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-300'
-                                  : 'rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-700 dark:text-rose-300'
+                                isOk
+                                  ? 'inline-flex rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300'
+                                  : 'inline-flex rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-rose-700 dark:text-rose-300'
                               }
                             >
-                              {entry.signature_valid ? 'sig valid' : 'sig invalid'}
+                              HTTP {entry.responded_with}
                             </span>
-                          )}
-                          {attemptHdr && (
-                            <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--hr-text)]">
-                              attempt #{attemptHdr}
-                            </span>
-                          )}
-                          {webhookIdHdr && (
-                            <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
-                              {webhookIdHdr.slice(0, 14)}…
-                            </span>
-                          )}
-                        </div>
-                        <time
-                          dateTime={entry.received_at}
-                          title={entry.received_at}
-                          className="font-mono text-[11px] text-[var(--hr-text-subtle)]"
-                        >
-                          {formatTimestamp(entry.received_at)}
-                        </time>
-                      </div>
-
-                      {deliveryHdr && (
-                        <p className="mt-1 font-mono text-[11px] text-[var(--hr-text-subtle)]">
-                          delivery: {deliveryHdr}
-                        </p>
-                      )}
-
-                      <pre className="mt-2 max-h-40 overflow-auto rounded border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-2.5 font-mono text-[11px] whitespace-pre-wrap break-all text-[var(--hr-text)]">
-                        {formatBodyPreview(entry.body)}
-                      </pre>
-
-                      <details className="mt-2 text-[11px] text-[var(--hr-text-subtle)]">
-                        <summary className="cursor-pointer font-medium hover:text-[var(--hr-text)]">
-                          Headers ({Object.keys(entry.headers).length})
-                        </summary>
-                        <pre className="mt-1.5 max-h-36 overflow-auto rounded border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-2 font-mono text-[10px] whitespace-pre-wrap break-all text-[var(--hr-text-muted)]">
-                          {JSON.stringify(entry.headers, null, 2)}
-                        </pre>
-                      </details>
-                    </li>
-                  );
-                })}
-              </ol>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            {entry.signature_valid === true ? (
+                              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                                true (valid)
+                              </span>
+                            ) : entry.signature_valid === false ? (
+                              <span className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                                <ShieldBan className="h-3 w-3" aria-hidden="true" />
+                                false (invalid)
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
+                                null
+                              </span>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
+                            <div className="space-y-0.5">
+                              {attemptHdr ? (
+                                <span className="inline-block rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 tabular-nums text-[var(--hr-text)]">
+                                  attempt #{attemptHdr}
+                                </span>
+                              ) : (
+                                <span>—</span>
+                              )}
+                              {webhookIdHdr && (
+                                <div title={webhookIdHdr} className="text-[10px] text-[var(--hr-text-subtle)]">
+                                  {webhookIdHdr.slice(0, 14)}…
+                                </div>
+                              )}
+                              {deliveryHdr && (
+                                <div title={deliveryHdr} className="text-[10px] text-[var(--hr-text-subtle)]">
+                                  del: {deliveryHdr.slice(0, 8)}
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--hr-text-subtle)]">
+                            <time dateTime={entry.received_at} title={entry.received_at}>
+                              {formatTimestamp(entry.received_at)}
+                            </time>
+                          </td>
+                          <td className="min-w-56 px-3 py-2.5">
+                            <pre className="max-h-32 overflow-auto rounded border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-[var(--hr-text)]">
+                              {formatBodyPreview(entry.body)}
+                            </pre>
+                            <details className="mt-1.5 text-[11px] text-[var(--hr-text-subtle)]">
+                              <summary className="cursor-pointer font-medium hover:text-[var(--hr-text)]">
+                                Headers ({Object.keys(entry.headers).length})
+                              </summary>
+                              <pre className="mt-1 max-h-32 overflow-auto rounded border border-[var(--hr-border)] bg-[var(--hr-code-bg)] p-2 font-mono text-[10px] whitespace-pre-wrap break-all text-[var(--hr-text-muted)]">
+                                {JSON.stringify(entry.headers, null, 2)}
+                              </pre>
+                            </details>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </section>
