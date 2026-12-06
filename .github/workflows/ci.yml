@@ -94,6 +94,10 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify Standard Webhooks spec vector
+        working-directory: .
+        run: node scripts/verify_standard_webhooks.mjs
+
   receiver:
     name: Test Receiver (tools/receiver)
     runs-on: ubuntu-latest

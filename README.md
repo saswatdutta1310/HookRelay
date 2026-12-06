@@ -57,13 +57,16 @@ cd backend
 DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo run
 ```
 
-For fast local dead-letter demos (~8–30s exhaustion into `dead`):
+For fast local circuit-breaker and dead-letter demos (`CB_OPEN_SECS=10`, ~15s `open -> half_open` recovery, ~8–30s exhaustion into `dead`):
 
 ```bash
 cd backend
 DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
 REDIS_URL=redis://localhost:6379 \
-RETRY_SCHEDULE_SECS=1,1,1,1,1,1,1 \
+ALLOW_PRIVATE_TARGETS=true \
+CB_FAILURE_THRESHOLD=5 \
+CB_OPEN_SECS=10 \
+RETRY_SCHEDULE_SECS=2,2,2,2,2,2,2 \
 cargo run
 ```
 
@@ -109,7 +112,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:9000/r/demo`, toggle failures on `/r/demo/config`, send an event (optionally with an `Idempotency-Key`), watch jittered retries transition to `dead`, flip `failure_rate` back to `0`, and replay from the console.
+Open `http://localhost:5173`. See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the Milestone 3 walkthrough (signing, secret rotation, circuit breaker trip/recovery, Attack Lab, and DNS rebinding) or [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 async retry & dead-letter demo.
 
 ## Milestone 3 Endpoints & Console Capabilities
 
@@ -125,14 +128,13 @@ Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:900
 
 ## Demo Outline
 
-See [docs/DEMO.md](docs/DEMO.md) for the full step-by-step Milestone 2 recording script using the live stack (`Postgres 16` + `Redis 7`, `backend` `:8080`, `tools/receiver` `:9000`, and `VITE_USE_MOCK=false` frontend `:5173`):
+- **Milestone 3 (Secure & Resilient Delivery)**: See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the full live walkthrough (`Postgres 16` + `Redis 7`, `backend` `:8080`, `tools/receiver` `:9000`, and `VITE_USE_MOCK=false` frontend `:5173`):
+  1. **Signing & Secret Rotation** — register `/r/demo`, wire `"Use this endpoint's secret"` in **Lab**, verify `signature_valid=true`, rotate the secret with overlap, verify multi-signature headers during overlap, and test in the **Verify Playground** + Node/Python/Go snippets.
+  2. **Circuit Breaker Trip & Recovery** — inject `100%` HTTP `503` failures to trip the circuit (`paused` / `open` with live countdown + toast), send events while open (`held: circuit open until ...` with 0 attempts consumed), recover via **Healthy (0%)** half-open probe (`active` / `closed` + toast), and test manual **Reset Circuit**.
+  3. **Attack Lab & HTTP 422 Enforcement** — verify all 10 SSRF presets (`localhost`, `127.0.0.1`, `169.254.169.254`, `http://2130706433`, `[::1]`, `[::ffff:127.0.0.1]`, `10.0.0.1`, `100.64.0.1`, `user:pass@host`, `port 22`), inspect `allow_private_targets` and per-IP categories, and trigger HTTP `422` with `"Try to register anyway"`.
+  4. **DNS Rebinding Protection** — how single-resolve DNS pinning blocks send-time rebinding to loopback/metadata IPs with terminal `blocked` state (`not retried`, `409 invalid_state` on replay, zero circuit-breaker impact).
 
-1. **Health, Redis Wake-Up & Queue Stats** — verify `API Healthy`, `Redis up`, `LIVE` badge, and live queue counters from `GET /v1/stats`.
-2. **Chaos Receiver Lab & Endpoint Registration** — open **Lab**, register `http://localhost:9000/r/demo` (revealing the one-time `whsec_` secret), and inject `100%` HTTP `503` failures.
-3. **Idempotency-Key, "Send twice" & 409 Conflict** — trigger **Send twice** (`#1 HTTP 202` -> `#2 HTTP 200` with `Idempotent-Replayed: true`), then mutate the payload with the same key to inspect the plain-language `HTTP 409` conflict banner.
-4. **Live Countdowns, Timeline Waterfall & Receiver Log** — watch `Live 2s` polling and per-row `retry in ...` countdowns, inspect proportional attempt bars, backoff gaps, and the accessible **Text list** toggle in the Delivery Detail drawer.
-5. **Dead Letters & Recovery Replay** — watch exhausted attempts land in **Dead letters**, restore **Lab** to **Healthy (0%)**, and recover via single **Replay** or **Replay all dead** with confirmation dialog and preserved attempt history.
-6. **Automated Smoke Verification** — run `./scripts/smoke.sh` (and `./scripts/smoke_m2.sh`).
+- **Milestone 2 (Async Queue, Idempotency & Dead-Letter Replay)**: See [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 walkthrough (`API Healthy` / `Redis up`, `"Send twice"` & `409`, jittered retry countdowns, Delivery Timeline Waterfall, and bulk dead-letter replay).
 
 ## End-to-End Smoke Tests
 
