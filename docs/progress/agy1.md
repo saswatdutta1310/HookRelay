@@ -629,6 +629,26 @@
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 35 integration tests = 88 passed, 0 failed
 - **Next task**: Task E5 (circuit breaker & SSE verification) when requested.
 
+---
+
+## Task E5: Durable Circuit Breaker, Atomic Claiming, Reset, & 5x Concurrency Verification
+
+- **Status**: Complete
+- **Skills used**:
+  - `postgres-best-practices` — verified row-locked `SELECT ... FOR UPDATE` in `services::circuit::apply_attempt_outcome_tx`, `FOR UPDATE OF ep SKIP LOCKED` single-probe claiming in `services::worker::claim_deliveries_with_sse`, non-dropping fan-out for circuit-open endpoints in `services::events::create_event`, and atomic `POST /v1/endpoints/{id}/circuit/reset`.
+  - `rust-async-patterns` & `rust-testing` — added `circuit_breaker_many_concurrent_workers_claim_exactly_one_probe` (12 concurrent workers racing on 15 queued deliveries -> exactly 1 probe claimed, `status = 'degraded'`, wave 2 claims 0, probe success closes & drains remaining 14) and `circuit_breaker_blocked_attempts_do_not_count_or_wedge_half_open`, plus `404` reset and doubled `open_until` assertions in `backend/tests/milestone3.rs`.
+  - `verification-before-completion` — ran `cargo test --test milestone3` 5 consecutive times (all 5 passed 9/9) plus `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` against live Postgres 16 & Redis 7.
+- **Dependencies added (`cargo add`)**: None.
+- **Files updated**:
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+- **Verification**:
+  - `for run in 1 2 3 4 5; do cargo test --test milestone3; done` -> all 5 runs **9 passed, 0 failed**
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 37 integration tests = 90 passed, 0 failed
+- **Next task**: Task E6 (SSE `/v1/stream` verification & full E2E) when requested.
+
+
 
 
 

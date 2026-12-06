@@ -1312,6 +1312,16 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
         .unwrap();
     let ep_id = ep["id"].as_str().unwrap().to_string();
 
+    let missing_reset = client
+        .post(format!(
+            "{base}/v1/endpoints/{}/circuit/reset",
+            Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_reset.status(), StatusCode::NOT_FOUND);
+
     // 1. Send 3 events -> 3 consecutive failures -> circuit opens!
     for i in 0..3 {
         let resp = client
@@ -1409,7 +1419,18 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
         .await
         .unwrap();
     assert_eq!(reopened_ep["circuit"]["state"], "open");
+    assert_eq!(reopened_ep["status"], "paused");
     assert_eq!(reopened_ep["circuit"]["consecutive_failures"], 4);
+    let reopened_until = chrono::DateTime::parse_from_rfc3339(
+        reopened_ep["circuit"]["open_until"].as_str().unwrap(),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    assert!(
+        reopened_until - Utc::now() > chrono::Duration::seconds(2),
+        "expected doubled open_until (~4s) > 2s, got {:?}",
+        reopened_until - Utc::now()
+    );
 
     // 4. Flip receiver healthy, then test natural recovery after doubled open_until (~4s)
     // OR test circuit/reset -> first verify held deliveries stay unconsumed until reset, then
@@ -1526,6 +1547,289 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
     mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_many_concurrent_workers_claim_exactly_one_probe() {
+    use hookrelay::services::retry::ThreadRetryRng;
+    use hookrelay::services::worker::{claim_deliveries, process_claimed_delivery_with_context};
+    use tokio::task::JoinSet;
+
+    let db = IsolatedDb::new().await;
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 2,
+        open_secs: 1,
+        max_open_secs: 4,
+    };
+    let (base, state, server) =
+        start_api_with(db.pool.clone(), ssrf.clone(), cb, SseHub::default()).await;
+
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&mock_hits);
+    let mock_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "ok")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let client = Client::new();
+    let ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id: Uuid = ep["id"].as_str().unwrap().parse().unwrap();
+
+    // Enqueue 15 events while circuit is open with open_until already expired -> eligible for half-open probe.
+    for i in 0..15 {
+        let resp = client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({ "type": "cb.concurrent_probe", "data": { "i": i } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    sqlx::query(
+        "UPDATE endpoints \
+         SET circuit_state = 'open', \
+             status = 'paused', \
+             consecutive_failures = 2, \
+             circuit_opened_at = now() - interval '2 seconds', \
+             circuit_open_until = now() - interval '1 second', \
+             circuit_probe_in_flight = false, \
+             circuit_open_count = 1 \
+         WHERE id = $1",
+    )
+    .bind(ep_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // 12 concurrent workers race to claim deliveries: ONLY ONE probe delivery may be claimed.
+    let mut racers = JoinSet::new();
+    for _ in 0..12 {
+        let pool = db.pool.clone();
+        racers.spawn(async move { claim_deliveries(&pool, 5, 60).await.unwrap() });
+    }
+    let mut claimed_wave_1 = Vec::new();
+    while let Some(res) = racers.join_next().await {
+        claimed_wave_1.extend(res.unwrap());
+    }
+    assert_eq!(
+        claimed_wave_1.len(),
+        1,
+        "12 concurrent workers must claim exactly 1 half-open probe"
+    );
+    let probe = claimed_wave_1.into_iter().next().unwrap();
+    assert!(probe.is_circuit_probe);
+
+    // Endpoint mirrors half_open -> status = 'degraded'.
+    let ep_half: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep_half["status"], "degraded");
+    assert_eq!(ep_half["circuit"]["state"], "half_open");
+
+    // Second concurrent wave while probe is still in flight must claim 0 deliveries.
+    let mut racers_2 = JoinSet::new();
+    for _ in 0..12 {
+        let pool = db.pool.clone();
+        racers_2.spawn(async move { claim_deliveries(&pool, 5, 60).await.unwrap() });
+    }
+    let mut claimed_wave_2 = Vec::new();
+    while let Some(res) = racers_2.join_next().await {
+        claimed_wave_2.extend(res.unwrap());
+    }
+    assert_eq!(
+        claimed_wave_2.len(),
+        0,
+        "no additional deliveries may be claimed while half-open probe is in flight"
+    );
+
+    // Complete the single probe successfully -> circuit closes and remaining 14 drain.
+    let mut rng = ThreadRetryRng;
+    let closed = process_claimed_delivery_with_context(
+        &db.pool,
+        &state.http,
+        &ssrf,
+        cb,
+        Some(&state.sse),
+        &RetryPolicy::new(vec![1], 60),
+        &mut rng,
+        probe,
+    )
+    .await
+    .unwrap();
+    assert!(closed);
+
+    let ep_closed: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep_closed["status"], "active");
+    assert_eq!(ep_closed["circuit"]["state"], "closed");
+    assert_eq!(ep_closed["circuit"]["consecutive_failures"], 0);
+    assert_eq!(ep_closed["circuit"]["open_until"], Value::Null);
+
+    let remaining = claim_deliveries(&db.pool, 20, 60).await.unwrap();
+    assert_eq!(remaining.len(), 14);
+    for item in remaining {
+        process_claimed_delivery_with_context(
+            &db.pool,
+            &state.http,
+            &ssrf,
+            cb,
+            Some(&state.sse),
+            &RetryPolicy::new(vec![1], 60),
+            &mut rng,
+            item,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 15);
+
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_blocked_attempts_do_not_count_or_wedge_half_open() {
+    use hookrelay::services::delivery::ErrorClass;
+    use hookrelay::services::retry::ThreadRetryRng;
+    use hookrelay::services::worker::{claim_deliveries, process_claimed_delivery_with_context};
+
+    let db = IsolatedDb::new().await;
+    // Allow registration at 93.184.216.34, then rebind every delivery attempt to 127.0.0.1.
+    let dns = SequenceDnsLookup::new(vec![(
+        "blocked-cb.example.test",
+        vec![
+            vec!["93.184.216.34".parse().unwrap()],
+            vec!["127.0.0.1".parse().unwrap()],
+        ],
+    )]);
+    let ssrf = Arc::new(SsrfGuard::with_lookup(SsrfConfig::default(), dns));
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 2,
+        open_secs: 1,
+        max_open_secs: 4,
+    };
+    let (base, state, server) =
+        start_api_with(db.pool.clone(), ssrf.clone(), cb, SseHub::default()).await;
+
+    let client = Client::new();
+    let ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": "https://blocked-cb.example.test/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id: Uuid = ep["id"].as_str().unwrap().parse().unwrap();
+
+    // Send 4 events (> failure_threshold=2) that all settle as `blocked`.
+    for i in 0..4 {
+        client
+            .post(format!("{base}/v1/events"))
+            .json(&json!({ "type": "cb.blocked", "data": { "i": i } }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let claimed = claim_deliveries(&db.pool, 10, 60).await.unwrap();
+    assert_eq!(claimed.len(), 4);
+    let mut rng = ThreadRetryRng;
+    for item in claimed {
+        process_claimed_delivery_with_context(
+            &db.pool,
+            &state.http,
+            &ssrf,
+            cb,
+            Some(&state.sse),
+            &RetryPolicy::new(vec![1], 60),
+            &mut rng,
+            item,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Circuit remains closed with consecutive_failures=0 despite 4 blocked attempts.
+    let ep_after: Value = client
+        .get(format!("{base}/v1/endpoints/{ep_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep_after["status"], "active");
+    assert_eq!(ep_after["circuit"]["state"], "closed");
+    assert_eq!(ep_after["circuit"]["consecutive_failures"], 0);
+
+    // If a half-open probe hits ErrorClass::Blocked, circuit_probe_in_flight is released cleanly.
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE endpoints SET circuit_state = 'half_open', status = 'degraded', circuit_probe_in_flight = true WHERE id = $1",
+    )
+    .bind(ep_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let update = hookrelay::services::circuit::apply_attempt_outcome_tx(
+        &mut tx,
+        ep_id,
+        true,
+        ErrorClass::Blocked,
+        cb,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(update.is_some());
+    let probe_in_flight: bool =
+        sqlx::query_scalar("SELECT circuit_probe_in_flight FROM endpoints WHERE id = $1")
+            .bind(ep_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!probe_in_flight);
+
     server.abort();
     db.cleanup().await;
 }
