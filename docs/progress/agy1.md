@@ -648,6 +648,24 @@
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 37 integration tests = 90 passed, 0 failed
 - **Next task**: Task E6 (SSE `/v1/stream` verification & full E2E) when requested.
 
+---
+
+## Task E6: SSE `/v1/stream`, Broadcast Filtering, Keepalive, Lag Resync, & Client Slot Release
+
+- **Status**: Complete
+- **Skills used**:
+  - `rust-async-patterns` — verified `SseHub` in-process `tokio::sync::broadcast` channel, `SseClientGuard` RAII slot tracking (`SSE_MAX_CLIENTS`, `503 service_unavailable` when full), `GET /v1/stream` 15s keepalive, `?endpoint_id=` UUID validation (`422`) and filtering, `RecvError::Lagged(_) -> event: resync`, and emitters across ingest (`routes::create_event`), replay (`routes::replay_delivery`), worker (`services::worker`), and circuit breaker (`services::endpoints::reset_endpoint_circuit`, `services::worker`).
+  - `rust-testing` & `verification-before-completion` — expanded `sse_stream_delivers_live_events_and_emits_resync_on_lag` in `backend/tests/milestone3.rs` with real HTTP `reqwest` stream readers verifying exact SSE arrival order (`event.created` -> `delivery.updated(pending)` -> `attempt.created` -> `delivery.updated(succeeded)`), `?endpoint_id=` isolation vs unfiltered streams, live breaker `endpoint.circuit` emissions (`open` + reset `closed`), lag `resync` emission, `422` on malformed `endpoint_id`, `503` at `SSE_MAX_CLIENTS`, and slot release + `200` reconnect on client disconnect.
+- **Dependencies added (`cargo add`)**: None.
+- **Files updated**:
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 37 integration tests = 90 passed, 0 failed
+- **Next task**: Milestone 3 E2E / smoke walkthrough when requested.
+
+
 
 
 

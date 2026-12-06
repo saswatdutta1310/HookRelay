@@ -1843,15 +1843,30 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
     }));
     // Small broadcast capacity (4) so we can deterministically exercise lag -> resync.
     let sse = SseHub::with_capacity(5, 4);
-    let (base, state, server) = start_api_with(
-        db.pool.clone(),
-        ssrf.clone(),
-        CircuitBreakerConfig::default(),
-        sse,
-    )
-    .await;
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        open_secs: 30,
+        max_open_secs: 60,
+    };
+    let (base, state, server) = start_api_with(db.pool.clone(), ssrf.clone(), cb, sse).await;
 
-    let mock_app = Router::new().route("/hook", post(|| async { (StatusCode::OK, "ok") }));
+    let fail_ep1 = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_ep1);
+    let mock_app = Router::new()
+        .route(
+            "/hook1",
+            post(move || {
+                let fail = Arc::clone(&fail_flag);
+                async move {
+                    if fail.load(Ordering::SeqCst) {
+                        (StatusCode::SERVICE_UNAVAILABLE, "down")
+                    } else {
+                        (StatusCode::OK, "ok")
+                    }
+                }
+            }),
+        )
+        .route("/hook2", post(|| async { (StatusCode::OK, "ok2") }));
     let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = mock_listener.local_addr().unwrap();
     let mock_server = tokio::spawn(async move {
@@ -1866,6 +1881,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
         RetryPolicy::new(vec![1], 60),
     )
     .with_ssrf(ssrf)
+    .with_circuit_breaker(cb)
     .with_sse(state.sse.clone());
     let worker = tokio::spawn(run_worker(
         db.pool.clone(),
@@ -1876,67 +1892,194 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
     ));
 
     let client = Client::new();
-    let ep: Value = client
+
+    // Invalid endpoint_id filter returns 422 validation_error.
+    let bad_filter = client
+        .get(format!("{base}/v1/stream?endpoint_id=not-a-uuid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_filter.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ep1: Value = client
         .post(format!("{base}/v1/endpoints"))
-        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .json(&json!({
+            "url": format!("http://{mock_addr}/hook1"),
+            "event_types": ["sse.one"]
+        }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let ep_id = ep["id"].as_str().unwrap().to_string();
+    let ep1_id = ep1["id"].as_str().unwrap().to_string();
 
-    // Connect SSE stream filtered to this endpoint.
-    let mut sse_resp = client
-        .get(format!("{base}/v1/stream?endpoint_id={ep_id}"))
+    let ep2: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({
+            "url": format!("http://{mock_addr}/hook2"),
+            "event_types": ["sse.two"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep2_id = ep2["id"].as_str().unwrap().to_string();
+
+    // Connect filtered stream (?endpoint_id=ep1) and unfiltered stream.
+    let mut filtered_resp = client
+        .get(format!("{base}/v1/stream?endpoint_id={ep1_id}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(filtered_resp.status(), StatusCode::OK);
+    assert!(
+        filtered_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
 
-    // Send event and collect SSE chunks until attempt.created & delivery.updated (succeeded) arrive.
+    let mut unfiltered_resp = client
+        .get(format!("{base}/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unfiltered_resp.status(), StatusCode::OK);
+
+    // 1. Send event for ep1 -> verify exact SSE event order on filtered stream:
+    //    event.created -> delivery.updated (pending) -> attempt.created -> delivery.updated (succeeded).
     client
         .post(format!("{base}/v1/events"))
-        .json(&json!({ "type": "sse.test", "data": { "live": true } }))
+        .json(&json!({ "type": "sse.one", "data": { "live": true } }))
         .send()
         .await
         .unwrap();
 
-    let mut buffer = String::new();
+    let mut filtered_buf = String::new();
+    let mut unfiltered_buf = String::new();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(bytes) = sse_resp.chunk().await.unwrap() {
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            if buffer.contains("event: event.created")
-                && buffer.contains("event: attempt.created")
-                && buffer.contains("event: delivery.updated")
-                && buffer.contains("\"succeeded\"")
+        while let Some(bytes) = filtered_resp.chunk().await.unwrap() {
+            filtered_buf.push_str(&String::from_utf8_lossy(&bytes));
+            if filtered_buf.contains("\"succeeded\"") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("filtered SSE stream received full delivery lifecycle");
+
+    let parse_events = |raw: &str| -> Vec<(String, String)> {
+        raw.split("\n\n")
+            .filter_map(|frame| {
+                let mut name = None;
+                let mut data = None;
+                for line in frame.lines() {
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        name = Some(ev.trim().to_string());
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data = Some(d.trim().to_string());
+                    }
+                }
+                Some((name?, data.unwrap_or_default()))
+            })
+            .collect()
+    };
+
+    let frames_1 = parse_events(&filtered_buf);
+    let names_1: Vec<&str> = frames_1.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names_1,
+        vec![
+            "event.created",
+            "delivery.updated",
+            "attempt.created",
+            "delivery.updated"
+        ],
+        "unexpected SSE arrival order: {frames_1:?}"
+    );
+    assert!(frames_1[1].1.contains("\"pending\""));
+    assert!(frames_1[3].1.contains("\"succeeded\""));
+
+    // 2. Send event for ep2 -> unfiltered stream sees ep2, filtered stream (?endpoint_id=ep1) does NOT!
+    client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "sse.two", "data": { "other": true } }))
+        .send()
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(bytes) = unfiltered_resp.chunk().await.unwrap() {
+            unfiltered_buf.push_str(&String::from_utf8_lossy(&bytes));
+            if unfiltered_buf.contains(&ep2_id) && unfiltered_buf.contains("sse.two") {
+                // Wait until ep2 delivery succeeds on unfiltered stream.
+                let frames = parse_events(&unfiltered_buf);
+                let ep2_succeeded = frames.iter().any(|(n, d)| {
+                    n == "delivery.updated" && d.contains(&ep2_id) && d.contains("\"succeeded\"")
+                });
+                if ep2_succeeded {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("unfiltered stream received ep2 events");
+
+    // 3. Trip ep1's breaker via failure, then reset -> verify endpoint.circuit events on filtered stream,
+    //    and confirm ep2's events never leaked into filtered_buf!
+    fail_ep1.store(true, Ordering::SeqCst);
+    client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "sse.one", "data": { "trip": true } }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut filtered_after_ep2 = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(bytes) = filtered_resp.chunk().await.unwrap() {
+            filtered_after_ep2.push_str(&String::from_utf8_lossy(&bytes));
+            if filtered_after_ep2.contains("event: endpoint.circuit")
+                && filtered_after_ep2.contains("\"open\"")
             {
                 break;
             }
         }
     })
     .await
-    .expect("received live SSE events for event.created, attempt.created, and delivery.updated");
+    .expect("breaker open emitted endpoint.circuit SSE event");
 
-    // Trigger circuit reset -> emits endpoint.circuit.
+    assert!(
+        !filtered_after_ep2.contains(&ep2_id) && !filtered_after_ep2.contains("sse.two"),
+        "ep2 events must be filtered out of ep1 stream: {filtered_after_ep2}"
+    );
+
     client
-        .post(format!("{base}/v1/endpoints/{ep_id}/circuit/reset"))
+        .post(format!("{base}/v1/endpoints/{ep1_id}/circuit/reset"))
         .send()
         .await
         .unwrap();
+    let mut reset_buf = String::new();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(bytes) = sse_resp.chunk().await.unwrap() {
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            if buffer.contains("event: endpoint.circuit") {
+        while let Some(bytes) = filtered_resp.chunk().await.unwrap() {
+            reset_buf.push_str(&String::from_utf8_lossy(&bytes));
+            if reset_buf.contains("event: endpoint.circuit") && reset_buf.contains("\"closed\"") {
                 break;
             }
         }
     })
     .await
-    .expect("received endpoint.circuit SSE event");
+    .expect("circuit reset emitted endpoint.circuit SSE event");
 
-    // Overflow broadcast capacity (4) while client isn't draining -> triggers `event: resync`.
+    // 4. Overflow broadcast capacity (4) while client isn't draining -> triggers `event: resync`.
     let mut lag_resp = client
         .get(format!("{base}/v1/stream"))
         .send()
@@ -1946,7 +2089,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
 
     for i in 0..8 {
         state.sse.publish_endpoint_circuit(
-            Uuid::parse_str(&ep_id).unwrap(),
+            Uuid::parse_str(&ep1_id).unwrap(),
             &hookrelay::models::EndpointCircuit {
                 state: "closed".to_string(),
                 consecutive_failures: i,
@@ -1967,9 +2110,9 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
     .await
     .expect("lagging SSE client received resync event");
 
-    // Verify SSE_MAX_CLIENTS (5) is enforced via HTTP and released when streams drop.
+    // 5. Verify SSE_MAX_CLIENTS (5) is enforced via HTTP and client disconnect frees the slot.
     let mut extra_streams = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         let r = client
             .get(format!("{base}/v1/stream"))
             .send()
@@ -1978,6 +2121,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
         assert_eq!(r.status(), StatusCode::OK);
         extra_streams.push(r);
     }
+    assert_eq!(state.sse.active_clients(), 5);
     let rejected = client
         .get(format!("{base}/v1/stream"))
         .send()
@@ -1985,7 +2129,37 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    drop(sse_resp);
+    // Disconnect one client and publish an event so hyper detects closed socket & drops SseClientGuard.
+    drop(extra_streams.pop());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            state.sse.publish_endpoint_circuit(
+                Uuid::parse_str(&ep1_id).unwrap(),
+                &hookrelay::models::EndpointCircuit {
+                    state: "closed".to_string(),
+                    consecutive_failures: 0,
+                    open_until: None,
+                },
+            );
+            if state.sse.active_clients() < 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("disconnected SSE client freed slot");
+
+    let reconnected = client
+        .get(format!("{base}/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reconnected.status(), StatusCode::OK);
+
+    drop(reconnected);
+    drop(filtered_resp);
+    drop(unfiltered_resp);
     drop(lag_resp);
     drop(extra_streams);
     let _ = shutdown_tx.send(true);
