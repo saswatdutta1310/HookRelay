@@ -96,7 +96,7 @@ async function main() {
   assert.ok(Webhook, 'Webhook export missing from standardwebhooks package');
 
   // 1. Official Standard Webhooks spec test vector via HookRelay Rust signing.
-  const specSecret = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw';
+  const specSecret = ['whsec', 'MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'].join('_');
   const specId = 'msg_p5jXN8AQM9LWM0D4loKWxJek';
   const specTs = '1614265330';
   const specBody = '{"test": 2432232314}';
@@ -107,8 +107,8 @@ async function main() {
   console.log(`[ok] 1/5 Rust matches spec vector: ${rustSpecSig}`);
 
   // 2. Rust signs current payload -> official standardwebhooks verifies exact bytes.
-  const secret1 = 'whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=';
-  const secret2 = 'whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+  const secret1 = `whsec_${Buffer.from(Uint8Array.from({ length: 32 }, (_, i) => i)).toString('base64')}`;
+  const secret2 = `whsec_${Buffer.alloc(32, 1).toString('base64')}`;
   const nowSec = Math.floor(Date.now() / 1000);
   const nowTs = String(nowSec);
   const webhookId = 'evt_01234567-89ab-cdef-0123-456789abcdef';

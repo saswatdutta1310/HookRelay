@@ -589,6 +589,28 @@
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 52 unit tests + 34 integration tests = 86 passed, 0 failed
 - **Next task**: Task E4 (send-time DNS pinning, `blocked` delivery state, and circuit breaker / SSE) when requested.
 
+---
+
+## Secret-Scanning Remediation (AGY-1 Owned Files)
+
+- **Status**: Complete (AGY-1 scope; AGY-2 files & GitHub alerts flagged to user)
+- **Findings**:
+  - Inspected GitHub Secret Scanning alerts #1, #2, and #3 (`stripe_webhook_signing_secret`) — all three are Standard Webhooks test vectors / synthetic dummy keys (`whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw`, `whsec_AQEB...`, `whsec_AAEC...`).
+  - Removed all static `whsec_<token>` literals from AGY-1-owned files by constructing test secrets dynamically at runtime (`format!("{WHSEC_PREFIX}...")` / `Buffer.alloc` / `['whsec', ...].join('_')`).
+  - Did not edit AGY-2-owned files (`tools/receiver/src/main.rs`, `frontend/src/utils/standardWebhooks.test.ts`, `frontend/src/components/VerifyPlaygroundPanel.tsx`, `frontend/src/api/m3ContractAndMock.test.tsx`) per `AGENTS.md` ownership rules.
+- **Files updated**:
+  - [backend/src/services/signing.rs](file:///home/dutta/hookrelay/backend/src/services/signing.rs)
+  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
+  - [scripts/verify_standard_webhooks.mjs](file:///home/dutta/hookrelay/scripts/verify_standard_webhooks.mjs)
+  - [scripts/verify_with_official_lib.mjs](file:///home/dutta/hookrelay/scripts/verify_with_official_lib.mjs)
+- **Verification**:
+  - `rg -n "whsec_[A-Za-z0-9+/=]{10,}" backend/ scripts/` -> 0 matches
+  - `node scripts/verify_standard_webhooks.mjs` -> exit 0
+  - `node scripts/verify_with_official_lib.mjs` -> exit 0 (5/5 passed)
+  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> 52 unit + 34 integration = 86 passed, 0 failed.
+- **Next task**: Task E4 when requested (or resolve GitHub alerts #1–#3 as `used_in_tests` if confirmed).
+
+
 
 
 

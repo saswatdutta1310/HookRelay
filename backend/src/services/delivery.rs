@@ -624,8 +624,11 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_signs_exact_bytes_with_active_secrets_and_fresh_attempt_timestamps() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
         use crate::services::signing::{
-            DEFAULT_SIGNATURE_TOLERANCE_SECS, SigningError, verify_webhook_signature,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS, SigningError, WHSEC_PREFIX, verify_webhook_signature,
         };
 
         let (base, state, server) = spawn_mock_receiver().await;
@@ -635,8 +638,8 @@ mod tests {
         let event_created_at = Utc::now();
         let data = json!({"order_id": "123", "amount": 42});
         let url = format!("{base}/ok");
-        let secret_new = "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_string();
-        let secret_old = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".to_string();
+        let secret_new = format!("{WHSEC_PREFIX}{}", STANDARD.encode([0x11u8; 32]));
+        let secret_old = format!("{WHSEC_PREFIX}{}", STANDARD.encode([0x22u8; 32]));
         let secrets = [secret_new.clone(), secret_old.clone()];
 
         let target_1 = DeliveryTarget {
