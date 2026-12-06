@@ -446,3 +446,27 @@
   - `npm --prefix frontend test -- --run` -> passed (10 test files, 40/40 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F7 (ready when sent).
+
+
+## Task F7: CI Workflow, README Quickstart, `docs/DEMO_M3.md`, and Live M3 E2E Walkthrough (`VITE_USE_MOCK=false`)
+- **Status**: Completed
+- **Skills used**: `github-actions`, `lint-and-validate`, `systematic-debugging`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [.github/workflows/ci.yml](file:///home/dutta/hookrelay/.github/workflows/ci.yml): added `node scripts/verify_standard_webhooks.mjs` to the `frontend` CI job alongside `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` (matching `backend` Postgres 16 + Redis 7 and `tools/receiver` Rust gates).
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md): added fast circuit-breaker + retry demo flags (`ALLOW_PRIVATE_TARGETS=true`, `CB_FAILURE_THRESHOLD=5`, `CB_OPEN_SECS=10`, `RETRY_SCHEDULE_SECS=2,2,2,2,2,2,2`), updated the **Demo Outline** to feature [docs/DEMO_M3.md](file:///home/dutta/hookrelay/docs/DEMO_M3.md) alongside [docs/DEMO.md](file:///home/dutta/hookrelay/docs/DEMO.md).
+  - Created [docs/DEMO_M3.md](file:///home/dutta/hookrelay/docs/DEMO_M3.md): full 4-part Milestone 3 walkthrough covering pre-flight setup (`VITE_USE_MOCK=false`), signing & zero-downtime secret rotation (dual-signature headers + Verify Playground + Node/Python/Go snippets), circuit breaker trip/held-delivery/half-open recovery + manual reset, Attack Lab walkthrough (10 presets + `allow_private_targets` + HTTP 422), and DNS rebinding single-resolve pinning explanation.
+  - Walked the live stack (`backend` `:8080`, `tools/receiver` `:9000`, `postgres:16-alpine`, `redis:7`, `VITE_USE_MOCK=false` on `:5173`) via both an end-to-end API walkthrough script and headless Firefox WebDriver BiDi:
+    - **Bug found & fixed in [frontend/vite.config.ts](file:///home/dutta/hookrelay/frontend/vite.config.ts)**: Vite's `/v1` proxy buffered `/v1/stream` until the backend's first SSE chunk (up to 15s keepalive), leaving `EventSource` in `CONNECTING` (`Polling 2s`) on initial page load. Added a `proxyRes` hook for `text/event-stream` that flushes headers and an initial `: connected\n\n` SSE comment so `EventSource.onopen` fires immediately and the `"Live"` indicator connects in `< 5ms`.
+    - Verified signed delivery (`200`, `signature_valid=true`), secret rotation overlap (`2` space-separated `v1` signatures verifying against the new secret), circuit breaker trip (`paused`/`open`), held delivery (`pending`, `0` attempts), half-open recovery (`active`/`closed` + held delivery `succeeded`), Attack Lab (`169.254.169.254` blocked + `HTTP 422`), and headless Firefox console rendering (`API Healthy`, `Redis up`, `Live`, Endpoints detail, Verify Playground, Attack Lab, Lab) with `0` JS errors and `0` unexpected console errors.
+- **CONTRACT REQUEST (Backend M3 SSE)**:
+  - In `backend/src/routes.rs` (`stream_events`), `GET /v1/stream` currently sends `: keepalive` only every 15 seconds (`KeepAlive::new().interval(Duration::from_secs(15))`). When a browser connects directly to `:8080` (or through a proxy without synthetic chunk injection) during idle periods, Firefox `EventSource` keeps `readyState === 0` (`CONNECTING`) until the first body byte arrives. Requesting AGY-1 to emit an initial SSE comment (e.g. `: connected\n\n` or `stream::once(Ok(Event::default().comment("connected")))`) immediately on `/v1/stream` connect so `EventSource.onopen` fires immediately in all environments.
+- **Assumptions**:
+  - Added the `: connected\n\n` flush in `frontend/vite.config.ts` so `VITE_USE_MOCK=false npm run dev` works immediately while awaiting the backend initial-comment contract refinement.
+- **Quality gates**:
+  - `node scripts/verify_standard_webhooks.mjs` -> passed (`[ok] Spec vector matches: v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=`)
+  - `frontend`: `npm run lint` -> passed (0 errors, 0 warnings); `npm run typecheck` -> passed; `npm test` -> passed (10 test files, 40/40 tests); `npm run build` -> passed
+  - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (10/10 tests)
+  - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test --offline` -> passed (91/91 tests: 54 unit + 37 integration)
+  - Live `VITE_USE_MOCK=false` E2E + headless Firefox walkthrough -> passed (`Live` SSE, signing, rotation, circuit trip/hold/recovery, Attack Lab + 422, Lab receiver)
+- **Next task**: Backlog (UI polish, mobile layout, empty states) or Milestone 3 sign-off.
