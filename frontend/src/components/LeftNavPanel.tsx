@@ -241,7 +241,12 @@ export function LeftNavPanel({
           )}
         </div>
         <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4">
-          {endpoints.map((ep) => {
+          {endpoints.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-[var(--hr-border)] px-3 py-4 text-center text-[11px] text-[var(--hr-text-subtle)]">
+              No endpoints registered yet.
+            </p>
+          ) : (
+            endpoints.map((ep) => {
             const isSelected = selectedEndpointFilter === ep.id;
             return (
               <button
@@ -280,7 +285,8 @@ export function LeftNavPanel({
                 </div>
               </button>
             );
-          })}
+          })
+          )}
         </div>
       </div>
     </aside>

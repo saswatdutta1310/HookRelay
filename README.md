@@ -145,6 +145,14 @@ Basic async flow against Postgres, Redis, and a running backend on `:8080`:
 # Optional custom URL: HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke.sh
 ```
 
+Full Milestone 3 smoke suite (signing, overlap & 0s rotation, SSRF presets & 422 rejection, circuit trip/hold/recovery):
+
+```bash
+./scripts/smoke_m3.sh --spawn-backend
+# Or against an already running backend:
+HOOKRELAY_URL=http://127.0.0.1:8080 SMOKE_CB_THRESHOLD=5 ./scripts/smoke_m3.sh
+```
+
 Full Milestone 2 demo flow (100% `503` -> 8 attempts -> `dead` -> `404`/`409` -> single & bulk replay -> `200 OK`):
 
 ```bash
