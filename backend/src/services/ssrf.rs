@@ -1452,4 +1452,72 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn extra_ssrf_edge_cases_normalize_and_enforce_boundaries() {
+        let lookup: Arc<dyn DnsLookup> = StaticDnsLookup::with_ips(
+            "public.example.test",
+            vec!["93.184.216.34".parse().unwrap()],
+        );
+        let guard = SsrfGuard::with_lookup(SsrfConfig::default(), lookup);
+
+        // Uppercase schemes and explicit default ports normalize cleanly.
+        assert!(
+            guard
+                .check_url("HTTPS://public.example.test/hook")
+                .await
+                .allowed
+        );
+        assert!(
+            guard
+                .check_url("http://public.example.test:80/hook")
+                .await
+                .allowed
+        );
+        assert!(
+            guard
+                .check_url("https://public.example.test:443/hook")
+                .await
+                .allowed
+        );
+        assert_eq!(
+            guard
+                .check_url("FTP://public.example.test/hook")
+                .await
+                .category,
+            Some(SsrfCategory::BadScheme)
+        );
+
+        // IPv6 zone IDs and deprecated IPv4-compatible IPv6 are rejected.
+        assert!(
+            !guard
+                .check_url("http://[fe80::1%25eth0]/hook")
+                .await
+                .allowed
+        );
+        assert_eq!(
+            guard.check_url("http://[::127.0.0.1]/hook").await.category,
+            Some(SsrfCategory::Ipv6EmbeddedV4)
+        );
+
+        // Exact CIDR boundary checks.
+        let boundary_cases = [
+            ("100.63.255.255", true, SsrfCategory::Public),
+            ("100.64.0.0", false, SsrfCategory::Cgnat),
+            ("100.127.255.255", false, SsrfCategory::Cgnat),
+            ("100.128.0.0", true, SsrfCategory::Public),
+            ("172.15.255.255", true, SsrfCategory::Public),
+            ("172.16.0.0", false, SsrfCategory::Private),
+            ("172.31.255.255", false, SsrfCategory::Private),
+            ("172.32.0.0", true, SsrfCategory::Public),
+            ("192.0.0.255", false, SsrfCategory::Reserved),
+            ("192.0.1.0", true, SsrfCategory::Public),
+            ("198.19.255.255", false, SsrfCategory::Reserved),
+            ("198.20.0.0", true, SsrfCategory::Public),
+        ];
+        for (ip_str, expected_allowed, expected_cat) in boundary_cases {
+            let (allowed, cat, _) = classify_ip_with_policy(ip_str.parse().unwrap(), false);
+            assert_eq!((allowed, cat), (expected_allowed, expected_cat), "{ip_str}");
+        }
+    }
 }

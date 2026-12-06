@@ -124,6 +124,13 @@ async fn check_ssrf(
         )
     })?;
     let result = state.ssrf.check_url(&raw_url).await;
+    tracing::debug!(
+        allowed = result.allowed,
+        category = ?result.category,
+        host = ?result.host,
+        resolved_count = result.resolved.len(),
+        "evaluated SSRF dry-run check"
+    );
     Ok(Json(result))
 }
 
@@ -145,6 +152,11 @@ async fn stream_events(
     };
 
     let guard = state.sse.try_subscribe()?;
+    tracing::debug!(
+        endpoint_id = ?filter_endpoint_id,
+        active_clients = state.sse.active_clients(),
+        "SSE client subscribed"
+    );
     let stream = futures_util::stream::unfold(guard, move |mut guard| async move {
         loop {
             match guard.rx.recv().await {
@@ -154,7 +166,12 @@ async fn stream_events(
                         return Some((Ok(ev), guard));
                     }
                 }
-                Err(RecvError::Lagged(_)) => {
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        endpoint_id = ?filter_endpoint_id,
+                        "SSE client lagged; emitting resync"
+                    );
                     let ev = Event::default().event("resync").data("{}");
                     return Some((Ok(ev), guard));
                 }
