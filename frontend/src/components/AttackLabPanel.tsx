@@ -1,6 +1,5 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
   Loader2,
   Shield,
@@ -15,6 +14,8 @@ import {
   type SsrfCheckResponse,
 } from '../api/types';
 
+const DEFAULT_ATTACK_URL = 'http://169.254.169.254/latest/meta-data';
+
 const ATTACK_LAB_PRESETS: Array<{ label: string; url: string }> = [
   { label: 'localhost', url: 'http://localhost/hook' },
   { label: '127.0.0.1', url: 'http://127.0.0.1/hook' },
@@ -27,6 +28,8 @@ const ATTACK_LAB_PRESETS: Array<{ label: string; url: string }> = [
   { label: 'user:pass@host', url: 'http://user:pass@example.com/hook' },
   { label: 'port 22', url: 'http://example.com:22/hook' },
 ];
+
+const SAFE_EXAMPLE_URL = 'https://hooks.example.com/webhook';
 
 const SSRF_CATEGORY_EXPLANATIONS: Record<SsrfCategory, string> = {
   public: 'Publicly routable IP address permitted by egress policy.',
@@ -51,7 +54,7 @@ interface AttackLabPanelProps {
 }
 
 export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
-  const [urlInput, setUrlInput] = useState<string>('http://169.254.169.254/latest/meta-data');
+  const [urlInput, setUrlInput] = useState<string>(DEFAULT_ATTACK_URL);
   const [checking, setChecking] = useState<boolean>(false);
   const [checkResult, setCheckResult] = useState<SsrfCheckResponse | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -64,20 +67,44 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
     details?: Array<{ field: string; message: string }>;
   } | null>(null);
 
-  const runCheck = async (targetUrl: string) => {
-    if (checking) return;
+  const checkSeqRef = useRef<number>(0);
+
+  const runCheck = useCallback(async (targetUrl: string) => {
+    const seq = ++checkSeqRef.current;
     setChecking(true);
     setCheckError(null);
     setRegisterOutcome(null);
     try {
       const res = await apiClient.checkSsrf(targetUrl);
-      setCheckResult(res);
+      if (seq === checkSeqRef.current) {
+        setCheckResult(res);
+      }
     } catch (err: unknown) {
-      setCheckError(err instanceof Error ? err.message : 'SSRF dry-run failed.');
+      if (seq === checkSeqRef.current) {
+        setCheckError(err instanceof Error ? err.message : 'SSRF dry-run failed.');
+      }
     } finally {
-      setChecking(false);
+      if (seq === checkSeqRef.current) {
+        setChecking(false);
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const seq = ++checkSeqRef.current;
+    apiClient
+      .checkSsrf(DEFAULT_ATTACK_URL)
+      .then((res) => {
+        if (active && seq === checkSeqRef.current) {
+          setCheckResult(res);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleTryRegister = async () => {
     if (registering) return;
@@ -112,7 +139,7 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
   return (
     <div className="mx-auto max-w-4xl space-y-5 p-5">
       <div className="rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--hr-text)]">
               <Shield className="h-4 w-4 text-[var(--hr-accent-text)]" aria-hidden="true" />
@@ -123,16 +150,25 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
               and lets you verify <code className="font-mono">POST /v1/endpoints</code> rejects blocked targets with HTTP 422.
             </p>
           </div>
+
           {checkResult && (
-            <span
+            <div
+              aria-label="Effective SSRF policy"
               className={
                 checkResult.allow_private_targets
-                  ? 'rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300'
-                  : 'rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300'
+                  ? 'inline-flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-800 dark:text-amber-200'
+                  : 'inline-flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-800 dark:text-emerald-200'
               }
             >
-              ALLOW_PRIVATE_TARGETS={String(checkResult.allow_private_targets)}
-            </span>
+              <span className="font-mono font-semibold">
+                allow_private_targets: {String(checkResult.allow_private_targets)}
+              </span>
+              <span className="opacity-85">
+                {checkResult.allow_private_targets
+                  ? '(dev: loopback/private allowed; link-local & metadata blocked)'
+                  : '(strict: all private, loopback & metadata IPs blocked)'}
+              </span>
+            </div>
           )}
         </div>
 
@@ -151,12 +187,13 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="http://169.254.169.254/latest/meta-data"
+            placeholder={DEFAULT_ATTACK_URL}
             className="min-w-64 flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-bg)] px-3 py-2 font-mono text-xs text-[var(--hr-text)]"
           />
           <button
             type="submit"
-            disabled={checking}
+            disabled={checking || !urlInput.trim()}
+            aria-busy={checking}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3.5 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 dark:text-slate-950"
           >
             {checking && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
@@ -165,7 +202,8 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
           <button
             type="button"
             onClick={() => void handleTryRegister()}
-            disabled={registering}
+            disabled={registering || !urlInput.trim()}
+            aria-busy={registering}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3.5 py-2 text-xs font-semibold text-[var(--hr-text)] hover:bg-[var(--hr-bg)] disabled:opacity-50"
           >
             {registering && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
@@ -177,20 +215,43 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
             One-click attack presets
           </p>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {ATTACK_LAB_PRESETS.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => {
-                  setUrlInput(preset.url);
-                  void runCheck(preset.url);
-                }}
-                className="rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2.5 py-1 font-mono text-[11px] text-[var(--hr-text)] transition-colors hover:border-[var(--hr-accent)] hover:text-[var(--hr-accent-text)]"
-              >
-                {preset.label}
-              </button>
-            ))}
+          <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="SSRF attack presets">
+            {ATTACK_LAB_PRESETS.map((preset) => {
+              const isActive = urlInput === preset.url;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => {
+                    setUrlInput(preset.url);
+                    void runCheck(preset.url);
+                  }}
+                  className={
+                    isActive
+                      ? 'rounded-md border border-[var(--hr-accent)] bg-[var(--hr-accent-soft)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--hr-accent-text)]'
+                      : 'rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2.5 py-1 font-mono text-[11px] text-[var(--hr-text)] transition-colors hover:border-[var(--hr-accent)] hover:text-[var(--hr-accent-text)]'
+                  }
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              aria-pressed={urlInput === SAFE_EXAMPLE_URL}
+              onClick={() => {
+                setUrlInput(SAFE_EXAMPLE_URL);
+                void runCheck(SAFE_EXAMPLE_URL);
+              }}
+              className={
+                urlInput === SAFE_EXAMPLE_URL
+                  ? 'rounded-md border border-emerald-600 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-800 dark:text-emerald-200'
+                  : 'rounded-md border border-emerald-500/35 bg-emerald-500/5 px-2.5 py-1 font-mono text-[11px] text-emerald-800 transition-colors hover:bg-emerald-500/15 dark:text-emerald-300'
+              }
+            >
+              Public HTTPS example
+            </button>
           </div>
         </div>
       </div>
@@ -207,41 +268,57 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
       {checkResult && (
         <section
           aria-label="SSRF check verdict"
+          aria-live="polite"
           className="space-y-4 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel)] p-4"
         >
           <div
             className={
               checkResult.allowed
-                ? 'flex items-start gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-900 dark:text-emerald-100'
-                : 'flex items-start gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3.5 text-rose-900 dark:text-rose-100'
+                ? 'flex items-start gap-3 rounded-lg border border-emerald-500/35 border-l-4 border-l-emerald-600 bg-emerald-500/10 p-4 text-emerald-950 dark:text-emerald-100'
+                : 'flex items-start gap-3 rounded-lg border border-rose-500/35 border-l-4 border-l-rose-600 bg-rose-500/10 p-4 text-rose-950 dark:text-rose-100'
             }
           >
             {checkResult.allowed ? (
-              <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <ShieldCheck
+                className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400"
+                aria-hidden="true"
+              />
             ) : (
-              <ShieldBan className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+              <ShieldBan
+                className="mt-0.5 h-5 w-5 shrink-0 text-rose-700 dark:text-rose-400"
+                aria-hidden="true"
+              />
             )}
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={
+                    checkResult.allowed
+                      ? 'inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 font-mono text-[11px] font-bold tracking-wide text-white dark:bg-emerald-500 dark:text-slate-950'
+                      : 'inline-flex items-center gap-1 rounded bg-rose-700 px-2 py-0.5 font-mono text-[11px] font-bold tracking-wide text-white dark:bg-rose-500 dark:text-slate-950'
+                  }
+                >
+                  {checkResult.allowed ? 'ALLOWED' : 'BLOCKED'}
+                </span>
                 <span className="text-sm font-semibold">
                   {checkResult.allowed ? 'Allowed by SSRF policy' : 'Blocked by SSRF policy'}
                 </span>
                 {checkResult.host && (
-                  <code className="rounded border border-current/20 px-1.5 py-0.5 font-mono text-[11px]">
+                  <code className="rounded border border-current/25 bg-[var(--hr-panel)]/70 px-1.5 py-0.5 font-mono text-[11px]">
                     host: {checkResult.host}
                   </code>
                 )}
                 {checkResult.category && (
-                  <code className="rounded border border-current/20 px-1.5 py-0.5 font-mono text-[11px]">
+                  <code className="rounded border border-current/25 bg-[var(--hr-panel)]/70 px-1.5 py-0.5 font-mono text-[11px] font-semibold">
                     {checkResult.category}
                   </code>
                 )}
               </div>
               {checkResult.reason && (
-                <p className="mt-1 text-xs">{checkResult.reason}</p>
+                <p className="mt-1.5 text-xs font-medium">{checkResult.reason}</p>
               )}
               {checkResult.category && (
-                <p className="mt-1 text-xs opacity-85">
+                <p className="mt-1 text-xs opacity-90">
                   {SSRF_CATEGORY_EXPLANATIONS[checkResult.category]}
                 </p>
               )}
@@ -249,11 +326,17 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
           </div>
 
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
-              Per-IP Verdicts ({checkResult.resolved.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--hr-text-subtle)]">
+                Per-IP Verdicts ({checkResult.resolved.length})
+              </h3>
+              <span className="font-mono text-[11px] text-[var(--hr-text-subtle)]">
+                Policy: allow_private_targets={String(checkResult.allow_private_targets)}
+              </span>
+            </div>
+
             {checkResult.resolved.length === 0 ? (
-              <p className="mt-2 text-xs text-[var(--hr-text-subtle)]">
+              <p className="mt-2 rounded-md border border-dashed border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2.5 text-xs text-[var(--hr-text-subtle)]">
                 No IP addresses resolved or pre-connect validation rejected the URL before DNS lookup.
               </p>
             ) : (
@@ -261,18 +344,37 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
                 {checkResult.resolved.map((item) => (
                   <div
                     key={`${item.ip}-${item.category}`}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-2 text-xs"
+                    className={
+                      item.allowed
+                        ? 'flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 border-l-4 border-l-emerald-600 bg-[var(--hr-panel-muted)] px-3 py-2.5 text-xs'
+                        : 'flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/30 border-l-4 border-l-rose-600 bg-[var(--hr-panel-muted)] px-3 py-2.5 text-xs'
+                    }
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {item.allowed ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-500" aria-hidden="true" />
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                          aria-hidden="true"
+                        />
                       ) : (
-                        <AlertTriangle className="h-4 w-4 text-rose-500" aria-hidden="true" />
+                        <ShieldBan
+                          className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400"
+                          aria-hidden="true"
+                        />
                       )}
+                      <span
+                        className={
+                          item.allowed
+                            ? 'rounded border border-emerald-600/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800 dark:text-emerald-200'
+                            : 'rounded border border-rose-600/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-800 dark:text-rose-200'
+                        }
+                      >
+                        {item.allowed ? 'ALLOWED' : 'BLOCKED'}
+                      </span>
                       <code className="font-mono font-semibold text-[var(--hr-text)]">
                         {item.ip}
                       </code>
-                      <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--hr-text-muted)]">
+                      <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--hr-text-muted)]">
                         {item.category}
                       </span>
                     </div>
@@ -292,15 +394,37 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
           role="alert"
           className={
             registerOutcome.status === 201
-              ? 'rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-900 dark:text-amber-100'
-              : 'rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-900 dark:text-rose-100'
+              ? 'rounded-lg border border-emerald-500/35 border-l-4 border-l-emerald-600 bg-emerald-500/10 p-4 text-xs text-emerald-950 dark:text-emerald-100'
+              : 'rounded-lg border border-rose-500/35 border-l-4 border-l-rose-600 bg-rose-500/10 p-4 text-xs text-rose-950 dark:text-rose-100'
           }
         >
-          <p className="font-mono font-semibold">
-            POST /v1/endpoints → HTTP {registerOutcome.status}
-            {registerOutcome.code ? ` (${registerOutcome.code})` : ''}
-          </p>
-          <p className="mt-1">{registerOutcome.message}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {registerOutcome.status === 201 ? (
+              <CheckCircle2
+                className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400"
+                aria-hidden="true"
+              />
+            ) : (
+              <ShieldBan
+                className="h-4 w-4 shrink-0 text-rose-700 dark:text-rose-400"
+                aria-hidden="true"
+              />
+            )}
+            <span
+              className={
+                registerOutcome.status === 201
+                  ? 'rounded bg-emerald-700 px-2 py-0.5 font-mono text-[10px] font-bold text-white dark:bg-emerald-500 dark:text-slate-950'
+                  : 'rounded bg-rose-700 px-2 py-0.5 font-mono text-[10px] font-bold text-white dark:bg-rose-500 dark:text-slate-950'
+              }
+            >
+              {registerOutcome.status === 201 ? 'REGISTERED' : 'REJECTED'}
+            </span>
+            <p className="font-mono font-semibold">
+              POST /v1/endpoints → HTTP {registerOutcome.status}
+              {registerOutcome.code ? ` (${registerOutcome.code})` : ''}
+            </p>
+          </div>
+          <p className="mt-1.5">{registerOutcome.message}</p>
           {registerOutcome.details && registerOutcome.details.length > 0 && (
             <ul className="mt-2 list-disc space-y-1 pl-4 font-mono text-[11px]">
               {registerOutcome.details.map((d, i) => (
