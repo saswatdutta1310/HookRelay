@@ -375,3 +375,24 @@
   - `npm --prefix frontend test -- --run` -> passed (8 test files, 31/31 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F4 (ready when sent).
+
+
+## Task F4: SSRF Attack Lab, Effective Policy Banner, Per-IP Verdicts, and 422 Registration Check
+- **Status**: Completed
+- **Skills used**: `kinetic-editorial-frontend` (Mode 2), `fixing-accessibility`, `react-patterns`, `vitest-skill`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/components/AttackLabPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/AttackLabPanel.tsx):
+    - Replaced the in-flight check guard with a monotonic `checkSeqRef` request sequence so rapid preset clicks never drop requests, and ran an initial dry-run check for `http://169.254.169.254/latest/meta-data` on mount so the effective policy (`allow_private_targets`) and verdict render immediately.
+    - Rendered all 10 required attack presets from `docs/MILESTONE_3.md` (`localhost`, `127.0.0.1`, `169.254.169.254`, `http://2130706433`, `[::1]`, `[::ffff:127.0.0.1]`, `10.0.0.1`, `100.64.0.1`, `user:pass@host`, `port 22`) with `aria-pressed` state plus a `Public HTTPS example` preset for side-by-side allowed/blocked comparison.
+    - Displayed effective policy (`allow_private_targets: true | false` with plain-language policy summary) in both the header and the Per-IP Verdicts section.
+    - Upgraded main SSRF verdicts, per-resolved-IP rows, and `"Try to register anyway"` HTTP 422 / 201 outcomes with high-contrast red/green styling, `border-l-4` accents, and explicit non-color text pills (`ALLOWED` / `BLOCKED`, `REGISTERED` / `REJECTED`) paired with icons (`ShieldCheck`, `CheckCircle2`, `ShieldBan`) and structured `field: message` 422 validation details.
+  - Expanded [frontend/src/components/AttackLabPanel.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/AttackLabPanel.test.tsx) (2 tests covering all 10 attack presets, effective `allow_private_targets` policy display and toggle behavior, per-IP categories & explanations, public HTTPS `ALLOWED` verdict, and `"Try to register anyway"` HTTP 422 details).
+- **Assumptions**:
+  - Added a `"Public HTTPS example"` button (`https://hooks.example.com/webhook`) alongside the 10 attack presets so both green `ALLOWED` and red `BLOCKED` verdicts are one-click verifiable on the mock.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (8 test files, 32/32 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F5 (ready when sent).
