@@ -665,6 +665,92 @@
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 37 integration tests = 90 passed, 0 failed
 - **Next task**: Milestone 3 E2E / smoke walkthrough when requested.
 
+---
+
+## RUN NOTES (Milestone 3 Complete Reference)
+
+### Prerequisites
+- Docker & Docker Compose (`docker compose`)
+- Rust stable toolchain (`cargo`, `rustc`, `rustfmt`, `clippy`)
+- Node.js 22+ & `npm` (for frontend console and `scripts/verify_with_official_lib.mjs`)
+- `curl` and `python3` (used by `scripts/smoke.sh`, `scripts/smoke_m2.sh`, and `scripts/smoke_m3.sh`)
+
+### Services & Ports
+- `5432`: PostgreSQL 16 (`hookrelay-postgres` in `docker-compose.yml`)
+- `6379`: Redis 7 (`hookrelay-redis` in `docker-compose.yml`, non-fatal `hookrelay:wake` pub/sub accelerator)
+- `8080`: HookRelay Rust backend + Tokio worker (`BIND_ADDR=0.0.0.0:8080`)
+- `9000`: Standalone Chaos & Signature-Verifying Test Receiver (`tools/receiver`)
+- `5173`: React Console (`frontend`, proxies `/v1` and `/healthz` to `:8080`)
+
+### Milestone 3 Environment Variables (`.env.example`)
+- `ALLOW_PRIVATE_TARGETS=true` in `.env.example` for local `localhost`/`127.0.0.1` receivers (code default is `false`; link-local/metadata `169.254.0.0/16`, `fe80::/10`, and DNS pinning stay active in all modes)
+- `SSRF_ALLOWED_PORTS=80,443`
+- `SSRF_REQUIRE_HTTPS=false`
+- `CB_FAILURE_THRESHOLD=5` (use `3` with `CB_OPEN_SECS=3` for fast local circuit breaker demos)
+- `CB_OPEN_SECS=60`
+- `CB_MAX_OPEN_SECS=900`
+- `SSE_MAX_CLIENTS=100`
+
+### Commands
+1. Start PostgreSQL 16 and Redis 7 (wait until healthy):
+   ```bash
+   docker compose up -d --wait
+   ```
+2. Run the backend + worker (applies `0001..0006` migrations automatically):
+   ```bash
+   cd backend
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+   REDIS_URL=redis://localhost:6379 \
+   ALLOW_PRIVATE_TARGETS=true \
+   cargo run
+   ```
+3. Run the Milestone 3 smoke suite (signing, rotation overlap/zero-overlap, SSRF dry-run presets & 422 rejection, tripped & recovered circuit breaker):
+   ```bash
+   ./scripts/smoke_m3.sh --spawn-backend
+   # Or against an already running backend:
+   HOOKRELAY_URL=http://127.0.0.1:8080 SMOKE_CB_THRESHOLD=5 ./scripts/smoke_m3.sh
+   ```
+4. Cross-check HookRelay Rust signing bidirectionally against the official `standardwebhooks` package:
+   ```bash
+   npm --prefix /tmp/sw-check install --no-save standardwebhooks
+   node scripts/verify_with_official_lib.mjs
+   ```
+5. Run backend quality gates:
+   ```bash
+   cd backend
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test
+   ```
+
+---
+
+## Task E7: `scripts/smoke_m3.sh`, Tracing/SSRF Backlog Polish, 5x Runs, RUN NOTES & Live M3 DoD Walkthrough
+
+- **Status**: Complete
+- **Skills used**:
+  - `bash-scripting` — built [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh) with `set -euo pipefail`, `--help`, `--spawn-backend`, cleanup traps, and an ephemeral Python signature-verifying chaos receiver covering initial `v1` signing over exact wire bytes, `3600s` overlap dual-signature verification, `0s` immediate expiry, `POST /v1/ssrf/check` presets + `422` registration check, and circuit breaker trip/hold (`attempt_count=0`)/half-open recovery/reset.
+  - `api-security-best-practices` & `rust-testing` — added debug/warn tracing in [routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs) (`check_ssrf` verdict metadata without raw secret/URL leaks, `GET /v1/stream` subscribe & lag resync warning) and added `extra_ssrf_edge_cases_normalize_and_enforce_boundaries` in [ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs) (uppercase schemes, explicit default ports `:80`/`:443`, IPv6 zone-ID rejection, deprecated `::127.0.0.1`, exact CGNAT/RFC1918/reserved CIDR boundaries).
+  - `verification-before-completion` — ran `./scripts/smoke_m3.sh --spawn-backend`, `cargo test --test milestone3` 5 consecutive times, full `cargo test` (`54` unit + `37` integration = `91` passed), and a live headless Firefox BiDi walkthrough (`VITE_USE_MOCK=false` `:5179`, `backend` `:8080`, `tools/receiver` `:9000`).
+- **Dependencies added (`cargo add`)**: None.
+- **Files added / updated**:
+  - [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh)
+  - [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs)
+  - [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs)
+  - [docs/progress/agy1.md](file:///home/dutta/hookrelay/docs/progress/agy1.md)
+- **Live Walkthrough Findings**:
+  - Zero contract mismatches, 0 browser console errors, and 0 unexpected HTTP >= 400 responses across: `API Healthy` / `Redis up` / `Live` SSE badge, Lab `/r/demo` registration + `"Use this endpoint's secret"` + `signature_valid=true`, Verify Playground Web Crypto valid & whitespace-tamper failure verdicts, Attack Lab metadata block + `"Try to register anyway"` `422`, Endpoint Detail `"Rotate Secret"` one-time `whsec_` reveal, and live `100% 503` circuit trip (`attempt_count=0` held delivery) + half-open probe recovery (`succeeded`).
+- **Verification**:
+  - `bash -n scripts/smoke_m3.sh` & `./scripts/smoke_m3.sh --help` -> exit 0
+  - `./scripts/smoke_m3.sh --spawn-backend` -> exit 0 (`[smoke_m3] PASS: All Milestone 3 smoke checks succeeded!`)
+  - `for run in 1 2 3 4 5; do cargo test --test milestone3; done` -> all 5 runs **9 passed, 0 failed**
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 54 unit + 37 integration = 91 passed, 0 failed
+  - Live headless Firefox walkthrough (`VITE_USE_MOCK=false`) -> exit 0 (`[walkthrough] PASS: Full Milestone 3 Definition of Done walkthrough succeeded cleanly!`)
+- **Next task**: Milestone 3 complete on backend & infra; awaiting human review or Milestone 4 instructions.
+
+
 
 
 
