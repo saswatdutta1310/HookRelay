@@ -421,3 +421,28 @@
   - `npm --prefix frontend test -- --run` -> passed (9 test files, 39/39 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F6 (ready when sent).
+
+
+## Task F6: Receiver Signature Verification (`tools/receiver`) and Lab Panel Signing Controls
+- **Status**: Completed
+- **Skills used**: `rust-pro`, `react-patterns`, `vitest-skill`, `fixing-accessibility`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [tools/receiver/src/main.rs](file:///home/dutta/hookrelay/tools/receiver/src/main.rs) and [tools/receiver/README.md](file:///home/dutta/hookrelay/tools/receiver/README.md):
+    - Replaced `(now_unix.saturating_sub(ts)).abs()` with `now_unix.abs_diff(ts)` in `verify_standard_webhook_signature` to prevent `i64::MIN.abs()` overflow panics while enforcing the 300s inclusive tolerance window, multi-signature space-separated verification, and unknown version skipping (`v2a,...`).
+    - Added unit & router tests verifying the official Standard Webhooks spec vector, ±300s/±301s tolerance boundaries, extreme timestamp overflow safety, `reject_invalid: false` logging `signature_valid: false` with `200`, `signing_secret: null` logging `signature_valid: null`, and `reject_invalid: true` returning `401`.
+  - Updated [frontend/src/components/LabPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LabPanel.tsx):
+    - Added `"Use this endpoint's secret"` helper (retaining session-created secrets per receiver URL), `signing_secret` input, and `reject_invalid` checkbox toggle.
+    - Upgraded the received requests log to an accessible semantic `<table>` with an explicit `signature_valid` column displaying `true (valid)`, `false (invalid)`, or `null`, alongside HTTP status, attempt/ID metadata, formatted payload body, and expandable headers.
+  - Added [frontend/src/components/LabPanel.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/LabPanel.test.tsx) verifying endpoint creation, `"Use this endpoint's secret"`, `reject_invalid` toggle, and `signature_valid` column badges against the mock.
+- **Assumptions**:
+  - Lab session-created secrets (`sessionSecretsByUrl`) remain available in Lab component state during the session so switching receiver presets does not lose `"Use this endpoint's secret"` before applying it to receiver config.
+- **Quality gates**:
+  - `cargo fmt --check --manifest-path tools/receiver/Cargo.toml` -> passed (exit 0)
+  - `cargo clippy --offline --manifest-path tools/receiver/Cargo.toml --all-targets -- -D warnings` -> passed (0 warnings)
+  - `cargo test --offline --manifest-path tools/receiver/Cargo.toml` -> passed (10/10 tests)
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (10 test files, 40/40 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F7 (ready when sent).

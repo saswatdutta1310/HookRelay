@@ -134,7 +134,8 @@ fn verify_standard_webhook_signature(
         .map(str::trim)
         .ok_or("missing webhook-timestamp header")?;
     let ts: i64 = ts_str.parse().map_err(|_| "invalid webhook-timestamp")?;
-    if (now_unix.saturating_sub(ts)).abs() > SIGNATURE_TOLERANCE_SECS {
+    let tolerance = u64::try_from(SIGNATURE_TOLERANCE_SECS).unwrap_or(300);
+    if now_unix.abs_diff(ts) > tolerance {
         return Err("webhook-timestamp outside 300s tolerance");
     }
 
@@ -1262,5 +1263,146 @@ mod tests {
         assert_eq!(rec_json["data"][1]["signature_valid"], false);
         assert_eq!(rec_json["data"][2]["responded_with"], 200);
         assert_eq!(rec_json["data"][2]["signature_valid"], true);
+    }
+
+    #[test]
+    fn verify_signature_matches_spec_vector_and_300s_tolerance_boundaries() {
+        let spec_secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let spec_id = "msg_p5jXN8AQM9LWM0D4loKWxJek";
+        let spec_ts: i64 = 1_614_265_330;
+        let spec_body = br#"{"test": 2432232314}"#;
+        let spec_sig = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
+
+        let mut headers = HeaderMap::new();
+        headers.insert("webhook-id", spec_id.parse().unwrap());
+        headers.insert("webhook-timestamp", spec_ts.to_string().parse().unwrap());
+        headers.insert("webhook-signature", spec_sig.parse().unwrap());
+
+        // Official spec vector passes within +/-300s inclusive
+        assert_eq!(
+            verify_standard_webhook_signature(spec_secret, &headers, spec_body, spec_ts + 300),
+            Ok(())
+        );
+        assert_eq!(
+            verify_standard_webhook_signature(spec_secret, &headers, spec_body, spec_ts - 300),
+            Ok(())
+        );
+        assert!(
+            verify_standard_webhook_signature(spec_secret, &headers, spec_body, spec_ts + 301)
+                .is_err()
+        );
+        assert!(
+            verify_standard_webhook_signature(spec_secret, &headers, spec_body, spec_ts - 301)
+                .is_err()
+        );
+
+        // Unknown future signature version alongside v1 succeeds
+        let mut with_v2 = headers.clone();
+        with_v2.insert(
+            "webhook-signature",
+            format!("v2a,dW5rbm93bg== {spec_sig}").parse().unwrap(),
+        );
+        assert_eq!(
+            verify_standard_webhook_signature(spec_secret, &with_v2, spec_body, spec_ts),
+            Ok(())
+        );
+
+        // Body mutation fails
+        assert!(
+            verify_standard_webhook_signature(
+                spec_secret,
+                &headers,
+                br#"{"test":2432232314}"#,
+                spec_ts,
+            )
+            .is_err()
+        );
+
+        // Extreme timestamp overflow safety
+        let mut extreme = headers;
+        extreme.insert("webhook-timestamp", i64::MAX.to_string().parse().unwrap());
+        assert!(verify_standard_webhook_signature(spec_secret, &extreme, spec_body, -10).is_err());
+    }
+
+    #[tokio::test]
+    async fn named_receiver_records_signature_valid_false_without_rejecting_when_reject_invalid_is_false()
+     {
+        let app = build_router(Arc::new(AppState::default()));
+        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
+        // 1. No signing_secret -> signature_valid is null
+        let unsigned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/audit")
+                    .body(Body::from(r#"{"a":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsigned.status(), StatusCode::OK);
+
+        // 2. Configure signing_secret with reject_invalid=false -> bad sig returns 200 but logs signature_valid=false
+        let put_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/r/audit/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "failure_rate": 0.0,
+                            "fail_status": 500,
+                            "latency_ms": 0,
+                            "signing_secret": secret,
+                            "reject_invalid": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_cfg.status(), StatusCode::OK);
+
+        let bad_sig_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/r/audit")
+                    .header("webhook-id", "evt_bad_1")
+                    .header("webhook-timestamp", Utc::now().timestamp().to_string())
+                    .header(
+                        "webhook-signature",
+                        "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    )
+                    .body(Body::from(r#"{"a":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_ok.status(), StatusCode::OK);
+
+        let rec = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/r/audit/received")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json: Value =
+            serde_json::from_slice(&to_bytes(rec.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(json["count"], 2);
+        assert_eq!(json["data"][0]["responded_with"], 200);
+        assert_eq!(json["data"][0]["signature_valid"], false);
+        assert_eq!(json["data"][1]["responded_with"], 200);
+        assert_eq!(json["data"][1]["signature_valid"], Value::Null);
     }
 }

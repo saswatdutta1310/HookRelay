@@ -18,12 +18,12 @@ cargo run
 - `ANY /flaky?p=0.5` — Randomly returns `500` with probability `p` (default `0.5`), otherwise `200 OK`.
 - `GET /received` — Returns JSON with the last 50 recorded requests (newest first), including headers and body.
 
-## Named Chaos Receivers (Milestone 2)
+## Named Chaos & Signature-Verifying Receivers (Milestones 2–3)
 
-- `ANY /r/{name}` — Behaves according to `{name}`'s current runtime config and records `{received_at, headers, body, responded_with}` (last 50, newest first).
-- `GET /r/{name}/config` — Returns `{"failure_rate":0.0,"fail_status":500,"latency_ms":0}`.
-- `PUT /r/{name}/config` — Updates `{name}`'s config (`failure_rate` `0..1`, `fail_status` `100..599`, `latency_ms` `0..30000`).
-- `GET /r/{name}/received` — Returns `{"count":n,"data":[{received_at,headers,body,responded_with}]}` for `{name}`.
+- `ANY /r/{name}` — Behaves according to `{name}`'s current runtime config, verifies `webhook-signature` (Standard Webhooks HMAC-SHA256, 300s tolerance, space-separated multi-signature support) when `signing_secret` is configured, returns `401 Unauthorized` on verification failure when `reject_invalid` is `true`, and records `{received_at, headers, body, responded_with, signature_valid}` (last 50, newest first).
+- `GET /r/{name}/config` — Returns `{"failure_rate":0.0,"fail_status":500,"latency_ms":0,"signing_secret":null,"reject_invalid":false}`.
+- `PUT /r/{name}/config` — Updates `{name}`'s config (`failure_rate` `0..1`, `fail_status` `100..599`, `latency_ms` `0..30000`, optional `signing_secret` `"whsec_..." | null`, optional `reject_invalid` `bool`).
+- `GET /r/{name}/received` — Returns `{"count":n,"data":[{received_at,headers,body,responded_with,signature_valid}]}` for `{name}`.
 - `DELETE /r/{name}/received` — Clears recorded requests for `{name}`.
 
 ## Quick `curl` Examples
