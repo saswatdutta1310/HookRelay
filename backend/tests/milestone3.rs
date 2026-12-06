@@ -761,6 +761,20 @@ async fn ssrf_check_and_registration_block_every_attack_preset_without_connectin
     let dns = SequenceDnsLookup::new(vec![
         ("localhost", vec![vec!["127.0.0.1".parse().unwrap()]]),
         ("example.com", vec![vec!["93.184.216.34".parse().unwrap()]]),
+        (
+            "dualstack-ok.example.test",
+            vec![vec![
+                "93.184.216.34".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ]],
+        ),
+        (
+            "dualstack-bad.example.test",
+            vec![vec![
+                "93.184.216.34".parse().unwrap(),
+                "fe80::1".parse().unwrap(),
+            ]],
+        ),
     ]);
     let ssrf = Arc::new(SsrfGuard::with_lookup(SsrfConfig::default(), dns));
     let (base, _state, server) = start_api_with(
@@ -794,6 +808,8 @@ async fn ssrf_check_and_registration_block_every_attack_preset_without_connectin
         "http://100.64.0.1/hook",
         "http://user:pass@example.com/hook",
         "http://example.com:22/hook",
+        "https://dualstack-bad.example.test/hook",
+        "https://unresolvable.example.invalid/hook",
         &format!("http://{trap_addr}/hook"),
     ];
 
@@ -829,6 +845,51 @@ async fn ssrf_check_and_registration_block_every_attack_preset_without_connectin
     }
 
     assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+    // Normalized IP literal verdict is surfaced in /v1/ssrf/check.
+    let decimal_check: Value = client
+        .post(format!("{base}/v1/ssrf/check"))
+        .json(&json!({ "url": "http://2130706433/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decimal_check["allowed"], false);
+    assert_eq!(decimal_check["host"], "127.0.0.1");
+    assert_eq!(decimal_check["resolved"][0]["ip"], "127.0.0.1");
+    assert_eq!(decimal_check["resolved"][0]["category"], "loopback");
+
+    // Public A + AAAA dual-stack host passes both /v1/ssrf/check and registration.
+    let ok_check: Value = client
+        .post(format!("{base}/v1/ssrf/check"))
+        .json(&json!({ "url": "https://dualstack-ok.example.test/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_check["allowed"], true);
+    assert_eq!(ok_check["resolved"].as_array().unwrap().len(), 2);
+
+    let ok_reg = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": "https://dualstack-ok.example.test/hook" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reg.status(), StatusCode::CREATED);
+
+    // Missing url in /v1/ssrf/check returns 422 validation_error.
+    let missing_url = client
+        .post(format!("{base}/v1/ssrf/check"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_url.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     trap_task.abort();
     server.abort();
