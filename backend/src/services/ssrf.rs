@@ -292,10 +292,12 @@ impl SsrfGuard {
             Ok(t) => t,
             Err(err) => {
                 let mut resolved = Vec::new();
-                // If an IP literal failed port/scheme/credential check, still surface its IP verdict
-                // when appropriate, or leave resolved empty if URL itself was invalid.
-                if err.category == SsrfCategory::BadPort
-                    && let Some(ref u) = parsed
+                // Surface the normalized IP verdict for IP-literal rejections (except bad scheme
+                // or embedded credentials, which reject before host/IP evaluation).
+                if !matches!(
+                    err.category,
+                    SsrfCategory::BadScheme | SsrfCategory::Credentials
+                ) && let Some(ref u) = parsed
                 {
                     match u.host() {
                         Some(Host::Ipv4(v4)) => {
@@ -1011,5 +1013,443 @@ mod tests {
                 .await
                 .allowed
         );
+    }
+
+    #[tokio::test]
+    async fn url_ssrf_table_covers_40_plus_cases_across_all_ranges_and_encodings() {
+        let mut records: HashMap<String, io::Result<Vec<IpAddr>>> = HashMap::new();
+        records.insert(
+            "public.example.test".to_string(),
+            Ok(vec!["93.184.216.34".parse().unwrap()]),
+        );
+        records.insert(
+            "dualstack-public.example.test".to_string(),
+            Ok(vec![
+                "93.184.216.34".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ]),
+        );
+        records.insert(
+            "dualstack-mixed.example.test".to_string(),
+            Ok(vec![
+                "93.184.216.34".parse().unwrap(),
+                "fe80::1".parse().unwrap(),
+            ]),
+        );
+        records.insert(
+            "local.example.test".to_string(),
+            Ok(vec!["127.0.0.1".parse().unwrap()]),
+        );
+        let lookup: Arc<dyn DnsLookup> = Arc::new(StaticDnsLookup {
+            records: Mutex::new(records),
+        });
+
+        // (url, allow_private_targets, require_https, expected_allowed, expected_category_when_blocked)
+        let cases: &[(&str, bool, bool, bool, Option<SsrfCategory>)] = &[
+            // Allowed public addresses (IPv4, IPv6, DNS A + AAAA)
+            ("https://public.example.test/hook", false, false, true, None),
+            ("http://public.example.test/hook", false, false, true, None),
+            (
+                "https://dualstack-public.example.test/hook",
+                false,
+                false,
+                true,
+                None,
+            ),
+            ("https://93.184.216.34/hook", false, false, true, None),
+            ("http://1.1.1.1:80/hook", false, false, true, None),
+            (
+                "https://[2606:4700:4700::1111]:443/hook",
+                false,
+                false,
+                true,
+                None,
+            ),
+            // Forbidden IPv4 ranges
+            (
+                "http://0.0.0.0/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Unspecified),
+            ),
+            (
+                "http://10.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Private),
+            ),
+            (
+                "http://100.64.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Cgnat),
+            ),
+            (
+                "http://127.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://169.254.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::LinkLocal),
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://172.16.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Private),
+            ),
+            (
+                "http://192.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Reserved),
+            ),
+            (
+                "http://192.168.1.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Private),
+            ),
+            (
+                "http://198.18.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Reserved),
+            ),
+            (
+                "http://224.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Multicast),
+            ),
+            (
+                "http://240.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Reserved),
+            ),
+            (
+                "http://255.255.255.255/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Reserved),
+            ),
+            // Forbidden IPv6 literals (bracketed)
+            (
+                "http://[::]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Unspecified),
+            ),
+            (
+                "http://[::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://[fc00::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6Ula),
+            ),
+            (
+                "http://[fd12:3456::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6Ula),
+            ),
+            (
+                "http://[fd00:ec2::254]/latest",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://[fe80::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::LinkLocal),
+            ),
+            (
+                "http://[ff02::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Multicast),
+            ),
+            // IPv6 embedding IPv4: IPv4-mapped, NAT64, 6to4, Teredo
+            (
+                "http://[::ffff:127.0.0.1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            (
+                "http://[::ffff:169.254.169.254]/latest",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            (
+                "http://[64:ff9b::127.0.0.1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            (
+                "http://[64:ff9b:1::10.0.0.1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            (
+                "http://[2002:7f00:0001::1]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            (
+                "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+            // Alternate decimal, octal, hex, shorthand, and trailing-dot IPv4 encodings
+            (
+                "http://2130706433/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://0177.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://0x7f.0.0.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://0x7f000001/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://127.1/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://127.0.0.1./hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Loopback),
+            ),
+            (
+                "http://2852039166/latest",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://0251.0376.0251.0376/latest",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://0xa9fea9fe/latest",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            // Credentials, bad schemes, HTTPS enforcement, odd ports, and DNS errors
+            (
+                "https://user:pass@public.example.test/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Credentials),
+            ),
+            (
+                "https://user@public.example.test/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Credentials),
+            ),
+            (
+                "https://@public.example.test/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Credentials),
+            ),
+            (
+                "ftp://public.example.test/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::BadScheme),
+            ),
+            (
+                "http://public.example.test/hook",
+                false,
+                true,
+                false,
+                Some(SsrfCategory::BadScheme),
+            ),
+            (
+                "https://public.example.test:22/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::BadPort),
+            ),
+            (
+                "http://93.184.216.34:8080/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::BadPort),
+            ),
+            (
+                "https://dualstack-mixed.example.test/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::LinkLocal),
+            ),
+            (
+                "https://unknown.example.invalid/hook",
+                false,
+                false,
+                false,
+                Some(SsrfCategory::Unresolvable),
+            ),
+            // ALLOW_PRIVATE_TARGETS=true semantics
+            ("http://127.0.0.1:9000/hook", true, false, true, None),
+            ("http://[::1]:9000/hook", true, false, true, None),
+            ("http://10.0.0.5:8080/hook", true, false, true, None),
+            ("http://[fd12::1]:8080/hook", true, false, true, None),
+            (
+                "http://local.example.test:9000/hook",
+                true,
+                false,
+                true,
+                None,
+            ),
+            (
+                "http://169.254.169.254/latest",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://169.254.10.20/hook",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::LinkLocal),
+            ),
+            (
+                "http://[fe80::1]/hook",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::LinkLocal),
+            ),
+            (
+                "http://[fd00:ec2::254]/latest",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::CloudMetadata),
+            ),
+            (
+                "http://100.64.0.1/hook",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::Cgnat),
+            ),
+            (
+                "http://[::ffff:127.0.0.1]/hook",
+                true,
+                false,
+                false,
+                Some(SsrfCategory::Ipv6EmbeddedV4),
+            ),
+        ];
+
+        assert!(cases.len() >= 40);
+        for &(url, allow_private, require_https, expected_allowed, expected_cat) in cases {
+            let guard = SsrfGuard::with_lookup(
+                SsrfConfig {
+                    allow_private_targets: allow_private,
+                    require_https,
+                    ..SsrfConfig::default()
+                },
+                Arc::clone(&lookup),
+            );
+            let res = guard.check_url(url).await;
+            assert_eq!(
+                (res.allowed, res.category),
+                (expected_allowed, expected_cat),
+                "url={url} allow_private={allow_private} require_https={require_https} res={res:?}"
+            );
+        }
     }
 }

@@ -570,6 +570,26 @@
   - `node scripts/verify_with_official_lib.mjs` (with `standardwebhooks` installed in `/tmp/sw-check`) -> exit 0 (5/5 bidirectional checks passed)
 - **Next task**: Task E3 (SSRF guard / DNS pinning) when requested.
 
+---
+
+## Task E3: SSRF Guard, IP Classifier, Registration Validation, & `POST /v1/ssrf/check`
+
+- **Status**: Complete
+- **Skills used**:
+  - `api-security-best-practices` — verified URL parsing via `url::Url` + `std::net::IpAddr` (no string prefix checks), `SSRF_REQUIRE_HTTPS` / `SSRF_ALLOWED_PORTS` / credentials enforcement, `ALLOW_PRIVATE_TARGETS` boundaries (permitting loopback/RFC1918/ULA and relaxing port allowlist while always blocking link-local `169.254.0.0/16`, `fe80::/10`, cloud metadata `169.254.169.254` / `fd00:ec2::254`, CGNAT, unspecified, multicast, reserved, and embedded-IPv4 IPv6 forms), and non-connecting DNS resolution of A/AAAA records.
+  - `rust-pro` & `rust-testing` — updated `SsrfGuard::check_url` to surface normalized `resolved` IP verdicts on IP-literal rejections and added the 61-case `url_ssrf_table_covers_40_plus_cases_across_all_ranges_and_encodings` table-driven test alongside `ip_classification_table_covers_all_ranges_and_policies` (58 cases).
+  - `verification-before-completion` — verified `POST /v1/endpoints` `422` details, `POST /v1/ssrf/check` spec responses without connecting, and all backend quality gates against live Postgres 16 & Redis 7.
+- **Dependencies added (`cargo add`)**: None (reused `url@2.5.9`, `std::net::IpAddr`, `tokio::net::lookup_host`).
+- **Files updated**:
+  - [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs)
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 52 unit tests + 34 integration tests = 86 passed, 0 failed
+- **Next task**: Task E4 (send-time DNS pinning, `blocked` delivery state, and circuit breaker / SSE) when requested.
+
+
 
 
 
