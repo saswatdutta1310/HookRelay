@@ -140,6 +140,14 @@ In the console (**Deliveries** table and **Delivery Timeline**), `blocked` deliv
 
 ---
 
+## Automated End-to-End Smoke Verification
+
+Run the automated Milestone 3 smoke suite against Postgres, Redis, and an ephemeral or running backend:
+
+```bash
+./scripts/smoke_m3.sh --spawn-backend
+```
+
 ## Clean Up
 
 ```bash

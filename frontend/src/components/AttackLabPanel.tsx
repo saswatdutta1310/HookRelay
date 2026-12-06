@@ -188,7 +188,7 @@ export function AttackLabPanel({ onEndpointCreated }: AttackLabPanelProps) {
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             placeholder={DEFAULT_ATTACK_URL}
-            className="min-w-64 flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-bg)] px-3 py-2 font-mono text-xs text-[var(--hr-text)]"
+            className="w-full min-w-0 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-bg)] px-3 py-2 font-mono text-xs text-[var(--hr-text)] sm:w-auto sm:min-w-64 sm:flex-1"
           />
           <button
             type="submit"

@@ -265,14 +265,20 @@ export function DeliveriesTableView({
             )}
           </div>
           <h2 className="mt-3 text-sm font-semibold text-[var(--hr-text)]">
-            {deadLettersMode ? 'No dead-lettered deliveries' : 'No deliveries found'}
+            {deadLettersMode
+              ? 'No dead-lettered deliveries'
+              : stateFilter === 'blocked'
+                ? 'No blocked deliveries'
+                : 'No deliveries found'}
           </h2>
           <p className="mt-1 max-w-sm text-xs text-[var(--hr-text-subtle)]">
-            {hasActiveFilters
+            {hasActiveFilters && stateFilter !== 'blocked'
               ? 'No deliveries match the selected filters.'
-              : deadLettersMode
-                ? 'Deliveries only enter dead letters after exhausting all retry attempts.'
-                : 'Send an event to active endpoints to queue asynchronous deliveries.'}
+              : stateFilter === 'blocked'
+                ? 'Deliveries blocked by the SSRF egress guard appear here as terminal (not retried).'
+                : deadLettersMode
+                  ? 'Deliveries only enter dead letters after exhausting all retry attempts.'
+                  : 'Send an event to active endpoints to queue asynchronous deliveries.'}
           </p>
           {hasActiveFilters && (
             <button

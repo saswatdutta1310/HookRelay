@@ -470,3 +470,18 @@
   - `backend`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test --offline` -> passed (91/91 tests: 54 unit + 37 integration)
   - Live `VITE_USE_MOCK=false` E2E + headless Firefox walkthrough -> passed (`Live` SSE, signing, rotation, circuit trip/hold/recovery, Attack Lab + 422, Lab receiver)
 - **Next task**: Backlog (UI polish, mobile layout, empty states) or Milestone 3 sign-off.
+
+
+### Task F7 Backlog Polish & `scripts/smoke_m3.sh` Verification
+- **Status**: Completed
+- **Skills used**: `kinetic-editorial-frontend` (Mode 2), `lint-and-validate`, `verification-before-completion`
+- **Summary**:
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md) and [docs/DEMO_M3.md](file:///home/dutta/hookrelay/docs/DEMO_M3.md) to document `./scripts/smoke_m3.sh --spawn-backend`.
+  - **Backlog polish** (`UI polish, mobile layout, empty states`):
+    - Switched root app shell in [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx) from `min-h-screen`/`lg:h-screen` to `min-h-dvh`/`lg:h-dvh` to avoid mobile viewport address-bar clipping.
+    - Made the Attack Lab URL input (`#attack-lab-url`) in [frontend/src/components/AttackLabPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/AttackLabPanel.tsx) full-width on narrow mobile screens (`w-full min-w-0 sm:w-auto sm:min-w-64 sm:flex-1`).
+    - Added explicit empty states in [frontend/src/components/LeftNavPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LeftNavPanel.tsx) (`"No endpoints registered yet."`) and [frontend/src/components/DeliveriesTableView.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.tsx) (`"No blocked deliveries"` with SSRF terminal explanation).
+- **Quality gates**:
+  - `./scripts/smoke_m3.sh --spawn-backend` -> passed (`[smoke_m3] PASS: All Milestone 3 smoke checks succeeded!`)
+  - `frontend`: `npm run lint` -> passed (0 errors, 0 warnings); `npm run typecheck` -> passed; `npm test -- --run` -> passed (10 test files, 40/40 tests); `npm run build` -> passed
+  - GitHub Actions CI (`20c8af4`) -> `completed` (`success`, run ID `47707975382`).

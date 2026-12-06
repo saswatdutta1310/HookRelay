@@ -783,7 +783,7 @@ export function App() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-screen lg:flex-row lg:overflow-hidden">
+    <div className="flex min-h-dvh flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-dvh lg:flex-row lg:overflow-hidden">
       <LeftNavPanel
         activeSection={section}
         onSelectSection={handleSelectSection}
