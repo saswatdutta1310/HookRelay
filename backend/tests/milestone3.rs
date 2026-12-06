@@ -486,6 +486,276 @@ async fn signing_and_secret_rotation_overlap_and_zero_overlap() {
 }
 
 #[tokio::test]
+async fn signing_overlap_natural_expiry_empty_body_404_and_retry_stability() {
+    let db = IsolatedDb::new().await;
+    let ssrf = Arc::new(SsrfGuard::new(SsrfConfig {
+        allow_private_targets: true,
+        ..SsrfConfig::default()
+    }));
+    let (base, state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf.clone(),
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .await;
+
+    let fail_first_once = Arc::new(AtomicBool::new(true));
+    let fail_flag = Arc::clone(&fail_first_once);
+    let captured: Arc<Mutex<Vec<CapturedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let mock_app = Router::new()
+        .route(
+            "/hook",
+            post(
+                move |AxumState(cap): AxumState<Arc<Mutex<Vec<CapturedWebhook>>>>,
+                      headers: HeaderMap,
+                      body: axum::body::Bytes| {
+                    let flag = Arc::clone(&fail_flag);
+                    async move {
+                        let mut hmap = HashMap::new();
+                        for (k, v) in &headers {
+                            if let Ok(s) = v.to_str() {
+                                hmap.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                            }
+                        }
+                        cap.lock().unwrap().push(CapturedWebhook {
+                            headers: hmap,
+                            raw_body: body.to_vec(),
+                        });
+                        if flag.swap(false, Ordering::SeqCst) {
+                            (StatusCode::SERVICE_UNAVAILABLE, "retry me")
+                        } else {
+                            (StatusCode::OK, "ok")
+                        }
+                    }
+                },
+            ),
+        )
+        .with_state(cap_clone);
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+
+    // Unknown endpoint returns 404 not_found.
+    let missing = client
+        .post(format!(
+            "{base}/v1/endpoints/{}/rotate-secret",
+            Uuid::new_v4()
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let create_ep: Value = client
+        .post(format!("{base}/v1/endpoints"))
+        .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ep_id = create_ep["id"].as_str().unwrap().to_string();
+    let secret_1 = create_ep["secret"].as_str().unwrap().to_string();
+
+    // Retry test: attempt 1 returns 503, attempt 2 (~1s later) returns 200.
+    // webhook-id stays stable; webhook-timestamp and webhook-signature refresh per attempt.
+    let ev_retry: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.retried", "data": { "attempt_test": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let retry_del_id = ev_retry["deliveries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{retry_del_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("retried delivery succeeded");
+
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 2);
+        let a1 = &caps[0];
+        let a2 = &caps[1];
+        assert_eq!(a1.headers["webhook-id"], a2.headers["webhook-id"]);
+        let ts1: i64 = a1.headers["webhook-timestamp"].parse().unwrap();
+        let ts2: i64 = a2.headers["webhook-timestamp"].parse().unwrap();
+        assert!(ts2 > ts1, "expected ts2 ({ts2}) > ts1 ({ts1})");
+        assert_ne!(
+            a1.headers["webhook-signature"],
+            a2.headers["webhook-signature"]
+        );
+        let now = Utc::now().timestamp();
+        verify_webhook_signature(
+            &secret_1,
+            &a2.headers["webhook-id"],
+            &a2.headers["webhook-timestamp"],
+            &a2.raw_body,
+            &a2.headers["webhook-signature"],
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("retried signature verifies");
+    }
+
+    // Empty body defaults overlap_secs to 86400s (secret_1 and secret_2 both active).
+    let rot_default = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/rotate-secret"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_default.status(), StatusCode::OK);
+    let secret_2 = rot_default.json::<Value>().await.unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Rotate with short 1s overlap -> secret_1 and secret_2 expire after 1s, leaving only secret_3.
+    let rot_short: Value = client
+        .post(format!("{base}/v1/endpoints/{ep_id}/rotate-secret"))
+        .json(&json!({ "overlap_secs": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_3 = rot_short["secret"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    let ev_after_expiry: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "order.after_expiry", "data": { "n": 99 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_exp_id = ev_after_expiry["deliveries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d: Value = client
+                .get(format!("{base}/v1/deliveries/{del_exp_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d["state"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("post-expiry delivery succeeded");
+
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 3);
+        let c = &caps[2];
+        let sig_hdr = &c.headers["webhook-signature"];
+        assert!(
+            !sig_hdr.contains(' '),
+            "expected expired secrets to be omitted: {sig_hdr}"
+        );
+        let now = Utc::now().timestamp();
+        verify_webhook_signature(
+            &secret_3,
+            &c.headers["webhook-id"],
+            &c.headers["webhook-timestamp"],
+            &c.raw_body,
+            sig_hdr,
+            now,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("secret_3 verifies after overlap expiry");
+        assert!(
+            verify_webhook_signature(
+                &secret_1,
+                &c.headers["webhook-id"],
+                &c.headers["webhook-timestamp"],
+                &c.raw_body,
+                sig_hdr,
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_webhook_signature(
+                &secret_2,
+                &c.headers["webhook-id"],
+                &c.headers["webhook-timestamp"],
+                &c.raw_body,
+                sig_hdr,
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .is_err()
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn ssrf_check_and_registration_block_every_attack_preset_without_connecting() {
     let db = IsolatedDb::new().await;
     let dns = SequenceDnsLookup::new(vec![

@@ -293,6 +293,31 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         }
     }
 
+    // Rotate secret and verify the new secret is also never returned by GET or logged.
+    let rotate_resp = client
+        .post(format!("{base}/v1/endpoints/{endpoint_id}/rotate-secret"))
+        .json(&json!({ "overlap_secs": 3600 }))
+        .send()
+        .await
+        .expect("rotate endpoint secret");
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
+    let rotated_json: Value = rotate_resp.json().await.expect("rotate json");
+    let rotated_secret = rotated_json["secret"].as_str().unwrap().to_string();
+    assert!(rotated_secret.starts_with("whsec_"));
+    assert_ne!(rotated_secret, secret);
+
+    let ep_after_rotate = client
+        .get(format!("{base}/v1/endpoints/{endpoint_id}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!ep_after_rotate.contains(&secret));
+    assert!(!ep_after_rotate.contains(&rotated_secret));
+    assert!(!ep_after_rotate.contains("whsec_"));
+
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
     mock_server.abort();
@@ -305,11 +330,15 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         "expected endpoint creation log to be captured, got: {logs}"
     );
     assert!(
+        logs.contains("rotated endpoint signing secret"),
+        "expected secret rotation log to be captured, got: {logs}"
+    );
+    assert!(
         logs.contains("queued async event deliveries"),
         "expected event dispatch log to be captured, got: {logs}"
     );
     assert!(
-        !logs.contains(&secret) && !logs.contains("whsec_"),
+        !logs.contains(&secret) && !logs.contains(&rotated_secret) && !logs.contains("whsec_"),
         "secret leaked into logs: {logs}"
     );
     assert!(

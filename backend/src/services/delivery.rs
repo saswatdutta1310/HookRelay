@@ -451,75 +451,86 @@ mod tests {
     use crate::build_http_client;
 
     type CapturedRequest = (HashMap<String, String>, Value);
+    type CapturedRawRequest = (HashMap<String, String>, Vec<u8>);
 
     #[derive(Clone, Default)]
     struct MockState {
         captured: Arc<Mutex<Option<CapturedRequest>>>,
+        captured_all_raw: Arc<Mutex<Vec<CapturedRawRequest>>>,
         redirect_target_hits: Arc<AtomicUsize>,
     }
 
     async fn spawn_mock_receiver() -> (String, MockState, tokio::task::JoinHandle<()>) {
         let state = MockState::default();
-        let app = Router::new()
-            .route(
-                "/ok",
-                post(
-                    |State(st): State<MockState>, headers: HeaderMap, body: String| async move {
-                        let header_map: HashMap<String, String> = headers
-                            .iter()
-                            .filter_map(|(k, v)| {
-                                v.to_str()
-                                    .ok()
-                                    .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
-                            })
-                            .collect();
-                        let parsed: Value = serde_json::from_str(&body).expect("valid json");
-                        *st.captured.lock().await = Some((header_map, parsed));
-                        (StatusCode::OK, "received")
-                    },
-                ),
-            )
-            .route(
-                "/err500",
-                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream boom") }),
-            )
-            .route(
-                "/err404",
-                post(|| async { (StatusCode::NOT_FOUND, "missing hook") }),
-            )
-            .route(
-                "/slow",
-                post(|| async {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    (StatusCode::OK, "too late")
-                }),
-            )
-            .route(
-                "/redirect",
-                post(|| async {
-                    (
-                        StatusCode::FOUND,
-                        [("location", "/redirect-target")],
-                        "redirecting",
-                    )
-                }),
-            )
-            .route(
-                "/redirect-target",
-                post(|State(st): State<MockState>| async move {
-                    st.redirect_target_hits.fetch_add(1, Ordering::SeqCst);
-                    (StatusCode::OK, "followed")
-                })
-                .get(|State(st): State<MockState>| async move {
-                    st.redirect_target_hits.fetch_add(1, Ordering::SeqCst);
-                    (StatusCode::OK, "followed")
-                }),
-            )
-            .route(
-                "/large",
-                post(|| async { (StatusCode::OK, "A".repeat(8192)) }),
-            )
-            .with_state(state.clone());
+        let app =
+            Router::new()
+                .route(
+                    "/ok",
+                    post(
+                        |State(st): State<MockState>,
+                         headers: HeaderMap,
+                         body: axum::body::Bytes| async move {
+                            let header_map: HashMap<String, String> = headers
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    v.to_str()
+                                        .ok()
+                                        .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+                                })
+                                .collect();
+                            let raw_bytes = body.to_vec();
+                            let parsed: Value =
+                                serde_json::from_slice(&raw_bytes).expect("valid json");
+                            *st.captured.lock().await = Some((header_map.clone(), parsed));
+                            st.captured_all_raw
+                                .lock()
+                                .await
+                                .push((header_map, raw_bytes));
+                            (StatusCode::OK, "received")
+                        },
+                    ),
+                )
+                .route(
+                    "/err500",
+                    post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream boom") }),
+                )
+                .route(
+                    "/err404",
+                    post(|| async { (StatusCode::NOT_FOUND, "missing hook") }),
+                )
+                .route(
+                    "/slow",
+                    post(|| async {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        (StatusCode::OK, "too late")
+                    }),
+                )
+                .route(
+                    "/redirect",
+                    post(|| async {
+                        (
+                            StatusCode::FOUND,
+                            [("location", "/redirect-target")],
+                            "redirecting",
+                        )
+                    }),
+                )
+                .route(
+                    "/redirect-target",
+                    post(|State(st): State<MockState>| async move {
+                        st.redirect_target_hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "followed")
+                    })
+                    .get(|State(st): State<MockState>| async move {
+                        st.redirect_target_hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "followed")
+                    }),
+                )
+                .route(
+                    "/large",
+                    post(|| async { (StatusCode::OK, "A".repeat(8192)) }),
+                )
+                .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -607,6 +618,105 @@ mod tests {
         assert_eq!(body["data"], data);
         let body_ts = body["timestamp"].as_str().expect("timestamp");
         DateTime::parse_from_rfc3339(body_ts).expect("valid RFC3339");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_signs_exact_bytes_with_active_secrets_and_fresh_attempt_timestamps() {
+        use crate::services::signing::{
+            DEFAULT_SIGNATURE_TOLERANCE_SECS, SigningError, verify_webhook_signature,
+        };
+
+        let (base, state, server) = spawn_mock_receiver().await;
+        let client = build_http_client().expect("client");
+        let event_id = Uuid::new_v4();
+        let delivery_id = Uuid::new_v4();
+        let event_created_at = Utc::now();
+        let data = json!({"order_id": "123", "amount": 42});
+        let url = format!("{base}/ok");
+        let secret_new = "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_string();
+        let secret_old = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".to_string();
+        let secrets = [secret_new.clone(), secret_old.clone()];
+
+        let target_1 = DeliveryTarget {
+            url: &url,
+            timeout_ms: 5_000,
+            event_id,
+            event_type: "order.created",
+            event_created_at,
+            data: &data,
+            delivery_id,
+            attempt_no: 1,
+            signing_secrets: &secrets,
+        };
+        let o1 = deliver_to_endpoint(&client, &target_1).await;
+        assert!(o1.is_success());
+
+        // Wait across a 1-second boundary so the second attempt gets a strictly newer webhook-timestamp.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+        let target_2 = DeliveryTarget {
+            attempt_no: 2,
+            ..target_1
+        };
+        let o2 = deliver_to_endpoint(&client, &target_2).await;
+        assert!(o2.is_success());
+
+        let captured = state.captured_all_raw.lock().await.clone();
+        assert_eq!(captured.len(), 2);
+
+        let (hdr1, raw1) = &captured[0];
+        let (hdr2, raw2) = &captured[1];
+
+        // Stable webhook-id across attempts; fresh timestamp & signature per attempt.
+        assert_eq!(hdr1["webhook-id"], format!("evt_{event_id}"));
+        assert_eq!(hdr1["webhook-id"], hdr2["webhook-id"]);
+        let ts1: i64 = hdr1["webhook-timestamp"].parse().unwrap();
+        let ts2: i64 = hdr2["webhook-timestamp"].parse().unwrap();
+        assert!(ts2 > ts1, "expected ts2 ({ts2}) > ts1 ({ts1})");
+        assert_ne!(hdr1["webhook-signature"], hdr2["webhook-signature"]);
+        assert_eq!(raw1, raw2);
+
+        let now = Utc::now().timestamp();
+        for (hdr, raw) in [(hdr1, raw1), (hdr2, raw2)] {
+            verify_webhook_signature(
+                &secret_new,
+                &hdr["webhook-id"],
+                &hdr["webhook-timestamp"],
+                raw,
+                &hdr["webhook-signature"],
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .expect("new secret verifies exact wire bytes");
+            verify_webhook_signature(
+                &secret_old,
+                &hdr["webhook-id"],
+                &hdr["webhook-timestamp"],
+                raw,
+                &hdr["webhook-signature"],
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            )
+            .expect("old secret verifies exact wire bytes");
+        }
+
+        // Tampering with a single byte of the wire body must fail verification.
+        let mut tampered = raw1.clone();
+        tampered.push(b' ');
+        assert_eq!(
+            verify_webhook_signature(
+                &secret_new,
+                &hdr1["webhook-id"],
+                &hdr1["webhook-timestamp"],
+                &tampered,
+                &hdr1["webhook-signature"],
+                now,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            ),
+            Err(SigningError::SignatureMismatch)
+        );
 
         server.abort();
     }
