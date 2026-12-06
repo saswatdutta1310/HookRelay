@@ -119,6 +119,10 @@ impl SequenceDnsLookup {
             calls: Mutex::new(HashMap::new()),
         })
     }
+
+    fn call_count(&self, host: &str) -> usize {
+        *self.calls.lock().unwrap().get(host).unwrap_or(&0)
+    }
 }
 
 impl DnsLookup for SequenceDnsLookup {
@@ -996,7 +1000,7 @@ async fn ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked
             .contains("127.0.0.1")
     );
 
-    // Blocked deliveries are NOT replayable -> 409 invalid_state.
+    // Blocked deliveries are NOT replayable -> 409 invalid_state (single) & 0 replayed (bulk).
     let replay_resp = client
         .post(format!("{base}/v1/deliveries/{delivery_id}/replay"))
         .send()
@@ -1005,6 +1009,53 @@ async fn ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked
     assert_eq!(replay_resp.status(), StatusCode::CONFLICT);
     let replay_err: Value = replay_resp.json().await.unwrap();
     assert_eq!(replay_err["error"]["code"], "invalid_state");
+
+    let bulk_replay: Value = client
+        .post(format!("{base}/v1/deliveries/replay"))
+        .json(&json!({ "endpoint_id": ep_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bulk_replay["replayed"], 0);
+
+    // Wait past the 1s retry schedule and confirm blocked delivery is NOT retried.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let del_after_wait: Value = client
+        .get(format!("{base}/v1/deliveries/{delivery_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_after_wait["state"], "blocked");
+    assert_eq!(del_after_wait["attempt_count"], 1);
+
+    // Blocked deliveries appear correctly in GET /v1/deliveries?state=blocked, GET /v1/events, and GET /v1/stats.
+    let del_list: Value = client
+        .get(format!("{base}/v1/deliveries?state=blocked"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(del_list["data"][0]["id"], delivery_id);
+    assert_eq!(del_list["data"][0]["state"], "blocked");
+
+    let ev_list: Value = client
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ev_list["data"][0]["delivery_counts"]["blocked"], 1);
 
     // Blocked attempts do NOT count toward circuit breaker.
     let ep_after: Value = client
@@ -1032,6 +1083,160 @@ async fn ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked
 
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
+    server.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn allow_private_targets_routes_through_pinned_resolver_and_still_blocks_metadata_and_link_local()
+ {
+    let db = IsolatedDb::new().await;
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&mock_hits);
+    let mock_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "ok")
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let dns = SequenceDnsLookup::new(vec![
+        (
+            "dev-local.example.test",
+            vec![vec!["127.0.0.1".parse().unwrap()]],
+        ),
+        (
+            "meta-rebind.example.test",
+            vec![
+                vec!["10.0.0.1".parse().unwrap()],
+                vec!["169.254.169.254".parse().unwrap()],
+            ],
+        ),
+        (
+            "linklocal-rebind.example.test",
+            vec![
+                vec!["127.0.0.1".parse().unwrap()],
+                vec!["fe80::1".parse().unwrap()],
+            ],
+        ),
+    ]);
+    let ssrf = Arc::new(SsrfGuard::with_lookup(
+        SsrfConfig {
+            allow_private_targets: true,
+            ..SsrfConfig::default()
+        },
+        Arc::clone(&dns) as Arc<dyn DnsLookup>,
+    ));
+    let (base, state, server) = start_api_with(
+        db.pool.clone(),
+        ssrf.clone(),
+        CircuitBreakerConfig::default(),
+        SseHub::default(),
+    )
+    .await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_cfg = WorkerConfig::new(
+        4,
+        Duration::from_millis(30),
+        60,
+        RetryPolicy::new(vec![1], 60),
+    )
+    .with_ssrf(ssrf)
+    .with_sse(state.sse.clone());
+    let worker = tokio::spawn(run_worker(
+        db.pool.clone(),
+        state.http.clone(),
+        state.redis.clone(),
+        worker_cfg,
+        shutdown_rx,
+    ));
+
+    let client = Client::new();
+    for url in [
+        format!("http://dev-local.example.test:{mock_port}/hook"),
+        "http://meta-rebind.example.test:8080/hook".to_string(),
+        "http://linklocal-rebind.example.test:8080/hook".to_string(),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/endpoints"))
+            .json(&json!({ "url": url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let ev_body: Value = client
+        .post(format!("{base}/v1/events"))
+        .json(&json!({ "type": "dev.pinned", "data": { "ok": true } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deliveries = ev_body["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 3);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stats: Value = client
+                .get(format!("{base}/v1/stats"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if stats["deliveries"]["succeeded"] == 1 && stats["deliveries"]["blocked"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("1 succeeded via pinned local DNS, 2 blocked for metadata/link-local");
+
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        dns.call_count("dev-local.example.test") >= 2,
+        "expected pinned resolver to run at registration and send time"
+    );
+
+    let blocked_list: Value = client
+        .get(format!("{base}/v1/deliveries?state=blocked"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_list["data"].as_array().unwrap().len(), 2);
+
+    let ev_list: Value = client
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ev_list["data"][0]["delivery_counts"]["succeeded"], 1);
+    assert_eq!(ev_list["data"][0]["delivery_counts"]["blocked"], 2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    mock_server.abort();
     server.abort();
     db.cleanup().await;
 }

@@ -909,4 +909,63 @@ mod tests {
         assert_eq!(ErrorClass::Blocked.as_str(), "blocked");
         assert_eq!(ErrorClass::Other.as_str(), "other");
     }
+
+    #[tokio::test]
+    async fn deliver_with_ssrf_blocks_ip_literals_even_with_allow_private_targets_for_metadata() {
+        use crate::build_http_client_with_ssrf;
+
+        let strict_guard = Arc::new(SsrfGuard::new(SsrfConfig::default()));
+        let strict_client = build_http_client_with_ssrf(Arc::clone(&strict_guard)).expect("client");
+        let data = json!({});
+
+        for blocked_url in [
+            "http://127.0.0.1/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+        ] {
+            let target = make_target(
+                blocked_url,
+                2_000,
+                Uuid::new_v4(),
+                Utc::now(),
+                &data,
+                Uuid::new_v4(),
+            );
+            let outcome =
+                deliver_to_endpoint_with_ssrf(&strict_client, &strict_guard, &target).await;
+            assert_eq!(outcome.error_class, ErrorClass::Blocked, "{blocked_url}");
+            assert!(outcome.error_detail.is_some(), "{blocked_url}");
+            assert_eq!(outcome.http_status, None);
+        }
+
+        let dev_guard = Arc::new(SsrfGuard::new(SsrfConfig {
+            allow_private_targets: true,
+            ..SsrfConfig::default()
+        }));
+        let dev_client = build_http_client_with_ssrf(Arc::clone(&dev_guard)).expect("client");
+
+        for still_blocked_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://169.254.10.20/hook",
+            "http://[fe80::1]/hook",
+            "http://[fd00:ec2::254]/latest",
+        ] {
+            let target = make_target(
+                still_blocked_url,
+                2_000,
+                Uuid::new_v4(),
+                Utc::now(),
+                &data,
+                Uuid::new_v4(),
+            );
+            let outcome = deliver_to_endpoint_with_ssrf(&dev_client, &dev_guard, &target).await;
+            assert_eq!(
+                outcome.error_class,
+                ErrorClass::Blocked,
+                "{still_blocked_url}"
+            );
+            assert!(outcome.error_detail.is_some(), "{still_blocked_url}");
+        }
+    }
 }
