@@ -13,7 +13,7 @@ import {
 import { formatIso } from '../utils/format';
 import type { InspectorTarget } from './CenterStreamPanel';
 import { DeliveryTimelineWaterfall } from './DeliveryTimelineWaterfall';
-import { EndpointDetailSection } from './EndpointDetailSection';
+import { CircuitStateBadge, EndpointDetailSection } from './EndpointDetailSection';
 import { OneTimeSecretCard } from './OneTimeSecretCard';
 import { RegisterEndpointForm } from './RegisterEndpointForm';
 import { SendEventForm } from './SendEventForm';
@@ -147,9 +147,9 @@ export function RightInspectorPanel({
   useEffect(() => {
     if (!target) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onCloseDrawer();
-      }
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      onCloseDrawer();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -550,7 +550,23 @@ export function RightInspectorPanel({
                 )}
 
                 <div>
-                  <EndpointStatusBadge status={target.item.status} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <EndpointStatusBadge status={target.item.status} />
+                    <CircuitStateBadge
+                      state={target.item.circuit.state}
+                      openUntil={target.item.circuit.open_until}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs text-[var(--hr-text-subtle)]">
+                    {target.item.status === 'active' &&
+                      'Active — circuit closed; delivering events normally.'}
+                    {target.item.status === 'degraded' &&
+                      'Degraded — circuit half-open; testing recovery with a single probe.'}
+                    {target.item.status === 'paused' &&
+                      'Paused — circuit open; deliveries held without consuming attempts.'}
+                    {target.item.status === 'disabled' &&
+                      'Disabled — endpoint is administratively disabled.'}
+                  </p>
                   <p className="mt-2 break-all font-mono text-xs font-medium text-[var(--hr-text)]">
                     {target.item.url}
                   </p>

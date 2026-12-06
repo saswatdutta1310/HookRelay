@@ -324,3 +324,31 @@
   - `npm --prefix frontend test` -> passed (6 test files, 23/23 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F2 (ready when sent).
+
+
+## Task F2: Endpoint Detail View, Live Circuit Countdown, Accessible Rotate-Secret Dialog, and Standard Webhooks Snippets
+- **Status**: Completed
+- **Skills used**: `kinetic-editorial-frontend` (Mode 2), `fixing-accessibility`, `react-patterns`, `vitest-skill`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/components/EndpointDetailSection.tsx](file:///home/dutta/hookrelay/frontend/src/components/EndpointDetailSection.tsx):
+    - Upgraded `CircuitStateBadge` to display a live 1-second `tabular-nums` countdown (`open · in 48s` / `open · due now`) whenever `openUntil` is set, ticking internally when no external `nowMs` is passed.
+    - Verified and updated `standardwebhooks` verification snippets for **Node.js** (`npm install standardwebhooks`, `new Webhook(process.env.WEBHOOK_SECRET)` + `wh.verify`), **Python** (`pip install standardwebhooks`, `from standardwebhooks.webhooks import Webhook` + `wh.verify`), and **Go** (`go get github.com/standard-webhooks/standard-webhooks/libraries/go`, `standardwebhooks.NewWebhook(os.Getenv("WEBHOOK_SECRET"))` + `wh.Verify(payload, r.Header)`) against current `standard-webhooks` library READMEs.
+    - Added full WAI-ARIA `tablist` / `tab` / `tabpanel` keyboard navigation (`ArrowLeft`, `ArrowRight`, `Home`, `End`, roving `tabIndex`), keyboard-scrollable `<pre tabIndex={0}>`, and clipboard copy feedback with `aria-live="polite"`.
+    - Kept `Reset Circuit` button wired to `POST /v1/endpoints/{id}/circuit/reset` with `aria-busy` and descriptive disabled tooltip.
+  - Created [frontend/src/components/RotateSecretDialog.tsx](file:///home/dutta/hookrelay/frontend/src/components/RotateSecretDialog.tsx):
+    - Accessible modal dialog (`role="dialog"`, `aria-modal="true"`, `aria-labelledby`, `aria-describedby`) with focus trap (`Tab` / `Shift+Tab`), initial focus on the overlap seconds input, focus restoration on close, and capture-phase `Escape` handling (`stopPropagation`) so closing the dialog leaves `RightInspectorPanel` open.
+    - Overlap seconds input (`0..604800`, default `86400`) with quick preset toggles (`0s`, `1h`, `24h`, `7d`) and inline `role="alert"` validation.
+    - Transitions in-place to the one-time `whsec_...` reveal step with select-on-focus input, `Copy` button + `aria-live="polite"` confirmation, and memory wipe on close.
+  - Updated [frontend/src/components/StatusBadge.tsx](file:///home/dutta/hookrelay/frontend/src/components/StatusBadge.tsx), [frontend/src/components/RightInspectorPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/RightInspectorPanel.tsx), [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx), and [frontend/src/components/LeftNavPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LeftNavPanel.tsx):
+    - Distinct visual styling for `paused` (`orange`) alongside `active` (`emerald`), `degraded` (`amber`), and `disabled` (`rose`).
+    - Propagated `openUntil` to `CircuitStateBadge` in Endpoint list, sidebar, and Endpoint detail header, added plain-language status descriptions for `active`/`degraded`/`paused`/`disabled`, and guarded `RightInspectorPanel`'s `Escape` handler when a modal dialog is open.
+  - Added [frontend/src/components/EndpointDetailSection.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/EndpointDetailSection.test.tsx) (5 Vitest tests covering 1s live circuit countdown, `active`/`degraded`/`paused` display, mock circuit reset, keyboard-accessible rotate-secret dialog + overlap validation + one-time secret copy + `Escape` drawer preservation, and keyboard tab switching + copy for Node/Python/Go snippets).
+- **Assumptions**:
+  - Conditional mounting in `RotateSecretDialog` ensures ephemeral secret state is initialized cleanly on open and cleared from memory immediately on close without calling `setState` inside `useEffect`.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (7 test files, 28/28 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F3 (ready when sent).
