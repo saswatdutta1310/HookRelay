@@ -113,10 +113,12 @@ Open `http://localhost:5173`, register an endpoint such as `http://127.0.0.1:900
 
 ## Milestone 3 Endpoints & Console Capabilities
 
-- **Signing & Secret Rotation**: `POST /v1/endpoints/{id}/rotate-secret` (`{"overlap_secs": 86400}`) generates a new `whsec_` secret, sets `expires_at` on prior secrets, and signs every attempt with all non-expired secrets. Cross-check against the Standard Webhooks test vector:
+- **Signing & Secret Rotation**: `POST /v1/endpoints/{id}/rotate-secret` (`{"overlap_secs": 86400}`) generates a new `whsec_` secret, sets `expires_at` on prior secrets, and signs every attempt with all non-expired secrets. Cross-check HookRelay's Rust signing and verification bidirectionally against the official `standardwebhooks` library:
   ```bash
-  node scripts/verify_standard_webhooks.mjs
+  npm --prefix /tmp/sw-check install --no-save standardwebhooks
+  node scripts/verify_with_official_lib.mjs
   ```
+  (Offline spec-vector fallback without installing `standardwebhooks`: `node scripts/verify_standard_webhooks.mjs`.)
 - **SSRF Guard & Attack Lab**: `POST /v1/ssrf/check` (`{"url": "..."}`) performs DNS resolution without connecting and returns per-IP verdicts and categories. Blocked attempts settle in terminal `blocked` state (non-replayable `409 invalid_state`).
 - **Circuit Breaker**: Durable per-endpoint circuit state (`closed` / `open` / `half_open`, `POST /v1/endpoints/{id}/circuit/reset`). Held deliveries stay queued without consuming `attempt_count` until a single half-open probe succeeds.
 - **Live SSE Stream & Verify Playground**: `GET /v1/stream` (`?endpoint_id=...`) streams `delivery.updated`, `attempt.created`, `endpoint.circuit`, `event.created`, and `resync` events; the UI includes a client-side Web Crypto signature Verify Playground, copy-verify snippets (Node, Python, Go), Attack Lab presets, and live `EventSource` updates with polling fallback.

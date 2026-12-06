@@ -65,6 +65,19 @@ pub fn decode_webhook_secret(secret: &str) -> Result<Vec<u8>, SigningError> {
     Ok(bytes)
 }
 
+/// Construct the Standard Webhooks signed content bytes:
+/// `"{webhook_id}.{webhook_timestamp}.{raw_body}"`.
+pub fn build_signed_content(webhook_id: &str, webhook_timestamp: i64, raw_body: &[u8]) -> Vec<u8> {
+    let ts = webhook_timestamp.to_string();
+    let mut content = Vec::with_capacity(webhook_id.len() + 1 + ts.len() + 1 + raw_body.len());
+    content.extend_from_slice(webhook_id.as_bytes());
+    content.push(b'.');
+    content.extend_from_slice(ts.as_bytes());
+    content.push(b'.');
+    content.extend_from_slice(raw_body);
+    content
+}
+
 /// Compute a single `v1,<base64>` Standard Webhooks signature over
 /// `"{webhook_id}.{webhook_timestamp}.{raw_body}"`.
 pub fn sign_single_v1(
@@ -117,9 +130,12 @@ pub fn verify_webhook_signature(
         .trim()
         .parse()
         .map_err(|_| SigningError::InvalidTimestamp)?;
-    let delta = now_unix.saturating_sub(ts);
-    if delta.abs() > tolerance_secs {
-        return Err(SigningError::TimestampOutsideTolerance { delta_secs: delta });
+    let abs_delta = now_unix.abs_diff(ts);
+    let max_tolerance = u64::try_from(tolerance_secs).ok();
+    if max_tolerance.is_none_or(|tol| abs_delta > tol) {
+        return Err(SigningError::TimestampOutsideTolerance {
+            delta_secs: now_unix.saturating_sub(ts),
+        });
     }
 
     let trimmed_header = signature_header.trim();
@@ -168,12 +184,9 @@ fn compute_hmac_sha256(
     webhook_timestamp: i64,
     raw_body: &[u8],
 ) -> [u8; 32] {
+    let content = build_signed_content(webhook_id, webhook_timestamp, raw_body);
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(webhook_id.as_bytes());
-    mac.update(b".");
-    mac.update(webhook_timestamp.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(raw_body);
+    mac.update(&content);
     mac.finalize().into_bytes().into()
 }
 
@@ -187,6 +200,15 @@ mod tests {
     const SPEC_TIMESTAMP: i64 = 1_614_265_330;
     const SPEC_BODY: &[u8] = br#"{"test": 2432232314}"#;
     const SPEC_EXPECTED_SIG: &str = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
+
+    #[test]
+    fn build_signed_content_matches_spec_format() {
+        let content = build_signed_content(SPEC_MSG_ID, SPEC_TIMESTAMP, SPEC_BODY);
+        assert_eq!(
+            content,
+            b"msg_p5jXN8AQM9LWM0D4loKWxJek.1614265330.{\"test\": 2432232314}"
+        );
+    }
 
     #[test]
     fn matches_standard_webhooks_spec_test_vector() {
@@ -204,6 +226,25 @@ mod tests {
             DEFAULT_SIGNATURE_TOLERANCE_SECS,
         )
         .expect("verify spec vector");
+
+        // Second spec-constructed vector: 32-byte key (0x00..0x1f), Unicode UTF-8 JSON body.
+        let secret_32b = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert_eq!(decode_webhook_secret(secret_32b).unwrap().len(), 32);
+        let msg_id_2 = "evt_01234567-89ab-cdef-0123-456789abcdef";
+        let ts_2 = 1_700_000_000;
+        let body_2 = r#"{"type":"order.created","data":{"currency":"€"}}"#.as_bytes();
+        let sig_2 = sign_single_v1(secret_32b, msg_id_2, ts_2, body_2).expect("sign 32B vector");
+        assert!(sig_2.starts_with("v1,"));
+        verify_webhook_signature(
+            secret_32b,
+            msg_id_2,
+            &ts_2.to_string(),
+            body_2,
+            &sig_2,
+            ts_2,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("verify 32B vector");
     }
 
     #[test]
@@ -239,6 +280,72 @@ mod tests {
             DEFAULT_SIGNATURE_TOLERANCE_SECS,
         )
         .expect("new secret verifies");
+
+        // Unknown future signature versions (e.g., v2a,...) are ignored alongside v1.
+        let with_v2 = format!("v2a,dW5rbm93bg== {header}");
+        verify_webhook_signature(
+            old_secret,
+            SPEC_MSG_ID,
+            &SPEC_TIMESTAMP.to_string(),
+            SPEC_BODY,
+            &with_v2,
+            SPEC_TIMESTAMP,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("v1 matches even when unknown version precedes it");
+    }
+
+    #[test]
+    fn timestamp_tolerance_enforces_300s_inclusive_boundaries_without_overflow() {
+        let sig = sign_single_v1(SPEC_SECRET, SPEC_MSG_ID, SPEC_TIMESTAMP, SPEC_BODY).unwrap();
+
+        // Exact +300s and -300s boundaries succeed.
+        verify_webhook_signature(
+            SPEC_SECRET,
+            SPEC_MSG_ID,
+            &SPEC_TIMESTAMP.to_string(),
+            SPEC_BODY,
+            &sig,
+            SPEC_TIMESTAMP + 300,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("+300s boundary allowed");
+        verify_webhook_signature(
+            SPEC_SECRET,
+            SPEC_MSG_ID,
+            &SPEC_TIMESTAMP.to_string(),
+            SPEC_BODY,
+            &sig,
+            SPEC_TIMESTAMP - 300,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        )
+        .expect("-300s boundary allowed");
+
+        // Extreme timestamp does not overflow/panic.
+        assert!(matches!(
+            verify_webhook_signature(
+                SPEC_SECRET,
+                SPEC_MSG_ID,
+                &i64::MAX.to_string(),
+                SPEC_BODY,
+                &sig,
+                -10,
+                DEFAULT_SIGNATURE_TOLERANCE_SECS,
+            ),
+            Err(SigningError::TimestampOutsideTolerance { .. })
+        ));
+        assert!(matches!(
+            verify_webhook_signature(
+                SPEC_SECRET,
+                SPEC_MSG_ID,
+                &SPEC_TIMESTAMP.to_string(),
+                SPEC_BODY,
+                &sig,
+                SPEC_TIMESTAMP,
+                -1,
+            ),
+            Err(SigningError::TimestampOutsideTolerance { .. })
+        ));
     }
 
     #[test]

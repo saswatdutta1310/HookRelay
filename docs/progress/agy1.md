@@ -545,5 +545,31 @@
   - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 48 unit tests + 33 integration tests = 81 passed, 0 failed.
 - **Next task**: Task E2 (Signing / Rotation / Verification helper) when requested.
 
+---
+
+## Task E2: Standard Webhooks Signing, Secret Rotation, Delivery Wiring, & Official Library Cross-Check
+
+- **Status**: Complete
+- **Skills used**:
+  - `rust-pro` & `rust-testing` — added `build_signed_content`, overflow-safe 300s timestamp tolerance (`abs_diff` + `u64::try_from`), and boundary/vector unit tests in `backend/src/services/signing.rs` and `backend/src/services/delivery.rs`.
+  - `api-security-best-practices` — verified `whsec_` base64 key decoding, constant-time signature comparison (`subtle::ConstantTimeEq`), exact serialized body byte signing with fresh timestamp/signature per attempt and stable `webhook-id`, and zero secret/payload logging across creation and rotation.
+  - `verification-before-completion` — ran `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, full `cargo test` against live Postgres 16 & Redis 7, and bidirectional `node scripts/verify_with_official_lib.mjs` against the official `standardwebhooks` npm package.
+- **Dependencies added (`cargo add`)**: None (reused `hmac@0.13.0`, `subtle@2.6.1`, `base64@0.23.1`, `sha2@0.11.3`).
+- **Files added / updated**:
+  - [backend/src/services/signing.rs](file:///home/dutta/hookrelay/backend/src/services/signing.rs)
+  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+  - [backend/tests/secret_redaction.rs](file:///home/dutta/hookrelay/backend/tests/secret_redaction.rs)
+  - [backend/examples/signing_crosscheck.rs](file:///home/dutta/hookrelay/backend/examples/signing_crosscheck.rs)
+  - [scripts/verify_with_official_lib.mjs](file:///home/dutta/hookrelay/scripts/verify_with_official_lib.mjs)
+  - [README.md](file:///home/dutta/hookrelay/README.md) (per user request for a README note on running the cross-check script)
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 51 unit tests + 34 integration tests = 85 passed, 0 failed
+  - `node scripts/verify_with_official_lib.mjs` (with `standardwebhooks` installed in `/tmp/sw-check`) -> exit 0 (5/5 bidirectional checks passed)
+- **Next task**: Task E3 (SSRF guard / DNS pinning) when requested.
+
+
 
 
