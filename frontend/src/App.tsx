@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { apiClient, USE_MOCK } from './api/client';
+import { INITIAL_STREAM_STATE, streamReducer } from './api/streamReducer';
 import {
   ApiHttpError,
   type CreateEndpointResponse,
@@ -25,6 +26,7 @@ import { ToastRegion, type ToastItem, type ToastVariant } from './components/Toa
 
 const PAGE_LIMIT = 20;
 const IN_FLIGHT_POLL_INTERVAL_MS = 2000;
+const IDLE_FALLBACK_POLL_INTERVAL_MS = 5000;
 const TOAST_TTL_MS = 5000;
 const MAX_BULK_REPLAY_LIMIT = 1000;
 
@@ -61,14 +63,22 @@ export function App() {
   const [redisStatus, setRedisStatus] = useState<'up' | 'down' | null>(null);
   const [stats, setStats] = useState<StatsResponse | null>(null);
 
-  const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
   const [endpointsCursor, setEndpointsCursor] = useState<string | null>(null);
-
-  const [events, setEvents] = useState<EventListItem[]>([]);
   const [eventsCursor, setEventsCursor] = useState<string | null>(null);
-
-  const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [deliveriesCursor, setDeliveriesCursor] = useState<string | null>(null);
+
+  const [streamState, dispatchStream] = useReducer(streamReducer, INITIAL_STREAM_STATE);
+  const {
+    endpoints,
+    events,
+    deliveries,
+    selectedTarget,
+    liveAttemptTick,
+    lastUpdatedAt,
+    sseStatus,
+    resyncSeq,
+    lastCircuitToast,
+  } = streamState;
 
   const [deliveryStateFilter, setDeliveryStateFilter] = useState<DeliveryState | 'all'>('all');
   const [selectedEndpointFilter, setSelectedEndpointFilter] = useState<string | null>(null);
@@ -89,25 +99,34 @@ export function App() {
   } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
-  const [sseStatus, setSseStatus] = useState<'connected' | 'reconnecting' | 'closed'>('closed');
-  const [liveAttemptTick, setLiveAttemptTick] = useState<number>(0);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selectedTarget, setSelectedTarget] = useState<InspectorTarget>(null);
   const [oneTimeSecret, setOneTimeSecret] = useState<EphemeralSecret | null>(null);
+  const [blockedErrorDetails, setBlockedErrorDetails] = useState<Record<string, string>>({});
 
   const refreshInFlightRef = useRef<boolean>(false);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
-  const endpointsRef = useRef<Endpoint[]>([]);
-  const selectedTargetRef = useRef<InspectorTarget>(null);
+  const lastCircuitToastSeqRef = useRef<number>(0);
+  const lastResyncSeqRef = useRef<number>(0);
+  const blockedDetailsRequestedRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
-    endpointsRef.current = endpoints;
-  }, [endpoints]);
-
-  useEffect(() => {
-    selectedTargetRef.current = selectedTarget;
-  }, [selectedTarget]);
+  const setEndpoints = useCallback((updater: (prev: Endpoint[]) => Endpoint[]) => {
+    dispatchStream({ type: 'console/setEndpoints', updater });
+  }, []);
+  const setEvents = useCallback((updater: (prev: EventListItem[]) => EventListItem[]) => {
+    dispatchStream({ type: 'console/setEvents', updater });
+  }, []);
+  const setDeliveries = useCallback((updater: (prev: Delivery[]) => Delivery[]) => {
+    dispatchStream({ type: 'console/setDeliveries', updater });
+  }, []);
+  const setSelectedTarget = useCallback(
+    (next: InspectorTarget | ((prev: InspectorTarget) => InspectorTarget)) => {
+      dispatchStream({
+        type: 'console/setSelectedTarget',
+        updater: typeof next === 'function' ? next : () => next,
+      });
+    },
+    [],
+  );
 
   const dismissToast = useCallback((id: string) => {
     const timerId = toastTimersRef.current.get(id);
@@ -164,24 +183,24 @@ export function App() {
   const selectTarget = useCallback((next: InspectorTarget) => {
     setOneTimeSecret(null);
     setSelectedTarget(next);
-  }, []);
+  }, [setSelectedTarget]);
 
   const handleCloseDrawer = useCallback(() => {
     setOneTimeSecret(null);
     setSelectedTarget(null);
-  }, []);
+  }, [setSelectedTarget]);
 
   const handleOpenRegisterEndpoint = useCallback(() => {
     setSection('endpoints');
     setOneTimeSecret(null);
     setSelectedTarget({ kind: 'register-endpoint' });
-  }, []);
+  }, [setSelectedTarget]);
 
   const handleOpenSendEvent = useCallback(() => {
     setSection('events');
     setOneTimeSecret(null);
     setSelectedTarget({ kind: 'send-event' });
-  }, []);
+  }, [setSelectedTarget]);
 
   const handleEndpointCreated = useCallback((created: CreateEndpointResponse) => {
     const { secret, ...endpointOnly } = created;
@@ -193,13 +212,13 @@ export function App() {
       endpointUrl: endpointOnly.url,
       secret,
     });
-  }, []);
+  }, [setEndpoints, setSelectedTarget]);
 
   const handleLabEndpointCreated = useCallback((created: CreateEndpointResponse) => {
     const { secret: _secret, ...endpointOnly } = created;
     void _secret;
     setEndpoints((prev) => [endpointOnly, ...prev]);
-  }, []);
+  }, [setEndpoints]);
 
   const handleEndpointUpdated = useCallback((updated: Endpoint) => {
     setEndpoints((prev) => prev.map((ep) => (ep.id === updated.id ? updated : ep)));
@@ -208,7 +227,7 @@ export function App() {
         ? { kind: 'endpoint', item: updated }
         : prev,
     );
-  }, []);
+  }, [setEndpoints, setSelectedTarget]);
 
   const handleEventSent = useCallback(
     (result: CreateEventResult) => {
@@ -241,7 +260,13 @@ export function App() {
       }
       void apiClient.getStats().then(setStats).catch(() => {});
     },
-    [effectiveDeliveryState, selectedEndpointFilter, selectedEventFilter],
+    [
+      effectiveDeliveryState,
+      selectedEndpointFilter,
+      selectedEventFilter,
+      setDeliveries,
+      setEvents,
+    ],
   );
 
   const handleEventDeliveriesUpdated = useCallback(
@@ -255,7 +280,7 @@ export function App() {
       );
       void apiClient.getStats().then(setStats).catch(() => {});
     },
-    [],
+    [setDeliveries, setEvents],
   );
 
   const handleCancelComposer = useCallback(() => {
@@ -266,7 +291,7 @@ export function App() {
           ? { kind: 'endpoint', item: endpoints[0] }
           : null,
     );
-  }, [deliveries, endpoints]);
+  }, [deliveries, endpoints, setSelectedTarget]);
 
   const handleSelectSection = useCallback(
     (nextSection: NavSection) => {
@@ -349,34 +374,15 @@ export function App() {
       setHealthStatus(healthRes.status === 'ok' ? 'ok' : 'error');
       setRedisStatus(healthRes.redis);
       setStats(statsRes);
-      setEndpoints(endpointsRes.data);
       setEndpointsCursor(endpointsRes.next_cursor);
-      setEvents(eventsRes.data);
       setEventsCursor(eventsRes.next_cursor);
-      setDeliveries(deliveriesRes.data);
       setDeliveriesCursor(deliveriesRes.next_cursor);
-      setLastUpdatedAt(new Date().toISOString());
-
-      setSelectedTarget((prev) => {
-        if (!prev) {
-          if (deliveriesRes.data.length > 0) {
-            return { kind: 'delivery', item: deliveriesRes.data[0] };
-          }
-          return null;
-        }
-        if (prev.kind === 'delivery') {
-          const updated = deliveriesRes.data.find((d) => d.id === prev.item.id);
-          return updated ? { kind: 'delivery', item: updated } : prev;
-        }
-        if (prev.kind === 'event') {
-          const updated = eventsRes.data.find((ev) => ev.id === prev.item.id);
-          return updated ? { kind: 'event', item: updated } : prev;
-        }
-        if (prev.kind === 'endpoint') {
-          const updated = endpointsRes.data.find((ep) => ep.id === prev.item.id);
-          return updated ? { kind: 'endpoint', item: updated } : prev;
-        }
-        return prev;
+      dispatchStream({
+        type: 'console/applySnapshot',
+        endpoints: endpointsRes.data,
+        events: eventsRes.data,
+        deliveries: deliveriesRes.data,
+        lastUpdatedAt: new Date().toISOString(),
       });
     },
     [],
@@ -448,7 +454,7 @@ export function App() {
         setReplayingId(null);
       }
     },
-    [pushToast, replayingId, runRefresh, section],
+    [pushToast, replayingId, runRefresh, section, setDeliveries, setSelectedTarget],
   );
 
   const handleRequestBulkReplayDead = useCallback(async () => {
@@ -603,108 +609,100 @@ export function App() {
   }, [applyConsolePayload, fetchConsolePayload]);
 
   useEffect(() => {
+    if (!lastCircuitToast || lastCircuitToast.seq === lastCircuitToastSeqRef.current) return;
+    lastCircuitToastSeqRef.current = lastCircuitToast.seq;
+    pushToast(lastCircuitToast.variant, lastCircuitToast.title, lastCircuitToast.message);
+  }, [lastCircuitToast, pushToast]);
+
+  useEffect(() => {
+    if (resyncSeq === 0 || resyncSeq === lastResyncSeqRef.current) return;
+    lastResyncSeqRef.current = resyncSeq;
+    void runRefresh(true);
+  }, [resyncSeq, runRefresh]);
+
+  useEffect(() => {
+    const blockedToFetch = deliveries.filter(
+      (d) =>
+        d.state === 'blocked' &&
+        blockedErrorDetails[d.id] === undefined &&
+        !blockedDetailsRequestedRef.current.has(d.id),
+    );
+    if (blockedToFetch.length === 0) return;
+    let cancelled = false;
+    for (const del of blockedToFetch) {
+      blockedDetailsRequestedRef.current.add(del.id);
+      apiClient
+        .listDeliveryAttempts(del.id)
+        .then((res) => {
+          if (cancelled) return;
+          const detail = res.data.find((att) => att.error_detail)?.error_detail;
+          if (detail) {
+            setBlockedErrorDetails((prev) =>
+              prev[del.id] === detail ? prev : { ...prev, [del.id]: detail },
+            );
+          }
+        })
+        .catch(() => {
+          blockedDetailsRequestedRef.current.delete(del.id);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [deliveries, blockedErrorDetails]);
+
+  useEffect(() => {
     if (!autoRefreshEnabled) {
       return;
     }
 
+    const filters = {
+      endpointId: selectedEndpointFilter,
+      eventId: selectedEventFilter,
+      state: effectiveDeliveryState,
+    };
+
     const unsubscribe = apiClient.subscribeStream({
-      onStatusChange: (status) => setSseStatus(status),
+      onStatusChange: (status) => {
+        dispatchStream({ type: 'stream/status', status });
+      },
       onDeliveryUpdated: (delivery) => {
-        setLastUpdatedAt(new Date().toISOString());
-        const matchesFilters =
-          (!selectedEndpointFilter || delivery.endpoint_id === selectedEndpointFilter) &&
-          (!selectedEventFilter || delivery.event_id === selectedEventFilter) &&
-          (!effectiveDeliveryState || delivery.state === effectiveDeliveryState);
-
-        setDeliveries((prev) => {
-          const exists = prev.some((d) => d.id === delivery.id);
-          if (!matchesFilters) {
-            return exists ? prev.filter((d) => d.id !== delivery.id) : prev;
-          }
-          if (exists) {
-            return prev.map((d) => (d.id === delivery.id ? delivery : d));
-          }
-          return [delivery, ...prev];
+        dispatchStream({
+          type: 'stream/delivery.updated',
+          delivery,
+          filters,
+          nowIso: new Date().toISOString(),
         });
-
-        setSelectedTarget((prev) =>
-          prev?.kind === 'delivery' && prev.item.id === delivery.id
-            ? { kind: 'delivery', item: delivery }
-            : prev,
-        );
         void apiClient.getStats().then(setStats).catch(() => {});
       },
       onAttemptCreated: (deliveryId) => {
-        setLastUpdatedAt(new Date().toISOString());
-        const current = selectedTargetRef.current;
-        if (current?.kind === 'delivery' && current.item.id === deliveryId) {
-          setLiveAttemptTick((tick) => tick + 1);
-        }
+        dispatchStream({
+          type: 'stream/attempt.created',
+          deliveryId,
+          nowIso: new Date().toISOString(),
+        });
       },
       onEndpointCircuit: (endpointId, circuit) => {
-        setLastUpdatedAt(new Date().toISOString());
-        const existingEp = endpointsRef.current.find((ep) => ep.id === endpointId);
-        const prevCircuitState = existingEp?.circuit.state;
-        const epLabel = existingEp ? existingEp.url.replace(/^https?:\/\//, '') : endpointId.slice(0, 8);
-        const mirroredStatus: Endpoint['status'] =
-          existingEp?.status === 'disabled'
-            ? 'disabled'
-            : circuit.state === 'open'
-              ? 'paused'
-              : circuit.state === 'half_open'
-                ? 'degraded'
-                : 'active';
-
-        setEndpoints((prev) =>
-          prev.map((ep) =>
-            ep.id === endpointId ? { ...ep, status: mirroredStatus, circuit } : ep,
-          ),
-        );
-        setSelectedTarget((prev) =>
-          prev?.kind === 'endpoint' && prev.item.id === endpointId
-            ? {
-                kind: 'endpoint',
-                item: { ...prev.item, status: mirroredStatus, circuit },
-              }
-            : prev,
-        );
-
-        if (prevCircuitState && prevCircuitState !== 'open' && circuit.state === 'open') {
-          pushToast(
-            'warning',
-            'Circuit breaker opened',
-            `${epLabel} paused after ${circuit.consecutive_failures} consecutive failures.`,
-          );
-        } else if (
-          prevCircuitState &&
-          (prevCircuitState === 'open' || prevCircuitState === 'half_open') &&
-          circuit.state === 'closed'
-        ) {
-          pushToast(
-            'success',
-            'Circuit breaker closed',
-            `${epLabel} recovered and resumed normal deliveries.`,
-          );
-        }
+        dispatchStream({
+          type: 'stream/endpoint.circuit',
+          endpointId,
+          circuit,
+          nowIso: new Date().toISOString(),
+        });
       },
       onEventCreated: (event) => {
-        setLastUpdatedAt(new Date().toISOString());
-        const newItem: EventListItem = {
-          ...event,
-          delivery_counts: {
-            pending: 0,
-            delivering: 0,
-            retrying: 0,
-            succeeded: 0,
-            dead: 0,
-            blocked: 0,
-          },
-        };
-        setEvents((prev) => mergeUniqueById([newItem], prev));
+        dispatchStream({
+          type: 'stream/event.created',
+          event,
+          nowIso: new Date().toISOString(),
+        });
         void apiClient.getStats().then(setStats).catch(() => {});
       },
       onResync: () => {
-        void runRefresh(true);
+        dispatchStream({
+          type: 'stream/resync',
+          nowIso: new Date().toISOString(),
+        });
       },
     });
 
@@ -714,18 +712,19 @@ export function App() {
   }, [
     autoRefreshEnabled,
     effectiveDeliveryState,
-    pushToast,
-    runRefresh,
     selectedEndpointFilter,
     selectedEventFilter,
   ]);
 
-  // Polling fallback when SSE is not connected and work is in flight.
+  // Polling fallback whenever SSE is not connected.
   useEffect(() => {
-    if (!autoRefreshEnabled || !hasWorkInFlight || sseStatus === 'connected') return;
+    if (!autoRefreshEnabled || sseStatus === 'connected') return;
+    const pollMs = hasWorkInFlight
+      ? IN_FLIGHT_POLL_INTERVAL_MS
+      : IDLE_FALLBACK_POLL_INTERVAL_MS;
     const timerId = window.setInterval(() => {
       void runRefresh(true);
-    }, IN_FLIGHT_POLL_INTERVAL_MS);
+    }, pollMs);
 
     return () => {
       window.clearInterval(timerId);
@@ -826,6 +825,7 @@ export function App() {
         onOpenSendEvent={handleOpenSendEvent}
         deliveries={deliveries}
         deliveriesCursor={deliveriesCursor}
+        blockedErrorDetails={blockedErrorDetails}
         stats={stats}
         onSelectStatsState={handleSelectStatsState}
         onLoadMoreDeliveries={() => void handleLoadMoreDeliveries()}

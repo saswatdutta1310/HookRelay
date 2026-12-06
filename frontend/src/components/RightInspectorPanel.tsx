@@ -347,6 +347,25 @@ export function RightInspectorPanel({
                       </button>
                     </dd>
                   </div>
+                  {target.item.state === 'blocked' && (
+                    <div className="col-span-2">
+                      <dt className="text-[var(--hr-text-subtle)]">Retry Policy</dt>
+                      <dd className="mt-0.5 font-mono text-[11px] font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                        Not retried (terminal SSRF block)
+                      </dd>
+                    </div>
+                  )}
+                  {(target.item.state === 'pending' || target.item.state === 'retrying') &&
+                    linkedDeliveryEndpoint?.circuit.state === 'open' && (
+                      <div className="col-span-2">
+                        <dt className="text-[var(--hr-text-subtle)]">Circuit Hold</dt>
+                        <dd className="mt-0.5 font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {linkedDeliveryEndpoint.circuit.open_until
+                            ? `held: circuit open until ${formatIso(linkedDeliveryEndpoint.circuit.open_until)}`
+                            : 'held: circuit open'}
+                        </dd>
+                      </div>
+                    )}
                   {target.item.next_attempt_at && (
                     <div className="col-span-2">
                       <dt className="text-[var(--hr-text-subtle)]">Next Attempt At</dt>

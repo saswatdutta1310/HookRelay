@@ -1,6 +1,6 @@
 import { act, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Delivery } from '../api/types';
+import type { Delivery, Endpoint } from '../api/types';
 import { DeliveriesTableView } from './DeliveriesTableView';
 
 function makeDelivery(overrides: Partial<Delivery> = {}): Delivery {
@@ -88,5 +88,90 @@ describe('DeliveriesTableView live countdowns', () => {
     });
 
     expect(screen.getByText('retry due now')).toBeInTheDocument();
+  });
+
+  it('shows blocked (not retried + error_detail) and held: circuit open until X with live countdown', () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse('2026-12-06T12:00:00.000Z');
+    vi.setSystemTime(baseMs);
+
+    const openUntil = new Date(baseMs + 15_000).toISOString();
+    const openEndpoint: Endpoint = {
+      id: '00000000-0000-4000-8000-000000000021',
+      url: 'https://paused.example.com/hook',
+      description: 'Paused receiver',
+      event_types: [],
+      status: 'paused',
+      timeout_ms: 5000,
+      created_at: '2026-12-06T11:00:00.000Z',
+      circuit: {
+        state: 'open',
+        consecutive_failures: 5,
+        open_until: openUntil,
+      },
+    };
+
+    const heldDelivery = makeDelivery({
+      id: '00000000-0000-4000-8000-000000000003',
+      endpoint_id: openEndpoint.id,
+      endpoint_url: openEndpoint.url,
+      state: 'pending',
+      attempt_count: 0,
+      next_attempt_at: null,
+    });
+
+    const blockedDelivery = makeDelivery({
+      id: '00000000-0000-4000-8000-000000000004',
+      endpoint_url: 'https://rebind-attack.example/metadata',
+      state: 'blocked',
+      attempt_count: 1,
+      last_http_status: null,
+      last_error_class: 'blocked',
+      next_attempt_at: null,
+    });
+
+    render(
+      <DeliveriesTableView
+        deliveries={[heldDelivery, blockedDelivery]}
+        endpoints={[openEndpoint]}
+        events={[]}
+        stats={null}
+        blockedErrorDetails={{
+          [blockedDelivery.id]:
+            'Blocked resolved IP 169.254.169.254: cloud metadata endpoint',
+        }}
+        nextCursor={null}
+        loading={false}
+        loadingMore={false}
+        replayingId={null}
+        bulkReplaying={false}
+        stateFilter="all"
+        endpointFilter={null}
+        eventFilter={null}
+        selectedDeliveryId={null}
+        onChangeStateFilter={vi.fn()}
+        onChangeEndpointFilter={vi.fn()}
+        onChangeEventFilter={vi.fn()}
+        onClearAllFilters={vi.fn()}
+        onSelectDelivery={vi.fn()}
+        onReplayDelivery={vi.fn()}
+        onRequestBulkReplayDead={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getAllByText(/held: circuit open until/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/\(in 15s\)/)).toBeInTheDocument();
+    expect(screen.getAllByText('not retried').length).toBeGreaterThanOrEqual(2);
+    expect(
+      screen.getByText(
+        /not retried · Blocked resolved IP 169\.254\.169\.254: cloud metadata endpoint/,
+      ),
+    ).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(screen.getByText(/\(in 10s\)/)).toBeInTheDocument();
   });
 });

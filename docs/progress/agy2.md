@@ -396,3 +396,28 @@
   - `npm --prefix frontend test -- --run` -> passed (8 test files, 32/32 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Task F5 (ready when sent).
+
+
+## Task F5: EventSource Client with Backoff Reconnect, Stream Reducer, Polling Fallback, Circuit Toasts, and Blocked/Held Views
+- **Status**: Completed
+- **Skills used**: `react-patterns`, `typescript-pro`, `vitest-skill`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Created [frontend/src/api/streamReducer.ts](file:///home/dutta/hookrelay/frontend/src/api/streamReducer.ts):
+    - Pure `streamReducer` handling `stream/status`, `stream/delivery.updated` (filter-aware upsert/removal + `selectedTarget` sync), `stream/attempt.created` (`liveAttemptTick` increment), `stream/endpoint.circuit` (mirrored `paused`/`degraded`/`active` status, `selectedTarget` sync, and circuit open/close `CircuitToastNotice` transitions), `stream/event.created` (deduplicated prepend), `stream/resync` (`resyncSeq` trigger), and console snapshot/mutation actions.
+  - Updated [frontend/src/api/client.ts](file:///home/dutta/hookrelay/frontend/src/api/client.ts):
+    - Added `computeStreamReconnectDelayMs` (`1s -> 2s -> 4s -> ... -> 30s` exponential backoff) and `connectStreamWithBackoff` powering `apiClient.subscribeStream`, closing failed `EventSource` instances, scheduling backoff reconnects, and firing `onResync` upon reconnecting after a drop as well as on explicit `resync` events.
+  - Updated [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx) and [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx):
+    - Wired `useReducer(streamReducer, INITIAL_STREAM_STATE)` in `App.tsx`, emitted circuit open/close toasts cleanly via `useEffect`, triggered background refetch on `resync`, enabled polling fallback whenever `sseStatus !== 'connected'` (`2000ms` when in flight, `5000ms` when idle), cached `error_detail` for visible `blocked` deliveries, and updated the `"Live"` / `"Polling 2s"` / `"Reconnecting"` indicator styling.
+  - Updated [frontend/src/components/DeliveriesTableView.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.tsx), [frontend/src/components/DeliveryTimelineWaterfall.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveryTimelineWaterfall.tsx), and [frontend/src/components/RightInspectorPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/RightInspectorPanel.tsx):
+    - Updated `"blocked"` rows and timeline banners to explicitly show `"not retried"` and surface `error_detail` in the table, timeline attempt bars, terminal banner, and accessible text alternative.
+    - Updated `"held: circuit open until X"` displays in the table, timeline, and inspector drawer with live 1-second countdowns from `endpoint.circuit.open_until`.
+  - Added [frontend/src/api/streamReducer.test.ts](file:///home/dutta/hookrelay/frontend/src/api/streamReducer.test.ts) (5 tests covering all stream reducer actions and exponential backoff `EventSource` reconnect + `resync`) and expanded [frontend/src/components/DeliveriesTableView.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.test.tsx) and [frontend/src/components/DeliveryTimelineWaterfall.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveryTimelineWaterfall.test.tsx).
+- **Assumptions**:
+  - `App.tsx` lazily fetches `GET /v1/deliveries/{id}/attempts` once per visible `blocked` delivery (cached in memory) so `DeliveriesTableView` can show `error_detail` inline without requiring a backend schema change on `DeliveryResponse`.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (9 test files, 39/39 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Task F6 (ready when sent).

@@ -25,6 +25,7 @@ interface DeliveriesTableViewProps {
   endpoints: Endpoint[];
   events: EventListItem[];
   stats: StatsResponse | null;
+  blockedErrorDetails?: Record<string, string>;
   nextCursor: string | null;
   loading: boolean;
   loadingMore: boolean;
@@ -56,6 +57,7 @@ export function DeliveriesTableView({
   endpoints,
   events,
   stats,
+  blockedErrorDetails = {},
   nextCursor,
   loading,
   loadingMore,
@@ -78,11 +80,17 @@ export function DeliveriesTableView({
 }: DeliveriesTableViewProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const hasCountdownRows = deliveries.some(
-    (d) =>
-      (d.state === 'retrying' || d.state === 'pending') &&
-      d.next_attempt_at !== null,
-  );
+  const eventsById = new Map(events.map((ev) => [ev.id, ev]));
+  const endpointsById = new Map(endpoints.map((ep) => [ep.id, ep]));
+
+  const hasCountdownRows = deliveries.some((d) => {
+    if (d.state !== 'retrying' && d.state !== 'pending') return false;
+    const ep = endpointsById.get(d.endpoint_id);
+    if (ep?.circuit.state === 'open') {
+      return ep.circuit.open_until !== null;
+    }
+    return d.next_attempt_at !== null;
+  });
 
   useEffect(() => {
     if (!hasCountdownRows) return;
@@ -95,9 +103,6 @@ export function DeliveriesTableView({
       window.clearInterval(intervalId);
     };
   }, [hasCountdownRows, deliveries]);
-
-  const eventsById = new Map(events.map((ev) => [ev.id, ev]));
-  const endpointsById = new Map(endpoints.map((ep) => [ep.id, ep]));
   const selectedEndpoint = endpointFilter
     ? endpoints.find((ep) => ep.id === endpointFilter)
     : undefined;
@@ -353,7 +358,14 @@ export function DeliveriesTableView({
                           <DeliveryStateBadge state={delivery.state} />
                           {isHeldCircuitOpen && (
                             <span className="inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                              held: circuit open
+                              {linkedEndpoint?.circuit.open_until
+                                ? `held: circuit open until ${formatTimestamp(linkedEndpoint.circuit.open_until)}`
+                                : 'held: circuit open'}
+                            </span>
+                          )}
+                          {delivery.state === 'blocked' && (
+                            <span className="inline-flex items-center rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                              not retried
                             </span>
                           )}
                         </div>
@@ -391,8 +403,26 @@ export function DeliveriesTableView({
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] tabular-nums text-[var(--hr-text-subtle)]">
                         {isHeldCircuitOpen ? (
-                          <span className="font-medium text-amber-700 dark:text-amber-300">
-                            held: circuit open
+                          <span
+                            title={
+                              linkedEndpoint?.circuit.open_until
+                                ? `Circuit open until ${linkedEndpoint.circuit.open_until}`
+                                : undefined
+                            }
+                            className="font-medium text-amber-700 dark:text-amber-300"
+                          >
+                            {linkedEndpoint?.circuit.open_until
+                              ? `held: circuit open until ${formatTimestamp(linkedEndpoint.circuit.open_until)} (${formatCountdown(linkedEndpoint.circuit.open_until, nowMs)})`
+                              : 'held: circuit open'}
+                          </span>
+                        ) : delivery.state === 'blocked' ? (
+                          <span
+                            title={blockedErrorDetails[delivery.id] ?? 'Blocked by SSRF policy (not retried)'}
+                            className="inline-block max-w-60 truncate font-medium text-fuchsia-700 dark:text-fuchsia-300"
+                          >
+                            {blockedErrorDetails[delivery.id]
+                              ? `not retried · ${blockedErrorDetails[delivery.id]}`
+                              : 'not retried · SSRF policy blocked'}
                           </span>
                         ) : showCountdown && delivery.next_attempt_at ? (
                           <time
@@ -420,6 +450,11 @@ export function DeliveriesTableView({
                       </td>
                       <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          {delivery.state === 'blocked' && (
+                            <span className="font-mono text-[10px] text-[var(--hr-text-subtle)]">
+                              not retried
+                            </span>
+                          )}
                           {delivery.state === 'dead' && (
                             <button
                               type="button"

@@ -141,6 +141,7 @@ export function DeliveryTimelineWaterfall({
   const isHeldCircuitOpen =
     (delivery.state === 'pending' || delivery.state === 'retrying') &&
     endpoint?.circuit.state === 'open';
+  const circuitOpenUntil = isHeldCircuitOpen ? (endpoint?.circuit.open_until ?? null) : null;
 
   const hasScheduledNext =
     !isHeldCircuitOpen &&
@@ -148,7 +149,7 @@ export function DeliveryTimelineWaterfall({
     delivery.next_attempt_at !== null;
 
   useEffect(() => {
-    if (!hasScheduledNext) return;
+    if (!hasScheduledNext && !circuitOpenUntil) return;
     const syncId = window.setTimeout(() => setNowMs(Date.now()), 0);
     const intervalId = window.setInterval(() => {
       setNowMs(Date.now());
@@ -157,7 +158,7 @@ export function DeliveryTimelineWaterfall({
       window.clearTimeout(syncId);
       window.clearInterval(intervalId);
     };
-  }, [hasScheduledNext, delivery.next_attempt_at]);
+  }, [hasScheduledNext, delivery.next_attempt_at, circuitOpenUntil]);
 
   const maxDurationMs = Math.max(
     1,
@@ -284,6 +285,11 @@ export function DeliveryTimelineWaterfall({
                         <p className="mt-1 text-[11px] leading-snug text-[var(--hr-text-muted)]">
                           {ERROR_CLASS_EXPLANATIONS[attempt.error_class]}
                         </p>
+                        {attempt.error_detail && (
+                          <p className="mt-0.5 break-words font-mono text-[10px] text-fuchsia-700 dark:text-fuchsia-300">
+                            {attempt.error_detail}
+                          </p>
+                        )}
                       </button>
 
                       {backoff && (
@@ -313,8 +319,10 @@ export function DeliveryTimelineWaterfall({
                   <div className="pt-1">
                     <div className="flex items-center gap-2 rounded-md border border-dashed border-amber-500/50 bg-amber-500/10 px-2.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
                       <PauseCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>
-                        held: circuit open (attempts paused without dropping or consuming budget)
+                      <span className="tabular-nums">
+                        {circuitOpenUntil
+                          ? `held: circuit open until ${formatTimestamp(circuitOpenUntil)} (${formatCountdown(circuitOpenUntil, nowMs)}) — attempts paused without dropping or consuming budget`
+                          : 'held: circuit open — attempts paused without dropping or consuming budget'}
                       </span>
                     </div>
                   </div>
@@ -362,11 +370,11 @@ export function DeliveryTimelineWaterfall({
                       />
                       <div>
                         <p className="font-semibold text-fuchsia-900 dark:text-fuchsia-100">
-                          blocked: SSRF egress policy
+                          blocked: not retried (SSRF egress policy)
                         </p>
-                        <p className="mt-0.5 text-[11px] text-fuchsia-800/90 dark:text-fuchsia-200/90">
+                        <p className="mt-0.5 break-words font-mono text-[11px] text-fuchsia-800/90 dark:text-fuchsia-200/90">
                           {attempts[attempts.length - 1]?.error_detail ??
-                            'Delivery blocked by SSRF guard and is not replayable.'}
+                            'Delivery blocked by SSRF guard; not retried or replayable.'}
                         </p>
                       </div>
                     </div>
@@ -453,7 +461,9 @@ export function DeliveryTimelineWaterfall({
 
               {isHeldCircuitOpen && (
                 <li className="font-medium text-amber-800 dark:text-amber-200">
-                  held: circuit open (endpoint circuit breaker is open; delivery queued safely).
+                  {circuitOpenUntil
+                    ? `held: circuit open until ${formatTimestamp(circuitOpenUntil)} (${formatCountdown(circuitOpenUntil, nowMs)}) — endpoint circuit breaker is open; delivery queued safely.`
+                    : 'held: circuit open (endpoint circuit breaker is open; delivery queued safely).'}
                 </li>
               )}
 
@@ -472,9 +482,9 @@ export function DeliveryTimelineWaterfall({
 
               {delivery.state === 'blocked' && (
                 <li className="font-semibold text-fuchsia-800 dark:text-fuchsia-200">
-                  End state: blocked by SSRF egress policy
+                  End state: blocked (not retried — SSRF egress policy)
                   {attempts[attempts.length - 1]?.error_detail
-                    ? ` (${attempts[attempts.length - 1]?.error_detail})`
+                    ? ` — ${attempts[attempts.length - 1]?.error_detail}`
                     : '.'}
                 </li>
               )}
