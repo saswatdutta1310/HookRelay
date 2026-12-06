@@ -26,6 +26,8 @@ export interface VerifyPlaygroundResult {
   reason: VerifyFailureReason | null;
   detail: string;
   expectedSignature: string | null;
+  matchedIndex: number | null;
+  signatureCount: number;
 }
 
 function decodeBase64Bytes(b64: string): Uint8Array | null {
@@ -108,6 +110,20 @@ export async function verifyStandardWebhookPlayground(
       reason: 'bad secret encoding',
       detail: 'Secret must start with "whsec_" followed by valid standard base64.',
       expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
+    };
+  }
+
+  const webhookId = input.webhookId.trim();
+  if (!webhookId) {
+    return {
+      valid: false,
+      reason: 'malformed header',
+      detail: 'webhook-id header is empty; a non-empty message ID is required.',
+      expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
     };
   }
 
@@ -115,13 +131,26 @@ export async function verifyStandardWebhookPlayground(
   if (!/^-?\d+$/.test(tsTrimmed)) {
     return {
       valid: false,
-      reason: 'timestamp outside tolerance',
+      reason: 'malformed header',
       detail: 'webhook-timestamp must be a unix epoch integer in seconds.',
       expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
     };
   }
 
-  const tsNum = Number.parseInt(tsTrimmed, 10);
+  const tsNum = Number(tsTrimmed);
+  if (!Number.isSafeInteger(tsNum)) {
+    return {
+      valid: false,
+      reason: 'timestamp outside tolerance',
+      detail: 'webhook-timestamp integer overflows safe range.',
+      expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
+    };
+  }
+
   const nowSecs = input.nowUnixSecs ?? Math.floor(Date.now() / 1000);
   const delta = nowSecs - tsNum;
   if (Math.abs(delta) > STANDARD_WEBHOOK_TOLERANCE_SECS) {
@@ -130,6 +159,8 @@ export async function verifyStandardWebhookPlayground(
       reason: 'timestamp outside tolerance',
       detail: `Timestamp drift is ${delta}s (exceeds ±${STANDARD_WEBHOOK_TOLERANCE_SECS}s tolerance window).`,
       expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
     };
   }
 
@@ -140,6 +171,8 @@ export async function verifyStandardWebhookPlayground(
       reason: 'malformed header',
       detail: 'webhook-signature header is empty; expected "v1,<base64>".',
       expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
     };
   }
 
@@ -153,6 +186,8 @@ export async function verifyStandardWebhookPlayground(
         reason: 'malformed header',
         detail: `Signature token "${token}" must follow "<version>,<base64>" format.`,
         expectedSignature: null,
+        matchedIndex: null,
+        signatureCount: 0,
       };
     }
     const version = token.slice(0, commaIdx);
@@ -165,6 +200,8 @@ export async function verifyStandardWebhookPlayground(
           reason: 'malformed header',
           detail: 'Signature payload after "v1," is not valid base64.',
           expectedSignature: null,
+          matchedIndex: null,
+          signatureCount: 0,
         };
       }
       parsedV1Sigs.push(decoded);
@@ -177,10 +214,11 @@ export async function verifyStandardWebhookPlayground(
       reason: 'malformed header',
       detail: 'No "v1,<base64>" signature found in webhook-signature header.',
       expectedSignature: null,
+      matchedIndex: null,
+      signatureCount: 0,
     };
   }
 
-  const webhookId = input.webhookId.trim();
   const expectedHeader = await signStandardWebhook(
     input.secret,
     webhookId,
@@ -189,20 +227,30 @@ export async function verifyStandardWebhookPlayground(
   );
   const expectedBytes = decodeBase64Bytes(expectedHeader.slice(3))!;
 
-  if (parsedV1Sigs.some((cand) => constantTimeEqual(cand, expectedBytes))) {
+  const matchedIdx = parsedV1Sigs.findIndex((cand) => constantTimeEqual(cand, expectedBytes));
+  if (matchedIdx !== -1) {
+    const multiNote =
+      parsedV1Sigs.length > 1
+        ? ` Matched v1 signature #${matchedIdx + 1} of ${parsedV1Sigs.length}.`
+        : '';
     return {
       valid: true,
       reason: null,
-      detail: 'Signature matches exact raw body bytes within the 300s replay window.',
+      detail: `Signature matches exact raw body bytes within the 300s replay window.${multiNote}`,
       expectedSignature: expectedHeader,
+      matchedIndex: matchedIdx,
+      signatureCount: parsedV1Sigs.length,
     };
   }
 
-  // Check if whitespace/re-serialization caused the mismatch for JSON bodies.
+  // Check if whitespace/encoding/re-serialization caused the mismatch.
   const candidateBodies = new Set<string>();
   candidateBodies.add(input.rawBody.trim());
   candidateBodies.add(`${input.rawBody.trim()}\n`);
   candidateBodies.add(input.rawBody.replace(/\r\n/g, '\n'));
+  candidateBodies.add(input.rawBody.replace(/\n/g, '\r\n'));
+  candidateBodies.add(input.rawBody.replace(/^\uFEFF/, ''));
+  candidateBodies.add(`\uFEFF${input.rawBody}`);
   try {
     const parsedJson = JSON.parse(input.rawBody);
     const compact = JSON.stringify(parsedJson);
@@ -228,8 +276,10 @@ export async function verifyStandardWebhookPlayground(
         valid: false,
         reason: 'body altered (whitespace/encoding)',
         detail:
-          'Secret is valid, but raw body bytes differ (e.g. JSON pretty-printing, trailing newline, or whitespace changes).',
+          'Secret is valid, but raw body bytes differ (e.g. JSON pretty-printing, BOM, line endings, or whitespace changes).',
         expectedSignature: expectedHeader,
+        matchedIndex: null,
+        signatureCount: parsedV1Sigs.length,
       };
     }
   }
@@ -253,6 +303,8 @@ export async function verifyStandardWebhookPlayground(
         detail:
           'Signature matches the original unedited body, confirming the raw payload bytes were modified.',
         expectedSignature: expectedHeader,
+        matchedIndex: null,
+        signatureCount: parsedV1Sigs.length,
       };
     }
   }
@@ -263,5 +315,7 @@ export async function verifyStandardWebhookPlayground(
     detail:
       'Computed HMAC-SHA256 did not match any v1 signature in webhook-signature (wrong secret or modified payload).',
     expectedSignature: expectedHeader,
+    matchedIndex: null,
+    signatureCount: parsedV1Sigs.length,
   };
 }
