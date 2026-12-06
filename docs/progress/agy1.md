@@ -610,6 +610,26 @@
   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> 52 unit + 34 integration = 86 passed, 0 failed.
 - **Next task**: Task E4 when requested (or resolve GitHub alerts #1–#3 as `used_in_tests` if confirmed).
 
+---
+
+## Task E4: Send-Time DNS Pinning, Blocked State, Rebinding & `ALLOW_PRIVATE_TARGETS` Tests
+
+- **Status**: Complete
+- **Skills used**:
+  - `api-security-best-practices` — verified `build_http_client_with_ssrf` (`Policy::none()`, `.no_proxy()`, `SsrfDnsResolver`), explicit IP-literal pre-connect check in `deliver_to_endpoint_with_ssrf`, terminal `blocked` state / `error_class = "blocked"` / `error_detail` persistence, non-retryability (`RetryDecision::Blocked`), non-replayability (`409 invalid_state` & bulk replay exclusion), and visibility across `GET /v1/deliveries?state=blocked`, `GET /v1/events`, and `GET /v1/stats`.
+  - `rust-async-patterns` & `rust-testing` — added `deliver_with_ssrf_blocks_ip_literals_even_with_allow_private_targets_for_metadata` in `backend/src/services/delivery.rs`, expanded `ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked` (list/event/stats/bulk-replay/non-retry checks), and added `allow_private_targets_routes_through_pinned_resolver_and_still_blocks_metadata_and_link_local` in `backend/tests/milestone3.rs`.
+  - `verification-before-completion` — ran `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` against live Postgres 16 & Redis 7.
+- **Dependencies added (`cargo add`)**: None.
+- **Files updated**:
+  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 53 unit tests + 35 integration tests = 88 passed, 0 failed
+- **Next task**: Task E5 (circuit breaker & SSE verification) when requested.
+
+
 
 
 
