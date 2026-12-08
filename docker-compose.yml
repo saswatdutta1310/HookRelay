@@ -3,15 +3,15 @@ services:
     image: postgres:16-alpine
     container_name: hookrelay-postgres
     environment:
-      POSTGRES_USER: hookrelay
-      POSTGRES_PASSWORD: hookrelay
-      POSTGRES_DB: hookrelay
+      POSTGRES_USER: ${POSTGRES_USER:-hookrelay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hookrelay}
+      POSTGRES_DB: ${POSTGRES_DB:-hookrelay}
     ports:
       - "5432:5432"
     volumes:
       - hookrelay_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hookrelay -d hookrelay"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hookrelay} -d ${POSTGRES_DB:-hookrelay}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -29,5 +29,110 @@ services:
       retries: 10
       start_period: 5s
 
+  receiver:
+    build:
+      context: ./tools/receiver
+    profiles: ["app"]
+    container_name: hookrelay-receiver
+    environment:
+      BIND_ADDR: 0.0.0.0:9000
+    ports:
+      - "9000:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/received >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  backend:
+    build:
+      context: ./backend
+    profiles: ["app"]
+    container_name: hookrelay-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hookrelay}:${POSTGRES_PASSWORD:-hookrelay}@postgres:5432/${POSTGRES_DB:-hookrelay}
+      REDIS_URL: redis://redis:6379
+      BIND_ADDR: 0.0.0.0:8080
+      RUST_LOG: ${RUST_LOG:-info,hookrelay=debug}
+      WORKER_ENABLED: ${WORKER_ENABLED:-true}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-16}
+      WORKER_POLL_MS: ${WORKER_POLL_MS:-1000}
+      LEASE_SECS: ${LEASE_SECS:-60}
+      RETRY_SCHEDULE_SECS: ${RETRY_SCHEDULE_SECS:-10,60,300,1800,7200,21600,43200}
+      RETRY_AFTER_CAP_SECS: ${RETRY_AFTER_CAP_SECS:-21600}
+      ALLOW_PRIVATE_TARGETS: "false"
+      SSRF_ALLOW_HOSTS: ${SSRF_ALLOW_HOSTS:-receiver}
+      SSRF_ALLOWED_PORTS: ${SSRF_ALLOWED_PORTS:-80,443}
+      SSRF_REQUIRE_HTTPS: ${SSRF_REQUIRE_HTTPS:-false}
+      CB_FAILURE_THRESHOLD: ${CB_FAILURE_THRESHOLD:-5}
+      CB_OPEN_SECS: ${CB_OPEN_SECS:-60}
+      CB_MAX_OPEN_SECS: ${CB_MAX_OPEN_SECS:-900}
+      SSE_MAX_CLIENTS: ${SSE_MAX_CLIENTS:-100}
+      RATE_LIMIT_PER_SEC: ${RATE_LIMIT_PER_SEC:-100}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_USE_MOCK: "false"
+        VITE_RECEIVER_URL: http://localhost:9000
+    profiles: ["app"]
+    container_name: hookrelay-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: ["observability"]
+    container_name: hookrelay-prometheus
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - hookrelay_promdata:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    profiles: ["observability"]
+    container_name: hookrelay-grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASSWORD:-hookrelay-demo}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - hookrelay_grafanadata:/var/lib/grafana
+    ports:
+      - "3001:3000"
+
 volumes:
   hookrelay_pgdata:
+  hookrelay_promdata:
+  hookrelay_grafanadata:

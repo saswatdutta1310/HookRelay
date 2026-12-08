@@ -9,11 +9,12 @@ use std::sync::Arc;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 use url::{Host, Url};
+use utoipa::ToSchema;
 
 use crate::config::SsrfConfig;
 
 /// SSRF classification categories defined by the Milestone 3 contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SsrfCategory {
     Public,
@@ -62,7 +63,7 @@ impl fmt::Display for SsrfCategory {
 }
 
 /// Classification outcome for a single IP address under the active policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ResolvedIpVerdict {
     pub ip: String,
     pub allowed: bool,
@@ -70,7 +71,7 @@ pub struct ResolvedIpVerdict {
 }
 
 /// Response payload for `POST /v1/ssrf/check`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct SsrfCheckResponse {
     pub url: String,
     pub allowed: bool,
@@ -162,9 +163,25 @@ impl SsrfGuard {
         &self.config
     }
 
+    /// Return whether `host` matches an exact entry in `SSRF_ALLOW_HOSTS`.
+    pub fn is_host_allowlisted(&self, host: &str) -> bool {
+        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        !normalized.is_empty() && self.config.allow_hosts.iter().any(|h| h == &normalized)
+    }
+
     /// Classify an IP address against the SSRF policy.
     pub fn classify_ip(&self, ip: IpAddr) -> (bool, SsrfCategory, &'static str) {
         classify_ip_with_policy(ip, self.config.allow_private_targets)
+    }
+
+    fn classify_ip_for_host(
+        &self,
+        ip: IpAddr,
+        host: Option<&str>,
+    ) -> (bool, SsrfCategory, &'static str) {
+        let allow_private =
+            self.config.allow_private_targets || host.is_some_and(|h| self.is_host_allowlisted(h));
+        classify_ip_with_policy(ip, allow_private)
     }
 
     /// Validate URL syntax, scheme, credentials, port, and IP literals without performing DNS.
@@ -221,7 +238,15 @@ impl SsrfGuard {
             SsrfBlockedError::new(SsrfCategory::BadPort, "URL port could not be determined")
         })?;
 
-        if !self.config.allow_private_targets && !self.config.allowed_ports.contains(&port) {
+        let host_allowlisted = match &host {
+            Host::Domain(domain) => self.is_host_allowlisted(domain),
+            Host::Ipv4(_) | Host::Ipv6(_) => false,
+        };
+
+        if !self.config.allow_private_targets
+            && !host_allowlisted
+            && !self.config.allowed_ports.contains(&port)
+        {
             return Err(SsrfBlockedError::new(
                 SsrfCategory::BadPort,
                 format!(
@@ -387,7 +412,7 @@ impl SsrfGuard {
             }
             seen_ips.push(ip);
 
-            let (allowed, category, desc) = self.classify_ip(ip);
+            let (allowed, category, desc) = self.classify_ip_for_host(ip, Some(&target.host));
             if !allowed && first_blocked.is_none() {
                 first_blocked = Some((category, format!("Blocked resolved IP {ip}: {desc}")));
             }
@@ -456,7 +481,7 @@ impl SsrfGuard {
         let mut first_blocked: Option<(SsrfCategory, String)> = None;
 
         for addr in addrs {
-            let (allowed, category, desc) = self.classify_ip(addr.ip());
+            let (allowed, category, desc) = self.classify_ip_for_host(addr.ip(), Some(normalized));
             if allowed {
                 allowed_addrs.push(SocketAddr::new(addr.ip(), addr.port()));
             } else if first_blocked.is_none() {

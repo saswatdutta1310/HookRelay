@@ -6,6 +6,8 @@ use redis::AsyncCommands as _;
 use redis::aio::ConnectionManager;
 use tokio::sync::{Notify, RwLock, watch};
 
+use crate::services::metrics;
+
 pub const WAKE_CHANNEL: &str = "hookrelay:wake";
 const REDIS_OP_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -55,10 +57,12 @@ impl RedisBus {
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "failed to connect Redis ConnectionManager");
+                metrics::record_redis_error();
                 None
             }
             Err(_) => {
                 tracing::warn!("timed out connecting Redis ConnectionManager");
+                metrics::record_redis_error();
                 None
             }
         }
@@ -86,11 +90,13 @@ impl RedisBus {
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "Redis PING failed");
+                metrics::record_redis_error();
                 self.reset_manager().await;
                 false
             }
             Err(_) => {
                 tracing::warn!("Redis PING timed out");
+                metrics::record_redis_error();
                 self.reset_manager().await;
                 false
             }
@@ -110,11 +116,48 @@ impl RedisBus {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, channel = WAKE_CHANNEL, "Redis PUBLISH wake failed");
+                metrics::record_redis_error();
                 self.reset_manager().await;
             }
             Err(_) => {
                 tracing::warn!(channel = WAKE_CHANNEL, "Redis PUBLISH wake timed out");
+                metrics::record_redis_error();
                 self.reset_manager().await;
+            }
+        }
+    }
+
+    /// Evaluate an atomic fixed-window rate-limit Lua script against Redis with a 500ms timeout.
+    pub async fn eval_rate_limit(
+        &self,
+        lua_script: &str,
+        key: &str,
+        ttl_secs: u64,
+    ) -> Result<u64, String> {
+        let Some(mut mgr) = self.get_or_connect_manager().await else {
+            return Err("Redis client unavailable".to_string());
+        };
+
+        let res: Result<Result<i64, redis::RedisError>, _> = tokio::time::timeout(
+            REDIS_OP_TIMEOUT,
+            redis::Script::new(lua_script)
+                .key(key)
+                .arg(ttl_secs)
+                .invoke_async(&mut mgr),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(count)) => Ok(u64::try_from(count).unwrap_or(0)),
+            Ok(Err(err)) => {
+                metrics::record_redis_error();
+                self.reset_manager().await;
+                Err(format!("Redis rate-limit error: {err}"))
+            }
+            Err(_) => {
+                metrics::record_redis_error();
+                self.reset_manager().await;
+                Err("Redis rate-limit timed out".to_string())
             }
         }
     }
@@ -145,6 +188,7 @@ impl RedisBus {
                 Ok(Ok(ps)) => ps,
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "Redis pubsub connect failed; retrying");
+                    metrics::record_redis_error();
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
                         _ = shutdown.changed() => return,
@@ -152,6 +196,7 @@ impl RedisBus {
                 }
                 Err(_) => {
                     tracing::warn!("Redis pubsub connect timed out; retrying");
+                    metrics::record_redis_error();
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
                         _ = shutdown.changed() => return,
@@ -161,6 +206,7 @@ impl RedisBus {
 
             if let Err(err) = pubsub.subscribe(WAKE_CHANNEL).await {
                 tracing::warn!(error = %err, channel = WAKE_CHANNEL, "Redis SUBSCRIBE failed; retrying");
+                metrics::record_redis_error();
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
                     _ = shutdown.changed() => return,

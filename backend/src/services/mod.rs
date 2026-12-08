@@ -1,7 +1,11 @@
+pub mod auth;
 pub mod circuit;
 pub mod delivery;
 pub mod endpoints;
 pub mod events;
+pub mod metrics;
+pub mod openapi;
+pub mod ratelimit;
 pub mod redis;
 pub mod retry;
 pub mod signing;

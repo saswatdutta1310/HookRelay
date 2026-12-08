@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use chrono::Utc;
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::auth::create_tenant_with_key;
 use hookrelay::services::retry::RetryPolicy;
 use hookrelay::services::signing::{DEFAULT_SIGNATURE_TOLERANCE_SECS, verify_webhook_signature};
 use hookrelay::services::sse::SseHub;
@@ -33,6 +35,8 @@ struct IsolatedDb {
     pool: PgPool,
     schema: String,
     admin_url: String,
+    tenant_id: Uuid,
+    api_key: String,
 }
 
 impl IsolatedDb {
@@ -77,11 +81,29 @@ impl IsolatedDb {
             .await
             .expect("run migrations in isolated schema");
 
+        let provisioned = create_tenant_with_key(&pool, "m3-test", "default")
+            .await
+            .expect("provision test tenant");
+
         Self {
             pool,
             schema,
             admin_url: database_url,
+            tenant_id: provisioned.tenant_id,
+            api_key: provisioned.key,
         }
+    }
+
+    fn authed_client(&self) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", self.api_key)).expect("auth header"),
+        );
+        Client::builder()
+            .default_headers(headers)
+            .build()
+            .expect("authed client")
     }
 
     async fn cleanup(self) {
@@ -168,7 +190,8 @@ async fn start_api_with(
 ) -> (String, AppState, tokio::task::JoinHandle<()>) {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-    let state = AppState::with_components(pool, &redis_url, ssrf, cb, sse).expect("AppState");
+    let state =
+        AppState::with_settings(pool, &redis_url, ssrf, cb, sse, 10_000, None).expect("AppState");
     let app = build_app(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -240,7 +263,7 @@ async fn signing_and_secret_rotation_overlap_and_zero_overlap() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     let create_ep: Value = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
@@ -560,7 +583,7 @@ async fn signing_overlap_natural_expiry_empty_body_404_and_retry_stability() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
 
     // Unknown endpoint returns 404 not_found.
     let missing = client
@@ -800,7 +823,7 @@ async fn ssrf_check_and_registration_block_every_attack_preset_without_connectin
         }
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     let presets = [
         "http://localhost/hook",
         "http://127.0.0.1/hook",
@@ -938,7 +961,7 @@ async fn ssrf_dns_rebinding_blocks_at_send_time_and_marks_non_replayable_blocked
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     let create_ep = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({ "url": "https://rebind.example.test/hook" }))
@@ -1161,7 +1184,7 @@ async fn allow_private_targets_routes_through_pinned_resolver_and_still_blocks_m
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     for url in [
         format!("http://dev-local.example.test:{mock_port}/hook"),
         "http://meta-rebind.example.test:8080/hook".to_string(),
@@ -1300,7 +1323,7 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     let ep: Value = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
@@ -1588,7 +1611,7 @@ async fn circuit_breaker_many_concurrent_workers_claim_exactly_one_probe() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     let ep: Value = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({ "url": format!("http://{mock_addr}/hook") }))
@@ -1749,7 +1772,7 @@ async fn circuit_breaker_blocked_attempts_do_not_count_or_wedge_half_open() {
     let (base, state, server) =
         start_api_with(db.pool.clone(), ssrf.clone(), cb, SseHub::default()).await;
 
-    let client = Client::new();
+    let client = db.authed_client();
     let ep: Value = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({ "url": "https://blocked-cb.example.test/hook" }))
@@ -1891,7 +1914,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
 
     // Invalid endpoint_id filter returns 422 validation_error.
     let bad_filter = client
@@ -2102,6 +2125,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
 
     for i in 0..8 {
         state.sse.publish_endpoint_circuit(
+            db.tenant_id,
             Uuid::parse_str(&ep1_id).unwrap(),
             &hookrelay::models::EndpointCircuit {
                 state: "closed".to_string(),
@@ -2147,6 +2171,7 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             state.sse.publish_endpoint_circuit(
+                db.tenant_id,
                 Uuid::parse_str(&ep1_id).unwrap(),
                 &hookrelay::models::EndpointCircuit {
                     state: "closed".to_string(),

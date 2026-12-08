@@ -216,6 +216,7 @@ pub fn generate_endpoint_secret() -> String {
 pub async fn create_endpoint(
     pool: &PgPool,
     ssrf: &SsrfGuard,
+    tenant_id: Uuid,
     req: CreateEndpointRequest,
 ) -> Result<CreateEndpointResponse, AppError> {
     let validated = validate_create_endpoint(&req)?;
@@ -239,12 +240,13 @@ pub async fn create_endpoint(
     let mut tx = pool.begin().await?;
 
     let row = sqlx::query_as::<_, EndpointRow>(
-        "INSERT INTO endpoints (id, url, description, event_types, status, timeout_ms) \
-         VALUES ($1, $2, $3, $4, 'active', $5) \
+        "INSERT INTO endpoints (id, tenant_id, url, description, event_types, status, timeout_ms) \
+         VALUES ($1, $2, $3, $4, $5, 'active', $6) \
          RETURNING id, url, description, event_types, status, timeout_ms, created_at, \
                    circuit_state, consecutive_failures, circuit_open_until",
     )
     .bind(endpoint_id)
+    .bind(tenant_id)
     .bind(&validated.url)
     .bind(&validated.description)
     .bind(&validated.event_types)
@@ -283,6 +285,7 @@ pub async fn create_endpoint(
 /// Rotate an endpoint's signing secret, expiring prior active secrets after `overlap_secs`.
 pub async fn rotate_endpoint_secret(
     pool: &PgPool,
+    tenant_id: Uuid,
     endpoint_id: Uuid,
     req: RotateSecretRequest,
 ) -> Result<RotateSecretResponse, AppError> {
@@ -298,10 +301,13 @@ pub async fn rotate_endpoint_secret(
     }
 
     let mut tx = pool.begin().await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM endpoints WHERE id = $1)")
-        .bind(endpoint_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM endpoints WHERE id = $1 AND tenant_id = $2)",
+    )
+    .bind(endpoint_id)
+    .bind(tenant_id)
+    .fetch_one(&mut *tx)
+    .await?;
     if !exists {
         return Err(AppError::not_found("Endpoint not found"));
     }
@@ -349,6 +355,7 @@ pub async fn rotate_endpoint_secret(
 pub async fn reset_endpoint_circuit(
     pool: &PgPool,
     sse: &SseHub,
+    tenant_id: Uuid,
     endpoint_id: Uuid,
 ) -> Result<EndpointResponse, AppError> {
     let row = sqlx::query_as::<_, EndpointRow>(
@@ -360,11 +367,12 @@ pub async fn reset_endpoint_circuit(
              circuit_open_until = NULL, \
              circuit_probe_in_flight = false, \
              circuit_open_count = 0 \
-         WHERE id = $1 \
+         WHERE id = $1 AND tenant_id = $2 \
          RETURNING id, url, description, event_types, status, timeout_ms, created_at, \
                    circuit_state, consecutive_failures, circuit_open_until",
     )
     .bind(endpoint_id)
+    .bind(tenant_id)
     .fetch_optional(pool)
     .await?;
 
@@ -372,7 +380,7 @@ pub async fn reset_endpoint_circuit(
         .ok_or_else(|| AppError::not_found("Endpoint not found"))?
         .into();
 
-    sse.publish_endpoint_circuit(endpoint.id, &endpoint.circuit);
+    sse.publish_endpoint_circuit(tenant_id, endpoint.id, &endpoint.circuit);
     tracing::info!(endpoint_id = %endpoint.id, "circuit breaker manually reset to closed");
 
     Ok(endpoint)
@@ -381,6 +389,7 @@ pub async fn reset_endpoint_circuit(
 /// List endpoints newest-first with opaque cursor pagination.
 pub async fn list_endpoints(
     pool: &PgPool,
+    tenant_id: Uuid,
     query: ListQuery,
 ) -> Result<PageResponse<EndpointResponse>, AppError> {
     let limit = parse_page_limit(query.limit)?;
@@ -393,9 +402,11 @@ pub async fn list_endpoints(
                 "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
                         circuit_state, consecutive_failures, circuit_open_until \
                  FROM endpoints \
+                 WHERE tenant_id = $1 \
                  ORDER BY created_at DESC, id DESC \
-                 LIMIT $1",
+                 LIMIT $2",
             )
+            .bind(tenant_id)
             .bind(fetch_limit)
             .fetch_all(pool)
             .await?
@@ -405,10 +416,12 @@ pub async fn list_endpoints(
                 "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
                         circuit_state, consecutive_failures, circuit_open_until \
                  FROM endpoints \
-                 WHERE (created_at, id) < ($1, $2) \
+                 WHERE tenant_id = $1 \
+                   AND (created_at, id) < ($2, $3) \
                  ORDER BY created_at DESC, id DESC \
-                 LIMIT $3",
+                 LIMIT $4",
             )
+            .bind(tenant_id)
             .bind(c.created_at)
             .bind(c.id)
             .bind(fetch_limit)
@@ -425,14 +438,19 @@ pub async fn list_endpoints(
 }
 
 /// Fetch a single endpoint by ID (without secret).
-pub async fn get_endpoint(pool: &PgPool, endpoint_id: Uuid) -> Result<EndpointResponse, AppError> {
+pub async fn get_endpoint(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    endpoint_id: Uuid,
+) -> Result<EndpointResponse, AppError> {
     let endpoint = sqlx::query_as::<_, EndpointRow>(
         "SELECT id, url, description, event_types, status, timeout_ms, created_at, \
                 circuit_state, consecutive_failures, circuit_open_until \
          FROM endpoints \
-         WHERE id = $1",
+         WHERE id = $1 AND tenant_id = $2",
     )
     .bind(endpoint_id)
+    .bind(tenant_id)
     .fetch_optional(pool)
     .await?;
 

@@ -19,7 +19,6 @@ use crate::services::endpoints::is_valid_event_type;
 
 pub const MAX_EVENT_DATA_BYTES: usize = 256 * 1024;
 pub const MAX_BULK_REPLAY_LIMIT: i64 = 1000;
-const NULL_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 macro_rules! delivery_sql {
     ($suffix:literal) => {
@@ -354,6 +353,7 @@ fn parse_optional_uuid(
 /// Create an event and queue pending deliveries in one transaction, with optional `Idempotency-Key`.
 pub async fn create_event(
     pool: &PgPool,
+    tenant_id: Uuid,
     raw_body: Value,
     idempotency_key: Option<String>,
 ) -> Result<CreateEventOutcome, AppError> {
@@ -374,14 +374,15 @@ pub async fn create_event(
 
     let inserted_event = if let Some(key) = idempotency_key.as_deref() {
         sqlx::query_as::<_, EventResponse>(
-            "INSERT INTO events (id, type, payload, idempotency_key, request_hash) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid), idempotency_key) \
+            "INSERT INTO events (id, tenant_id, type, payload, idempotency_key, request_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (tenant_id, idempotency_key) \
              WHERE idempotency_key IS NOT NULL \
              DO NOTHING \
              RETURNING id, type AS event_type, payload AS data, created_at",
         )
         .bind(event_id)
+        .bind(tenant_id)
         .bind(&validated.event_type)
         .bind(&validated.data)
         .bind(key)
@@ -391,11 +392,12 @@ pub async fn create_event(
     } else {
         Some(
             sqlx::query_as::<_, EventResponse>(
-                "INSERT INTO events (id, type, payload) \
-                 VALUES ($1, $2, $3) \
+                "INSERT INTO events (id, tenant_id, type, payload) \
+                 VALUES ($1, $2, $3, $4) \
                  RETURNING id, type AS event_type, payload AS data, created_at",
             )
             .bind(event_id)
+            .bind(tenant_id)
             .bind(&validated.event_type)
             .bind(&validated.data)
             .fetch_one(&mut *tx)
@@ -406,12 +408,13 @@ pub async fn create_event(
     let Some(event) = inserted_event else {
         tx.rollback().await?;
         let key = idempotency_key.as_deref().unwrap_or_default();
-        let existing = lookup_idempotent_event(pool, key, &request_hash)
+        let existing = lookup_idempotent_event(pool, tenant_id, key, &request_hash)
             .await?
             .ok_or_else(|| {
                 AppError::internal("idempotency conflict detected without existing event")
             })?;
         tracing::debug!(
+            tenant_id = %tenant_id,
             event_id = %existing.event.id,
             event_type = %existing.event.event_type,
             delivery_count = existing.deliveries.len(),
@@ -426,11 +429,13 @@ pub async fn create_event(
     let matched = sqlx::query_as::<_, MatchedEndpoint>(
         "SELECT id, url \
          FROM endpoints \
-         WHERE (status IN ('active', 'degraded') OR (status = 'paused' AND circuit_state = 'open')) \
+         WHERE tenant_id = $2 \
+           AND (status IN ('active', 'degraded') OR (status = 'paused' AND circuit_state = 'open')) \
            AND (cardinality(event_types) = 0 OR $1 = ANY(event_types)) \
          ORDER BY created_at DESC, id DESC",
     )
     .bind(&event.event_type)
+    .bind(tenant_id)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -441,12 +446,13 @@ pub async fn create_event(
         let endpoint_ids: Vec<Uuid> = matched.iter().map(|ep| ep.id).collect();
 
         let inserted = sqlx::query_as::<_, InsertedDelivery>(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, next_attempt_at, last_error_class) \
-             SELECT t.id, $2, t.endpoint_id, 'pending', 0, $4, now(), NULL \
-             FROM UNNEST($1::uuid[], $3::uuid[]) AS t(id, endpoint_id) \
+            "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, next_attempt_at, last_error_class) \
+             SELECT t.id, $2, $3, t.endpoint_id, 'pending', 0, $5, now(), NULL \
+             FROM UNNEST($1::uuid[], $4::uuid[]) AS t(id, endpoint_id) \
              RETURNING id, endpoint_id, next_attempt_at, created_at, updated_at",
         )
         .bind(&delivery_ids)
+        .bind(tenant_id)
         .bind(event.id)
         .bind(&endpoint_ids)
         .bind(DEFAULT_MAX_ATTEMPTS)
@@ -496,16 +502,17 @@ pub async fn create_event(
 
 async fn lookup_idempotent_event(
     pool: &PgPool,
+    tenant_id: Uuid,
     key: &str,
     request_hash: &str,
 ) -> Result<Option<CreateEventResponse>, AppError> {
     let existing = sqlx::query_as::<_, ExistingEventRow>(
         "SELECT id, type AS event_type, payload AS data, created_at, request_hash \
          FROM events \
-         WHERE COALESCE(tenant_id, $1::uuid) = $1::uuid \
+         WHERE tenant_id = $1 \
            AND idempotency_key = $2",
     )
-    .bind(Uuid::parse_str(NULL_TENANT_UUID).expect("static nil uuid"))
+    .bind(tenant_id)
     .bind(key)
     .fetch_optional(pool)
     .await?;
@@ -516,6 +523,7 @@ async fn lookup_idempotent_event(
 
     if row.request_hash.as_deref() != Some(request_hash) {
         tracing::warn!(
+            tenant_id = %tenant_id,
             event_id = %row.id,
             "idempotency key reused with different request payload"
         );
@@ -526,9 +534,10 @@ async fn lookup_idempotent_event(
     }
 
     let deliveries = sqlx::query_as::<_, DeliveryResponse>(delivery_sql!(
-        "WHERE d.event_id = $1 ORDER BY ep.created_at DESC, ep.id DESC"
+        "WHERE d.event_id = $1 AND d.tenant_id = $2 ORDER BY ep.created_at DESC, ep.id DESC"
     ))
     .bind(row.id)
+    .bind(tenant_id)
     .fetch_all(pool)
     .await?;
 
@@ -546,6 +555,7 @@ async fn lookup_idempotent_event(
 /// List events newest-first with aggregated delivery counts and opaque cursor pagination.
 pub async fn list_events(
     pool: &PgPool,
+    tenant_id: Uuid,
     query: ListQuery,
 ) -> Result<PageResponse<EventListItemResponse>, AppError> {
     let limit = parse_page_limit(query.limit)?;
@@ -558,8 +568,9 @@ pub async fn list_events(
                 "WITH page AS ( \
                      SELECT id, type, payload, created_at \
                      FROM events \
+                     WHERE tenant_id = $1 \
                      ORDER BY created_at DESC, id DESC \
-                     LIMIT $1 \
+                     LIMIT $2 \
                  ) \
                  SELECT \
                      p.id, \
@@ -573,10 +584,11 @@ pub async fn list_events(
                      COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead, \
                      COUNT(d.id) FILTER (WHERE d.state = 'blocked') AS blocked \
                  FROM page p \
-                 LEFT JOIN deliveries d ON d.event_id = p.id \
+                 LEFT JOIN deliveries d ON d.event_id = p.id AND d.tenant_id = $1 \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
                  ORDER BY p.created_at DESC, p.id DESC",
             )
+            .bind(tenant_id)
             .bind(fetch_limit)
             .fetch_all(pool)
             .await?
@@ -586,9 +598,10 @@ pub async fn list_events(
                 "WITH page AS ( \
                      SELECT id, type, payload, created_at \
                      FROM events \
-                     WHERE (created_at, id) < ($1, $2) \
+                     WHERE tenant_id = $1 \
+                       AND (created_at, id) < ($2, $3) \
                      ORDER BY created_at DESC, id DESC \
-                     LIMIT $3 \
+                     LIMIT $4 \
                  ) \
                  SELECT \
                      p.id, \
@@ -602,10 +615,11 @@ pub async fn list_events(
                      COUNT(d.id) FILTER (WHERE d.state = 'dead') AS dead, \
                      COUNT(d.id) FILTER (WHERE d.state = 'blocked') AS blocked \
                  FROM page p \
-                 LEFT JOIN deliveries d ON d.event_id = p.id \
+                 LEFT JOIN deliveries d ON d.event_id = p.id AND d.tenant_id = $1 \
                  GROUP BY p.id, p.type, p.payload, p.created_at \
                  ORDER BY p.created_at DESC, p.id DESC",
             )
+            .bind(tenant_id)
             .bind(c.created_at)
             .bind(c.id)
             .bind(fetch_limit)
@@ -638,14 +652,19 @@ pub async fn list_events(
     }))
 }
 
-/// Fetch a single event by ID.
-pub async fn get_event(pool: &PgPool, event_id: Uuid) -> Result<EventResponse, AppError> {
+/// Fetch a single event by ID within a tenant.
+pub async fn get_event(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    event_id: Uuid,
+) -> Result<EventResponse, AppError> {
     let event = sqlx::query_as::<_, EventResponse>(
         "SELECT id, type AS event_type, payload AS data, created_at \
          FROM events \
-         WHERE id = $1",
+         WHERE id = $1 AND tenant_id = $2",
     )
     .bind(event_id)
+    .bind(tenant_id)
     .fetch_optional(pool)
     .await?;
 
@@ -655,6 +674,7 @@ pub async fn get_event(pool: &PgPool, event_id: Uuid) -> Result<EventResponse, A
 /// List deliveries newest-first with optional filters (`event_id`, `endpoint_id`, `state`) and cursor pagination.
 pub async fn list_deliveries(
     pool: &PgPool,
+    tenant_id: Uuid,
     query: DeliveryListQuery,
 ) -> Result<PageResponse<DeliveryResponse>, AppError> {
     let validated = validate_delivery_query(&query)?;
@@ -663,13 +683,15 @@ pub async fn list_deliveries(
     let cursor_id = validated.cursor.map(|c| c.id);
 
     let rows = sqlx::query_as::<_, DeliveryResponse>(delivery_sql!(
-        "WHERE ($1::uuid IS NULL OR d.event_id = $1) \
-           AND ($2::uuid IS NULL OR d.endpoint_id = $2) \
-           AND ($3::text IS NULL OR d.state = $3) \
-           AND ($4::timestamptz IS NULL OR (d.created_at, d.id) < ($4, $5)) \
+        "WHERE d.tenant_id = $1 \
+           AND ($2::uuid IS NULL OR d.event_id = $2) \
+           AND ($3::uuid IS NULL OR d.endpoint_id = $3) \
+           AND ($4::text IS NULL OR d.state = $4) \
+           AND ($5::timestamptz IS NULL OR (d.created_at, d.id) < ($5, $6)) \
          ORDER BY d.created_at DESC, d.id DESC \
-         LIMIT $6"
+         LIMIT $7"
     ))
+    .bind(tenant_id)
     .bind(validated.event_id)
     .bind(validated.endpoint_id)
     .bind(validated.state.as_deref())
@@ -685,12 +707,19 @@ pub async fn list_deliveries(
     }))
 }
 
-/// Fetch a single delivery by ID.
-pub async fn get_delivery(pool: &PgPool, delivery_id: Uuid) -> Result<DeliveryResponse, AppError> {
-    let delivery = sqlx::query_as::<_, DeliveryResponse>(delivery_sql!("WHERE d.id = $1"))
-        .bind(delivery_id)
-        .fetch_optional(pool)
-        .await?;
+/// Fetch a single delivery by ID within a tenant.
+pub async fn get_delivery(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    delivery_id: Uuid,
+) -> Result<DeliveryResponse, AppError> {
+    let delivery = sqlx::query_as::<_, DeliveryResponse>(delivery_sql!(
+        "WHERE d.id = $1 AND d.tenant_id = $2"
+    ))
+    .bind(delivery_id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
 
     delivery.ok_or_else(|| AppError::not_found("Delivery not found"))
 }
@@ -698,12 +727,16 @@ pub async fn get_delivery(pool: &PgPool, delivery_id: Uuid) -> Result<DeliveryRe
 /// List delivery attempts for a delivery ordered by `attempt_no ASC`.
 pub async fn list_delivery_attempts(
     pool: &PgPool,
+    tenant_id: Uuid,
     delivery_id: Uuid,
 ) -> Result<DataResponse<AttemptResponse>, AppError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deliveries WHERE id = $1)")
-        .bind(delivery_id)
-        .fetch_one(pool)
-        .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM deliveries WHERE id = $1 AND tenant_id = $2)",
+    )
+    .bind(delivery_id)
+    .bind(tenant_id)
+    .fetch_one(pool)
+    .await?;
 
     if !exists {
         return Err(AppError::not_found("Delivery not found"));
@@ -725,6 +758,7 @@ pub async fn list_delivery_attempts(
 /// Replay a single dead delivery without mutating attempt history.
 pub async fn replay_delivery(
     pool: &PgPool,
+    tenant_id: Uuid,
     delivery_id: Uuid,
     default_max_attempts: i32,
 ) -> Result<DeliveryResponse, AppError> {
@@ -732,25 +766,27 @@ pub async fn replay_delivery(
         "UPDATE deliveries \
          SET state = 'pending', \
              next_attempt_at = now(), \
-             max_attempts = attempt_count + $2, \
+             max_attempts = attempt_count + $3, \
              locked_until = NULL, \
              updated_at = now() \
-         WHERE id = $1 AND state = 'dead' \
+         WHERE id = $1 AND tenant_id = $2 AND state = 'dead' \
          RETURNING id",
     )
     .bind(delivery_id)
+    .bind(tenant_id)
     .bind(default_max_attempts)
     .fetch_optional(pool)
     .await?;
 
     if updated.is_some() {
-        tracing::info!(delivery_id = %delivery_id, "replayed dead delivery");
-        return get_delivery(pool, delivery_id).await;
+        tracing::info!(tenant_id = %tenant_id, delivery_id = %delivery_id, "replayed dead delivery");
+        return get_delivery(pool, tenant_id, delivery_id).await;
     }
 
     let current_state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1")
+        sqlx::query_scalar("SELECT state FROM deliveries WHERE id = $1 AND tenant_id = $2")
             .bind(delivery_id)
+            .bind(tenant_id)
             .fetch_optional(pool)
             .await?;
 
@@ -758,6 +794,7 @@ pub async fn replay_delivery(
         None => Err(AppError::not_found("Delivery not found")),
         Some(state) => {
             tracing::debug!(
+                tenant_id = %tenant_id,
                 delivery_id = %delivery_id,
                 current_state = %state,
                 "rejected single delivery replay in non-dead state"
@@ -770,9 +807,10 @@ pub async fn replay_delivery(
     }
 }
 
-/// Bulk replay dead deliveries matching all given filters (max 1000 per call).
+/// Bulk replay dead deliveries matching all given filters within a tenant (max 1000 per call).
 pub async fn bulk_replay_deliveries(
     pool: &PgPool,
+    tenant_id: Uuid,
     req: BulkReplayRequest,
     default_max_attempts: i32,
 ) -> Result<BulkReplayResponse, AppError> {
@@ -810,27 +848,29 @@ pub async fn bulk_replay_deliveries(
         "WITH candidates AS ( \
              SELECT id \
              FROM deliveries \
-             WHERE state = 'dead' \
-               AND ($1::uuid IS NULL OR endpoint_id = $1) \
-               AND ($2::uuid IS NULL OR event_id = $2) \
-               AND ($3::timestamptz IS NULL OR created_at >= $3) \
+             WHERE tenant_id = $1 \
+               AND state = 'dead' \
+               AND ($2::uuid IS NULL OR endpoint_id = $2) \
+               AND ($3::uuid IS NULL OR event_id = $3) \
+               AND ($4::timestamptz IS NULL OR created_at >= $4) \
              ORDER BY created_at ASC, id ASC \
-             LIMIT $4 \
+             LIMIT $5 \
              FOR UPDATE SKIP LOCKED \
          ), \
          updated AS ( \
              UPDATE deliveries d \
              SET state = 'pending', \
                  next_attempt_at = now(), \
-                 max_attempts = d.attempt_count + $5, \
+                 max_attempts = d.attempt_count + $6, \
                  locked_until = NULL, \
                  updated_at = now() \
              FROM candidates c \
-             WHERE d.id = c.id \
+             WHERE d.id = c.id AND d.tenant_id = $1 \
              RETURNING d.id \
          ) \
          SELECT COUNT(*)::bigint FROM updated",
     )
+    .bind(tenant_id)
     .bind(endpoint_id)
     .bind(event_id)
     .bind(created_since)
@@ -840,6 +880,7 @@ pub async fn bulk_replay_deliveries(
     .await?;
 
     tracing::info!(
+        tenant_id = %tenant_id,
         replayed,
         endpoint_id = ?endpoint_id,
         event_id = ?event_id,
@@ -850,8 +891,8 @@ pub async fn bulk_replay_deliveries(
     Ok(BulkReplayResponse { replayed })
 }
 
-/// Aggregate delivery state counts and oldest pending age for `GET /v1/stats`.
-pub async fn get_stats(pool: &PgPool) -> Result<StatsResponse, AppError> {
+/// Aggregate delivery state counts and oldest pending age for a tenant (`GET /v1/stats`).
+pub async fn get_stats(pool: &PgPool, tenant_id: Uuid) -> Result<StatsResponse, AppError> {
     let row = sqlx::query_as::<_, StatsRow>(
         "SELECT \
              COUNT(*) FILTER (WHERE state = 'pending') AS pending, \
@@ -866,10 +907,12 @@ pub async fn get_stats(pool: &PgPool) -> Result<StatsResponse, AppError> {
                      ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - MIN(created_at)))))::bigint \
                  END \
                  FROM deliveries \
-                 WHERE state = 'pending' \
+                 WHERE tenant_id = $1 AND state = 'pending' \
              ) AS oldest_pending_age_secs \
-         FROM deliveries",
+         FROM deliveries \
+         WHERE tenant_id = $1",
     )
+    .bind(tenant_id)
     .fetch_one(pool)
     .await?;
 

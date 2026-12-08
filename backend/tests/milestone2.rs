@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use chrono::Utc;
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::auth::create_tenant_with_key;
 use hookrelay::services::retry::{RetryPolicy, RetryRng};
 use hookrelay::services::sse::SseHub;
 use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
@@ -51,6 +53,8 @@ struct IsolatedDb {
     pool: PgPool,
     schema: String,
     admin_url: String,
+    tenant_id: Uuid,
+    api_key: String,
 }
 
 impl IsolatedDb {
@@ -95,11 +99,29 @@ impl IsolatedDb {
             .await
             .expect("run migrations in isolated schema");
 
+        let provisioned = create_tenant_with_key(&pool, "m2-test", "default")
+            .await
+            .expect("provision test tenant");
+
         Self {
             pool,
             schema,
             admin_url: database_url,
+            tenant_id: provisioned.tenant_id,
+            api_key: provisioned.key,
         }
+    }
+
+    fn authed_client(&self) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", self.api_key)).expect("auth header"),
+        );
+        Client::builder()
+            .default_headers(headers)
+            .build()
+            .expect("authed client")
     }
 
     async fn cleanup(self) {
@@ -143,12 +165,14 @@ async fn start_api(
         },
         Arc::new(StubTestDns),
     ));
-    let state = AppState::with_components(
+    let state = AppState::with_settings(
         pool,
         redis_url,
         ssrf,
         CircuitBreakerConfig::default(),
         SseHub::default(),
+        10_000,
+        None,
     )
     .expect("build AppState");
     let app = build_app(state.clone());
@@ -222,7 +246,7 @@ async fn retries_dead_letter_replay_and_bulk_replay_flow() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     let ep_id = register_endpoint(&client, &base, &format!("http://{mock_addr}/hook")).await;
 
     let ev_resp = client
@@ -365,10 +389,11 @@ async fn retries_dead_letter_replay_and_bulk_replay_flow() {
     let d_other = Uuid::new_v4();
     for (did, eid) in [(d_match, ep_id), (d_other, other_ep)] {
         sqlx::query(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-             VALUES ($1, $2, $3, 'dead', 8, 8, 'http_5xx')",
+            "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+             VALUES ($1, $2, $3, $4, 'dead', 8, 8, 'http_5xx')",
         )
         .bind(did)
+        .bind(db.tenant_id)
         .bind(event_id)
         .bind(eid)
         .execute(&db.pool)
@@ -430,7 +455,7 @@ async fn fifty_concurrent_identical_idempotency_requests_create_exactly_one_even
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     register_endpoint(&client, &base, "https://example.com/hook").await;
 
@@ -553,7 +578,7 @@ async fn kill_worker_mid_delivery_loses_nothing_via_lease_recovery() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     register_endpoint(
         &client,
         &base,
@@ -719,7 +744,7 @@ async fn redis_down_and_flushed_loses_nothing() {
         shutdown_rx,
     ));
 
-    let client = Client::new();
+    let client = db.authed_client();
     let hz: Value = client
         .get(format!("{base}/healthz"))
         .send()
@@ -1040,7 +1065,7 @@ async fn graceful_shutdown_finishes_in_flight_delivery_before_exit() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     register_endpoint(&client, &base, &format!("http://{mock_addr}/inflight")).await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1117,7 +1142,7 @@ async fn retry_after_header_on_429_sets_bounded_next_retry_at_in_db() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     register_endpoint(&client, &base, &format!("http://{mock_addr}/rate-limited")).await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1215,7 +1240,7 @@ async fn retry_after_header_actually_delays_retry_attempt_until_elapsed() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     register_endpoint(
         &client,
         &base,
@@ -1311,7 +1336,7 @@ async fn idempotency_replay_conflict_empty_deliveries_and_best_effort_redis() {
     let dead_redis_url = format!("redis://127.0.0.1:{closed_port}");
 
     let (base, _state, server) = start_api(db.pool.clone(), &dead_redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     // Register one endpoint matching only "order.created".
     let ep_id = register_endpoint(&client, &base, "https://example.com/orders").await;
@@ -1485,7 +1510,7 @@ async fn failing_receiver_walks_pending_retrying_to_dead_with_retry_schedule_1_1
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     register_endpoint(&client, &base, &format!("http://{mock_addr}/always-fail")).await;
 
     // Parse RETRY_SCHEDULE_SECS=1,1,1 and dispatch an event first so initial 'pending' is observed.
@@ -1621,7 +1646,7 @@ async fn worker_concurrency_semaphore_bounds_in_flight_deliveries() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let client = db.authed_client();
     for _ in 0..5 {
         register_endpoint(&client, &base, &format!("http://{mock_addr}/bounded")).await;
     }
@@ -1690,24 +1715,28 @@ async fn single_replay_errors_and_attempt_preservation_with_wake_publish() {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     let ep_id = register_endpoint(&client, &base, "https://example.com/replay-states").await;
     let ev_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'replay.test', '{}'::jsonb)")
-        .bind(ev_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, tenant_id, type, payload) VALUES ($1, $2, 'replay.test', '{}'::jsonb)",
+    )
+    .bind(ev_id)
+    .bind(db.tenant_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     // Non-dead states must all return 409 invalid_state.
     for non_dead in ["pending", "delivering", "retrying", "succeeded", "blocked"] {
         let did = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-             VALUES ($1, $2, $3, $4, 1, 8, 'http_5xx')",
+            "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+             VALUES ($1, $2, $3, $4, $5, 1, 8, 'http_5xx')",
         )
         .bind(did)
+        .bind(db.tenant_id)
         .bind(ev_id)
         .bind(ep_id)
         .bind(non_dead)
@@ -1751,10 +1780,11 @@ async fn single_replay_errors_and_attempt_preservation_with_wake_publish() {
     // Seed a dead delivery with 2 historical attempts and subscribe to Redis wake channel.
     let dead_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, locked_until) \
-         VALUES ($1, $2, $3, 'dead', 2, 2, 'http_5xx', now() - interval '10 seconds')",
+        "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, locked_until) \
+         VALUES ($1, $2, $3, $4, 'dead', 2, 2, 'http_5xx', now() - interval '10 seconds')",
     )
     .bind(dead_id)
+    .bind(db.tenant_id)
     .bind(ev_id)
     .bind(ep_id)
     .execute(&db.pool)
@@ -1828,7 +1858,7 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     let ep_a = register_endpoint(&client, &base, "https://example.com/a").await;
     let ep_b = register_endpoint(&client, &base, "https://example.com/b").await;
@@ -1836,11 +1866,14 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
     let ev_old = Uuid::new_v4();
     let ev_new = Uuid::new_v4();
     for ev_id in [ev_old, ev_new] {
-        sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'bulk.test', '{}'::jsonb)")
-            .bind(ev_id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, tenant_id, type, payload) VALUES ($1, $2, 'bulk.test', '{}'::jsonb)",
+        )
+        .bind(ev_id)
+        .bind(db.tenant_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     }
 
     let now = Utc::now();
@@ -1860,10 +1893,11 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
         (d_retrying, ev_new, ep_a, "retrying", new_ts),
     ] {
         sqlx::query(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, created_at) \
-             VALUES ($1, $2, $3, $4, 8, 8, 'http_5xx', $5)",
+            "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 8, 8, 'http_5xx', $6)",
         )
         .bind(did)
+        .bind(db.tenant_id)
         .bind(eid)
         .bind(epid)
         .bind(state)
@@ -1945,10 +1979,11 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
     // Seed an attempt on a dead delivery, verify bulk replay preserves attempt history and publishes Redis wake-up.
     let d_with_attempt = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-         VALUES ($1, $2, $3, 'dead', 1, 1, 'http_5xx')",
+        "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         VALUES ($1, $2, $3, $4, 'dead', 1, 1, 'http_5xx')",
     )
     .bind(d_with_attempt)
+    .bind(db.tenant_id)
     .bind(ev_new)
     .bind(ep_b)
     .execute(&db.pool)
@@ -2009,10 +2044,11 @@ async fn bulk_replay_supports_each_filter_validation_errors_and_1000_limit() {
     // Verify 1000-row cap with empty filter `{}` when 1005 dead rows exist.
     let ids: Vec<Uuid> = (0..1005).map(|_| Uuid::new_v4()).collect();
     sqlx::query(
-        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-         SELECT id, $2, $3, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
+        "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         SELECT id, $2, $3, $4, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
     )
     .bind(&ids)
+    .bind(db.tenant_id)
     .bind(ev_old)
     .bind(ep_b)
     .execute(&db.pool)
@@ -2047,7 +2083,7 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     // Empty database returns all zeros and null oldest_pending_age_secs.
     let empty_stats: Value = client
@@ -2075,11 +2111,14 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
 
     let ep_id = register_endpoint(&client, &base, "https://example.com/stats").await;
     let ev_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'stats.test', '{}'::jsonb)")
-        .bind(ev_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, tenant_id, type, payload) VALUES ($1, $2, 'stats.test', '{}'::jsonb)",
+    )
+    .bind(ev_id)
+    .bind(db.tenant_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     let now = Utc::now();
     let samples = [
@@ -2092,10 +2131,11 @@ async fn stats_reports_all_five_states_and_oldest_pending_age_secs() {
     ];
     for (state, created_at) in samples {
         sqlx::query(
-            "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, created_at) \
-             VALUES ($1, $2, $3, $4, 0, 8, $5)",
+            "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 0, 8, $6)",
         )
         .bind(Uuid::new_v4())
+        .bind(db.tenant_id)
         .bind(ev_id)
         .bind(ep_id)
         .bind(state)
@@ -2144,7 +2184,7 @@ async fn malformed_idempotency_key_headers_return_422_validation_error() {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     let over_255 = "k".repeat(256);
     let invalid_cases: Vec<(&str, HeaderValue)> = vec![
@@ -2239,7 +2279,7 @@ async fn oversized_bodies_on_endpoints_events_and_bulk_replay_return_spec_envelo
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     // >2 MiB body on POST /v1/endpoints, POST /v1/events, and POST /v1/deliveries/replay
     // must be rejected cleanly with 400 bad_request JSON envelopes (no plain-text 413).
@@ -2296,23 +2336,27 @@ async fn concurrent_single_and_bulk_replay_races_do_not_double_replay() {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let (base, _state, server) = start_api(db.pool.clone(), &redis_url).await;
-    let client = Client::new();
+    let client = db.authed_client();
 
     let ep_id = register_endpoint(&client, &base, "https://example.com/replay-race").await;
     let ev_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO events (id, type, payload) VALUES ($1, 'race.test', '{}'::jsonb)")
-        .bind(ev_id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, tenant_id, type, payload) VALUES ($1, $2, 'race.test', '{}'::jsonb)",
+    )
+    .bind(ev_id)
+    .bind(db.tenant_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 
     // Part A: 16 concurrent single replays against the same dead delivery.
     let single_dead_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-         VALUES ($1, $2, $3, 'dead', 3, 3, 'http_5xx')",
+        "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         VALUES ($1, $2, $3, $4, 'dead', 3, 3, 'http_5xx')",
     )
     .bind(single_dead_id)
+    .bind(db.tenant_id)
     .bind(ev_id)
     .bind(ep_id)
     .execute(&db.pool)
@@ -2381,10 +2425,11 @@ async fn concurrent_single_and_bulk_replay_races_do_not_double_replay() {
     // Part B: 8 concurrent bulk replays over 10 dead deliveries for the same endpoint.
     let bulk_ids: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
     sqlx::query(
-        "INSERT INTO deliveries (id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
-         SELECT id, $2, $3, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
+        "INSERT INTO deliveries (id, tenant_id, event_id, endpoint_id, state, attempt_count, max_attempts, last_error_class) \
+         SELECT id, $2, $3, $4, 'dead', 8, 8, 'http_5xx' FROM UNNEST($1::uuid[]) AS id",
     )
     .bind(&bulk_ids)
+    .bind(db.tenant_id)
     .bind(ev_id)
     .bind(ep_id)
     .execute(&db.pool)

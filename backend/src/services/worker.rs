@@ -12,6 +12,7 @@ use crate::config::{CircuitBreakerConfig, SsrfConfig};
 use crate::models::{AttemptResponse, DeliveryResponse, EndpointCircuit};
 use crate::services::circuit;
 use crate::services::delivery::{DeliveryTarget, deliver_to_endpoint_with_ssrf};
+use crate::services::metrics;
 use crate::services::redis::RedisBus;
 use crate::services::retry::{RetryDecision, RetryInput, RetryPolicy, RetryRng, ThreadRetryRng};
 use crate::services::sse::SseHub;
@@ -85,6 +86,7 @@ impl WorkerConfig {
 #[derive(Debug, Clone, FromRow)]
 pub struct ClaimedDelivery {
     pub delivery_id: Uuid,
+    pub tenant_id: Uuid,
     pub event_id: Uuid,
     pub endpoint_id: Uuid,
     pub attempt_count: i32,
@@ -102,6 +104,7 @@ pub struct ClaimedDelivery {
 #[derive(Debug, FromRow)]
 struct ClaimedProbeEndpoint {
     id: Uuid,
+    tenant_id: Uuid,
     consecutive_failures: i32,
     circuit_open_until: Option<DateTime<Utc>>,
 }
@@ -166,11 +169,12 @@ pub async fn claim_deliveries_with_sse(
                  updated_at = now() \
              FROM due \
              WHERE d.id = due.id \
-             RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
+             RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
                        due.previous_state, due.recovered_lease, d.is_circuit_probe \
          ) \
          SELECT \
              c.id AS delivery_id, \
+             c.tenant_id, \
              c.event_id, \
              c.endpoint_id, \
              c.attempt_count, \
@@ -184,8 +188,8 @@ pub async fn claim_deliveries_with_sse(
              ev.payload AS event_data, \
              ev.created_at AS event_created_at \
          FROM claimed c \
-         INNER JOIN endpoints ep ON ep.id = c.endpoint_id \
-         INNER JOIN events ev ON ev.id = c.event_id",
+         INNER JOIN endpoints ep ON ep.id = c.endpoint_id AND ep.tenant_id = c.tenant_id \
+         INNER JOIN events ev ON ev.id = c.event_id AND ev.tenant_id = c.tenant_id",
     )
     .bind(limit_i64)
     .bind(lease_i64)
@@ -225,9 +229,9 @@ pub async fn claim_deliveries_with_sse(
                      circuit_probe_in_flight = true \
                  FROM eligible_ep \
                  WHERE ep.id = eligible_ep.id \
-                 RETURNING ep.id, ep.consecutive_failures, ep.circuit_open_until \
+                 RETURNING ep.id, ep.tenant_id, ep.consecutive_failures, ep.circuit_open_until \
              ) \
-             SELECT id, consecutive_failures, circuit_open_until FROM updated_ep",
+             SELECT id, tenant_id, consecutive_failures, circuit_open_until FROM updated_ep",
         )
         .bind(remaining_i64)
         .fetch_all(&mut *tx)
@@ -262,11 +266,12 @@ pub async fn claim_deliveries_with_sse(
                          updated_at = now() \
                      FROM due_probe \
                      WHERE d.id = due_probe.id \
-                     RETURNING d.id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
+                     RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.max_attempts, \
                                due_probe.previous_state, due_probe.recovered_lease, d.is_circuit_probe \
                  ) \
                  SELECT \
                      c.id AS delivery_id, \
+                     c.tenant_id, \
                      c.event_id, \
                      c.endpoint_id, \
                      c.attempt_count, \
@@ -280,8 +285,8 @@ pub async fn claim_deliveries_with_sse(
                      ev.payload AS event_data, \
                      ev.created_at AS event_created_at \
                  FROM claimed_probe c \
-                 INNER JOIN endpoints ep ON ep.id = c.endpoint_id \
-                 INNER JOIN events ev ON ev.id = c.event_id",
+                 INNER JOIN endpoints ep ON ep.id = c.endpoint_id AND ep.tenant_id = c.tenant_id \
+                 INNER JOIN events ev ON ev.id = c.event_id AND ev.tenant_id = c.tenant_id",
             )
             .bind(&ep_ids)
             .bind(lease_i64)
@@ -310,6 +315,7 @@ pub async fn claim_deliveries_with_sse(
                 for ep in probe_eps {
                     if claimed_ep_ids.contains(&ep.id) {
                         hub.publish_endpoint_circuit(
+                            ep.tenant_id,
                             ep.id,
                             &EndpointCircuit {
                                 state: "half_open".to_string(),
@@ -398,13 +404,16 @@ pub async fn process_claimed_delivery_with_context(
 ) -> Result<bool, sqlx::Error> {
     let attempt_no = claimed.attempt_count + 1;
     let signing_secrets: Vec<String> = sqlx::query_scalar(
-        "SELECT secret \
-         FROM endpoint_secrets \
-         WHERE endpoint_id = $1 \
-           AND (expires_at IS NULL OR expires_at > now()) \
-         ORDER BY created_at DESC, id DESC",
+        "SELECT es.secret \
+         FROM endpoint_secrets es \
+         INNER JOIN endpoints ep ON ep.id = es.endpoint_id \
+         WHERE es.endpoint_id = $1 \
+           AND ep.tenant_id = $2 \
+           AND (es.expires_at IS NULL OR es.expires_at > now()) \
+         ORDER BY es.created_at DESC, es.id DESC",
     )
     .bind(claimed.endpoint_id)
+    .bind(claimed.tenant_id)
     .fetch_all(pool)
     .await?;
 
@@ -431,6 +440,10 @@ pub async fn process_claimed_delivery_with_context(
     );
 
     let outcome = deliver_to_endpoint_with_ssrf(http, ssrf, &target).await;
+    metrics::record_delivery_attempt(
+        outcome.error_class,
+        f64::from(outcome.duration_ms.max(0)) / 1000.0,
+    );
     let now = Utc::now();
 
     let (next_state, next_attempt_at, next_retry_at) = match retry_policy.decide(
@@ -478,30 +491,31 @@ pub async fn process_claimed_delivery_with_context(
 
     let updated_delivery = sqlx::query_as::<_, DeliveryResponse>(
         "UPDATE deliveries \
-         SET state = $2, \
-             attempt_count = $3, \
-             next_attempt_at = $4, \
-             last_error_class = $5, \
+         SET state = $3, \
+             attempt_count = $4, \
+             next_attempt_at = $5, \
+             last_error_class = $6, \
              locked_until = NULL, \
              is_circuit_probe = false, \
              updated_at = now() \
-         WHERE id = $1 \
+         WHERE id = $1 AND tenant_id = $2 \
          RETURNING \
              id, \
              event_id, \
              endpoint_id, \
-             $6::text AS endpoint_url, \
+             $7::text AS endpoint_url, \
              state, \
              attempt_count, \
              max_attempts, \
              next_attempt_at, \
-             $7::int AS last_http_status, \
+             $8::int AS last_http_status, \
              last_error_class, \
-             $8::int AS last_duration_ms, \
+             $9::int AS last_duration_ms, \
              created_at, \
              updated_at",
     )
     .bind(claimed.delivery_id)
+    .bind(claimed.tenant_id)
     .bind(next_state)
     .bind(attempt_no)
     .bind(next_attempt_at)
@@ -524,10 +538,15 @@ pub async fn process_claimed_delivery_with_context(
     tx.commit().await?;
 
     if let Some(hub) = sse {
-        hub.publish_attempt_created(claimed.endpoint_id, claimed.delivery_id, &inserted_attempt);
-        hub.publish_delivery_updated(&updated_delivery);
+        hub.publish_attempt_created(
+            claimed.tenant_id,
+            claimed.endpoint_id,
+            claimed.delivery_id,
+            &inserted_attempt,
+        );
+        hub.publish_delivery_updated(claimed.tenant_id, &updated_delivery);
         if let Some(ref circuit) = circuit_update {
-            hub.publish_endpoint_circuit(claimed.endpoint_id, circuit);
+            hub.publish_endpoint_circuit(claimed.tenant_id, claimed.endpoint_id, circuit);
         }
     }
 
@@ -612,6 +631,7 @@ pub async fn run_worker(
                 false
             }
             Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                metrics::set_worker_in_flight(join_set.len());
                 if let Err(err) = res {
                     tracing::warn!(error = %err, "worker delivery task panicked");
                 }
@@ -654,6 +674,7 @@ pub async fn run_worker(
                             item,
                         );
                     }
+                    metrics::set_worker_in_flight(join_set.len());
                     // If we saturated available permits, more due rows may remain; wake immediately
                     // once a permit opens or on next loop if permits remain.
                     if count == available && semaphore.available_permits() > 0 {
@@ -676,8 +697,11 @@ pub async fn run_worker(
     let deadline = tokio::time::Instant::now() + config.shutdown_grace;
     while !join_set.is_empty() {
         match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            Ok(Some(Ok(()))) => {}
+            Ok(Some(Ok(()))) => {
+                metrics::set_worker_in_flight(join_set.len());
+            }
             Ok(Some(Err(err))) => {
+                metrics::set_worker_in_flight(join_set.len());
                 tracing::warn!(error = %err, "worker task panicked during shutdown");
             }
             Ok(None) => break,
@@ -691,6 +715,7 @@ pub async fn run_worker(
             }
         }
     }
+    metrics::set_worker_in_flight(0);
 
     sub_handle.abort();
     tracing::info!("worker stopped");

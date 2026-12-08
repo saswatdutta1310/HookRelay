@@ -8,19 +8,24 @@ use uuid::Uuid;
 use crate::config::DEFAULT_SSE_MAX_CLIENTS;
 use crate::error::AppError;
 use crate::models::{AttemptResponse, DeliveryResponse, EndpointCircuit, EventResponse};
+use crate::services::metrics;
 
 pub const DEFAULT_SSE_CHANNEL_CAPACITY: usize = 256;
 
 /// Internal broadcast payload published by routes and workers.
 #[derive(Debug, Clone)]
 pub struct SseBroadcastItem {
+    pub tenant_id: Uuid,
     pub event_name: &'static str,
     pub data_json: String,
     pub endpoint_ids: Vec<Uuid>,
 }
 
 impl SseBroadcastItem {
-    pub fn matches_filter(&self, filter_endpoint_id: Option<Uuid>) -> bool {
+    pub fn matches_filter(&self, tenant_id: Uuid, filter_endpoint_id: Option<Uuid>) -> bool {
+        if self.tenant_id != tenant_id {
+            return false;
+        }
         match filter_endpoint_id {
             None => true,
             Some(ep) => self.endpoint_ids.contains(&ep),
@@ -36,7 +41,8 @@ pub struct SseClientGuard {
 
 impl Drop for SseClientGuard {
     fn drop(&mut self) {
-        self.active_clients.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.active_clients.fetch_sub(1, Ordering::SeqCst);
+        metrics::set_sse_clients(prev.saturating_sub(1));
     }
 }
 
@@ -83,11 +89,12 @@ impl SseHub {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
                 if curr < max { Some(curr + 1) } else { None }
             });
-        if acquired.is_err() {
+        let Ok(prev) = acquired else {
             return Err(AppError::service_unavailable(format!(
                 "Maximum SSE client limit ({max}) reached"
             )));
-        }
+        };
+        metrics::set_sse_clients(prev + 1);
         Ok(SseClientGuard {
             rx: self.tx.subscribe(),
             active_clients: Arc::clone(&self.active_clients),
@@ -96,12 +103,14 @@ impl SseHub {
 
     fn publish<T: Serialize>(
         &self,
+        tenant_id: Uuid,
         event_name: &'static str,
         payload: &T,
         endpoint_ids: Vec<Uuid>,
     ) {
         if let Ok(data_json) = serde_json::to_string(payload) {
             let _ = self.tx.send(SseBroadcastItem {
+                tenant_id,
                 event_name,
                 data_json,
                 endpoint_ids,
@@ -109,12 +118,13 @@ impl SseHub {
         }
     }
 
-    pub fn publish_delivery_updated(&self, delivery: &DeliveryResponse) {
+    pub fn publish_delivery_updated(&self, tenant_id: Uuid, delivery: &DeliveryResponse) {
         #[derive(Serialize)]
         struct Payload<'a> {
             delivery: &'a DeliveryResponse,
         }
         self.publish(
+            tenant_id,
             "delivery.updated",
             &Payload { delivery },
             vec![delivery.endpoint_id],
@@ -123,6 +133,7 @@ impl SseHub {
 
     pub fn publish_attempt_created(
         &self,
+        tenant_id: Uuid,
         endpoint_id: Uuid,
         delivery_id: Uuid,
         attempt: &AttemptResponse,
@@ -133,6 +144,7 @@ impl SseHub {
             attempt: &'a AttemptResponse,
         }
         self.publish(
+            tenant_id,
             "attempt.created",
             &Payload {
                 delivery_id,
@@ -142,13 +154,19 @@ impl SseHub {
         );
     }
 
-    pub fn publish_endpoint_circuit(&self, endpoint_id: Uuid, circuit: &EndpointCircuit) {
+    pub fn publish_endpoint_circuit(
+        &self,
+        tenant_id: Uuid,
+        endpoint_id: Uuid,
+        circuit: &EndpointCircuit,
+    ) {
         #[derive(Serialize)]
         struct Payload<'a> {
             endpoint_id: Uuid,
             circuit: &'a EndpointCircuit,
         }
         self.publish(
+            tenant_id,
             "endpoint.circuit",
             &Payload {
                 endpoint_id,
@@ -158,12 +176,22 @@ impl SseHub {
         );
     }
 
-    pub fn publish_event_created(&self, event: &EventResponse, matched_endpoint_ids: Vec<Uuid>) {
+    pub fn publish_event_created(
+        &self,
+        tenant_id: Uuid,
+        event: &EventResponse,
+        matched_endpoint_ids: Vec<Uuid>,
+    ) {
         #[derive(Serialize)]
         struct Payload<'a> {
             event: &'a EventResponse,
         }
-        self.publish("event.created", &Payload { event }, matched_endpoint_ids);
+        self.publish(
+            tenant_id,
+            "event.created",
+            &Payload { event },
+            matched_endpoint_ids,
+        );
     }
 }
 
@@ -191,9 +219,12 @@ mod tests {
         let hub = SseHub::with_capacity(10, 2);
         let mut g = hub.try_subscribe().expect("sub");
 
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
         let ep1 = Uuid::new_v4();
         let ep2 = Uuid::new_v4();
         hub.publish_endpoint_circuit(
+            t1,
             ep1,
             &EndpointCircuit {
                 state: "open".to_string(),
@@ -202,6 +233,7 @@ mod tests {
             },
         );
         hub.publish_endpoint_circuit(
+            t1,
             ep2,
             &EndpointCircuit {
                 state: "closed".to_string(),
@@ -210,6 +242,7 @@ mod tests {
             },
         );
         hub.publish_endpoint_circuit(
+            t1,
             ep1,
             &EndpointCircuit {
                 state: "closed".to_string(),
@@ -221,10 +254,12 @@ mod tests {
         let err = g.rx.recv().await.unwrap_err();
         assert!(matches!(err, broadcast::error::RecvError::Lagged(_)));
         let item_ep2 = g.rx.recv().await.unwrap();
-        assert!(item_ep2.matches_filter(Some(ep2)));
-        assert!(!item_ep2.matches_filter(Some(ep1)));
+        assert!(item_ep2.matches_filter(t1, Some(ep2)));
+        assert!(!item_ep2.matches_filter(t1, Some(ep1)));
+        assert!(!item_ep2.matches_filter(t2, Some(ep2)));
         let item_ep1 = g.rx.recv().await.unwrap();
-        assert!(item_ep1.matches_filter(Some(ep1)));
-        assert!(!item_ep1.matches_filter(Some(ep2)));
+        assert!(item_ep1.matches_filter(t1, Some(ep1)));
+        assert!(!item_ep1.matches_filter(t1, Some(ep2)));
+        assert!(!item_ep1.matches_filter(t2, None));
     }
 }
