@@ -8,7 +8,7 @@ All numbers below are verbatim output measured by [`tools/bench`](../tools/bench
 - **CPU**: 16 cores (`12th Gen Intel(R) Core(TM) i7-12650H`)
 - **Memory**: `23,657 MiB` RAM
 - **Rust toolchain (benchmark runner)**: `rustc 1.100.1 (20ddd0171 2026-11-25)` (`--release`)
-- **Commit**: `ff527b9`
+- **Commit**: `4bd5780` (with local H2–H6 backend hardening in `backend/`)
 - **Services**: `postgres:16-alpine`, `redis:7`, `hookrelay-backend`, `hookrelay-receiver` (`docker-compose.yml` `--profile app`)
 
 ## Method & Configuration
@@ -60,8 +60,8 @@ docker compose --profile app down
 ```markdown
 ## Benchmark Run Summary
 
-- Generated: `2026-12-08T13:09:58.154357473+00:00`
-- Commit: `ff527b9`
+- Generated: `2026-12-08T13:28:05.805476335+00:00`
+- Commit: `4bd5780`
 - Host: `linux/x86_64` · 16 cores (`12th Gen Intel(R) Core(TM) i7-12650H`) · 23657 MiB RAM
 - Rustc: `rustc 1.100.1 (20ddd0171 2026-11-25)`
 - Concurrency: `16` · Runs: `3` (reporting median)
@@ -70,10 +70,10 @@ docker compose --profile app down
 
 | Metric | Median |
 | --- | --- |
-| Ingest throughput | 7849.6 req/s |
-| Ingest latency p50 / p95 / p99 | 1.52 ms / 4.16 ms / 5.27 ms |
-| End-to-end delivery throughput | 1160.9 deliveries/s |
-| Chaos phase elapsed (30% fail, zero lost) | 7.67 s (passed: `true`) |
+| Ingest throughput | 8281.5 req/s |
+| Ingest latency p50 / p95 / p99 | 1.57 ms / 4.26 ms / 5.92 ms |
+| End-to-end delivery throughput | 834.8 deliveries/s |
+| Chaos phase elapsed (30% fail, zero lost) | 5.54 s (passed: `true`) |
 
 ### Per-Run Details
 
@@ -81,25 +81,25 @@ docker compose --profile app down
 
 | Run | Requests | Succeeded | 429 | Errors | Elapsed (s) | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1000 | 1000 | 0 | 0 | 0.12 | 8334.2 | 1.48 | 2.34 | 25.95 |
-| 2 | 1000 | 1000 | 0 | 0 | 0.13 | 7452.6 | 1.63 | 4.16 | 5.14 |
-| 3 | 1000 | 1000 | 0 | 0 | 0.13 | 7849.6 | 1.52 | 4.39 | 5.27 |
+| 1 | 1000 | 1000 | 0 | 0 | 0.11 | 8990.1 | 1.48 | 2.19 | 11.53 |
+| 2 | 1000 | 1000 | 0 | 0 | 0.12 | 8281.5 | 1.61 | 4.26 | 5.92 |
+| 3 | 1000 | 1000 | 0 | 0 | 0.13 | 7756.7 | 1.57 | 4.48 | 4.92 |
 
 #### Phase 2: End-to-End Delivery (In-Process Counting Receiver)
 
 | Run | Events | Delivered | In-Process Hits | Elapsed (s) | Throughput (del/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 300 | 300 | 300 | 0.25 | 1214.5 |
-| 2 | 300 | 300 | 300 | 0.27 | 1097.3 |
-| 3 | 300 | 300 | 300 | 0.26 | 1160.9 |
+| 1 | 300 | 300 | 300 | 0.37 | 818.9 |
+| 2 | 300 | 300 | 300 | 0.26 | 1175.6 |
+| 3 | 300 | 300 | 300 | 0.36 | 834.8 |
 
 #### Phase 3: Chaos Invariant (30% Failure Rate)
 
 | Run | Events | Succeeded | Dead | Lost | Elapsed (s) | Invariant |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| 1 | 100 | 100 | 0 | 0 | 7.67 | PASS |
-| 2 | 100 | 100 | 0 | 0 | 7.60 | PASS |
-| 3 | 100 | 100 | 0 | 0 | 11.58 | PASS |
+| 1 | 100 | 100 | 0 | 0 | 5.29 | PASS |
+| 2 | 100 | 100 | 0 | 0 | 5.59 | PASS |
+| 3 | 100 | 100 | 0 | 0 | 5.54 | PASS |
 ```
 
 ## Limitations

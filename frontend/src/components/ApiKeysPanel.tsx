@@ -144,7 +144,7 @@ export function ApiKeysPanel({
               disabled={creating}
               aria-invalid={nameError ? 'true' : undefined}
               aria-describedby={nameError ? nameErrorId : undefined}
-              className="min-w-[220px] flex-1 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-1.5 text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
+              className="min-w-0 flex-1 basis-52 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-1.5 text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
             />
             <button
               type="submit"
@@ -262,9 +262,13 @@ export function ApiKeysPanel({
             Loading API keys...
           </p>
         ) : keys.length === 0 ? (
-          <p className="px-4 py-6 text-center text-xs text-[var(--hr-text-subtle)]">
-            No API keys found.
-          </p>
+          <div className="flex flex-col items-center justify-center px-4 py-8 text-center">
+            <KeyRound className="h-6 w-6 text-[var(--hr-text-subtle)]" aria-hidden="true" />
+            <p className="mt-2 text-xs font-medium text-[var(--hr-text)]">No API keys found</p>
+            <p className="mt-0.5 text-[11px] text-[var(--hr-text-subtle)]">
+              Create a tenant API key above to authenticate API requests.
+            </p>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table
