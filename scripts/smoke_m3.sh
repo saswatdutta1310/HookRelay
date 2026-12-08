@@ -36,6 +36,7 @@ Options:
 
 Environment variables:
   HOOKRELAY_URL             Base URL of a running backend (default: http://127.0.0.1:8080)
+  HOOKRELAY_API_KEY         Optional Bearer API key (auto-provisioned via admin CLI if unset)
   SMOKE_SPAWN_BACKEND       Set to true to behave like --spawn-backend
   SMOKE_CB_THRESHOLD        Failure count needed to trip the breaker (default: 3 with --spawn-backend, 5 otherwise)
   SMOKE_WAIT_TIMEOUT_SECS   Max seconds to wait for async worker transitions (default: 30)
@@ -83,6 +84,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 MOCK_PID=""
 BACKEND_PID=""
+API_KEY="${HOOKRELAY_API_KEY:-}"
+SKIP_AUTH=0
 
 cleanup() {
   local exit_code=$?
@@ -118,13 +121,20 @@ request() {
   local resp_file="$TMP_DIR/response.json"
   local curl_exit=0
 
+  local auth_args=()
+  if [[ "$SKIP_AUTH" -eq 0 && -n "$API_KEY" && "$url" == "$BASE_URL/v1/"* ]]; then
+    auth_args=(-H "Authorization: Bearer $API_KEY")
+  fi
+
   if [[ -n "$body" ]]; then
     HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
       -H 'content-type: application/json' \
+      "${auth_args[@]}" \
       --data "$body" \
       "$url")" || curl_exit=$?
   else
     HTTP_STATUS="$(curl -sS -o "$resp_file" -w '%{http_code}' -X "$method" \
+      "${auth_args[@]}" \
       "$url")" || curl_exit=$?
   fi
 
@@ -269,8 +279,25 @@ MOCK_PORT="$(cat "$MOCK_PORT_FILE")"
 MOCK_URL="http://127.0.0.1:${MOCK_PORT}/r/m3"
 log "Ephemeral receiver listening at $MOCK_URL"
 
-# 1. Health & stats
-log "1. Checking GET /healthz and GET /v1/stats"
+RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+if [[ -z "$API_KEY" ]]; then
+  DATABASE_URL="${DATABASE_URL:-postgres://hookrelay:hookrelay@localhost:5432/hookrelay}"
+  ADMIN_OUT=""
+  if [[ -x "$REPO_ROOT/backend/target/debug/hookrelay" ]]; then
+    ADMIN_OUT="$(DATABASE_URL="$DATABASE_URL" "$REPO_ROOT/backend/target/debug/hookrelay" admin create-tenant --name "smoke-m3-${RUN_ID}")"
+  elif [[ -x "$REPO_ROOT/backend/target/release/hookrelay" ]]; then
+    ADMIN_OUT="$(DATABASE_URL="$DATABASE_URL" "$REPO_ROOT/backend/target/release/hookrelay" admin create-tenant --name "smoke-m3-${RUN_ID}")"
+  elif command -v cargo >/dev/null 2>&1 && [[ -f "$REPO_ROOT/backend/Cargo.toml" ]]; then
+    ADMIN_OUT="$(cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" cargo run --quiet -- admin create-tenant --name "smoke-m3-${RUN_ID}")"
+  else
+    fail "HOOKRELAY_API_KEY is not set and no hookrelay admin binary is available to provision a tenant"
+  fi
+  API_KEY="$(printf '%s\n' "$ADMIN_OUT" | awk -F= '/^api_key=/{print $2}')"
+  [[ -n "$API_KEY" ]] || fail "failed to provision API key via admin create-tenant"
+fi
+
+# 1. Health, auth, & stats
+log "1. Checking GET /healthz, bearer auth, and GET /v1/stats"
 request GET "$BASE_URL/healthz"
 assert_status 200 "GET /healthz"
 python3 - "$HTTP_BODY" <<'PY'
@@ -278,6 +305,12 @@ import json, sys
 body = json.loads(sys.argv[1])
 assert body == {"status": "ok", "redis": "up"}, f"unexpected healthz: {body}"
 PY
+
+SKIP_AUTH=1 request GET "$BASE_URL/v1/me"
+assert_status 401 "unauthenticated GET /v1/me"
+SKIP_AUTH=0
+request GET "$BASE_URL/v1/me"
+assert_status 200 "authenticated GET /v1/me"
 
 request GET "$BASE_URL/v1/stats"
 assert_status 200 "GET /v1/stats"

@@ -140,7 +140,7 @@ pub async fn claim_deliveries_with_sse(
                     (d.state = 'delivering') AS recovered_lease, \
                     (d.state = 'delivering' AND d.is_circuit_probe) AS probe_flag \
              FROM deliveries d \
-             INNER JOIN endpoints ep ON ep.id = d.endpoint_id \
+             INNER JOIN endpoints ep ON ep.id = d.endpoint_id AND ep.tenant_id = d.tenant_id \
              WHERE ep.status <> 'disabled' \
                AND ( \
                    ( \
@@ -213,6 +213,7 @@ pub async fn claim_deliveries_with_sse(
                    AND EXISTS ( \
                        SELECT 1 FROM deliveries d \
                        WHERE d.endpoint_id = ep.id \
+                         AND d.tenant_id = ep.tenant_id \
                          AND ( \
                              (d.state IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())) \
                              OR (d.state = 'delivering' AND d.locked_until < now()) \
@@ -239,16 +240,18 @@ pub async fn claim_deliveries_with_sse(
 
         if !probe_eps.is_empty() {
             let ep_ids: Vec<Uuid> = probe_eps.iter().map(|ep| ep.id).collect();
+            let ep_tenant_ids: Vec<Uuid> = probe_eps.iter().map(|ep| ep.tenant_id).collect();
             let probe_deliveries = sqlx::query_as::<_, ClaimedDelivery>(
                 "WITH due_probe AS ( \
                      SELECT chosen.id, \
                             chosen.state AS previous_state, \
                             (chosen.state = 'delivering') AS recovered_lease \
-                     FROM UNNEST($1::uuid[]) AS ep_list(id) \
+                     FROM UNNEST($1::uuid[], $2::uuid[]) AS ep_list(id, tenant_id) \
                      CROSS JOIN LATERAL ( \
                          SELECT d.id, d.state \
                          FROM deliveries d \
                          WHERE d.endpoint_id = ep_list.id \
+                           AND d.tenant_id = ep_list.tenant_id \
                            AND ( \
                                (d.state IN ('pending', 'retrying') AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= now())) \
                                OR (d.state = 'delivering' AND d.locked_until < now()) \
@@ -261,7 +264,7 @@ pub async fn claim_deliveries_with_sse(
                  claimed_probe AS ( \
                      UPDATE deliveries d \
                      SET state = 'delivering', \
-                         locked_until = now() + ($2::bigint * interval '1 second'), \
+                         locked_until = now() + ($3::bigint * interval '1 second'), \
                          is_circuit_probe = true, \
                          updated_at = now() \
                      FROM due_probe \
@@ -289,6 +292,7 @@ pub async fn claim_deliveries_with_sse(
                  INNER JOIN events ev ON ev.id = c.event_id AND ev.tenant_id = c.tenant_id",
             )
             .bind(&ep_ids)
+            .bind(&ep_tenant_ids)
             .bind(lease_i64)
             .fetch_all(&mut *tx)
             .await?;

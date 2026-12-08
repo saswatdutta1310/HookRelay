@@ -1545,4 +1545,94 @@ mod tests {
             assert_eq!((allowed, cat), (expected_allowed, expected_cat), "{ip_str}");
         }
     }
+
+    #[tokio::test]
+    async fn ssrf_allow_hosts_exact_matching_and_invariants() {
+        let mut map = HashMap::new();
+        map.insert(
+            "receiver".to_string(),
+            Ok(vec!["127.0.0.1".parse().unwrap()]),
+        );
+        map.insert(
+            "sub.receiver".to_string(),
+            Ok(vec!["127.0.0.1".parse().unwrap()]),
+        );
+        map.insert(
+            "receiver.evil.com".to_string(),
+            Ok(vec!["127.0.0.1".parse().unwrap()]),
+        );
+        map.insert(
+            "cgnat-allow".to_string(),
+            Ok(vec!["100.64.0.1".parse().unwrap()]),
+        );
+        map.insert(
+            "linklocal-allow".to_string(),
+            Ok(vec!["169.254.10.1".parse().unwrap()]),
+        );
+        let lookup: Arc<dyn DnsLookup> = Arc::new(StaticDnsLookup {
+            records: Mutex::new(map),
+        });
+
+        let guard = SsrfGuard::with_lookup(
+            SsrfConfig {
+                allowed_ports: vec![80, 443],
+                allow_private_targets: false,
+                require_https: false,
+                allow_hosts: vec![
+                    "receiver".to_string(),
+                    "cgnat-allow".to_string(),
+                    "linklocal-allow".to_string(),
+                    "127.0.0.1".to_string(),
+                ],
+            },
+            Arc::clone(&lookup),
+        );
+
+        assert!(guard.is_host_allowlisted("receiver"));
+        assert!(guard.is_host_allowlisted("RECEIVER."));
+        assert!(!guard.is_host_allowlisted("sub.receiver"));
+        assert!(!guard.is_host_allowlisted("receiver.evil.com"));
+
+        // Exact allowlisted hostname is permitted even on non-80/443 port when ALLOW_PRIVATE_TARGETS=false.
+        let ok = guard.check_url("http://RECEIVER.:9000/hook").await;
+        assert!(ok.allowed, "expected allowlisted host allowed: {ok:?}");
+
+        // Non-exact subdomain/suffix hosts and IP literals are NOT bypassed.
+        assert!(
+            !guard
+                .check_url("http://sub.receiver:9000/hook")
+                .await
+                .allowed
+        );
+        assert!(
+            !guard
+                .check_url("http://receiver.evil.com/hook")
+                .await
+                .allowed
+        );
+        assert!(!guard.check_url("http://127.0.0.1:9000/hook").await.allowed);
+
+        // Link-local and CGNAT remain strictly blocked even for allowlisted hostnames.
+        let cgnat = guard.check_url("http://cgnat-allow/hook").await;
+        assert!(!cgnat.allowed);
+        assert_eq!(cgnat.category, Some(SsrfCategory::Cgnat));
+
+        let link_local = guard.check_url("http://linklocal-allow/hook").await;
+        assert!(!link_local.allowed);
+        assert_eq!(link_local.category, Some(SsrfCategory::LinkLocal));
+
+        // SSRF_REQUIRE_HTTPS=true still blocks http:// even on allowlisted hostnames.
+        let https_guard = SsrfGuard::with_lookup(
+            SsrfConfig {
+                allowed_ports: vec![80, 443],
+                allow_private_targets: false,
+                require_https: true,
+                allow_hosts: vec!["receiver".to_string()],
+            },
+            lookup,
+        );
+        let http_blocked = https_guard.check_url("http://receiver:9000/hook").await;
+        assert!(!http_blocked.allowed);
+        assert_eq!(http_blocked.category, Some(SsrfCategory::BadScheme));
+    }
 }

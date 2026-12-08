@@ -14,8 +14,10 @@ use tokio::sync::watch;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
-use hookrelay::services::auth::create_tenant_with_key;
+use hookrelay::services::auth::{create_tenant_with_key, hash_api_key};
 use hookrelay::services::retry::RetryPolicy;
 use hookrelay::services::sse::SseHub;
 use hookrelay::services::ssrf::SsrfGuard;
@@ -358,6 +360,17 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         !logs.contains(&provisioned.key) && !logs.contains("hrk_"),
         "API key leaked into logs: {logs}"
     );
+    let key_digest = hash_api_key(&provisioned.key);
+    for encoded_hash in [
+        hex::encode(key_digest),
+        STANDARD.encode(key_digest),
+        URL_SAFE_NO_PAD.encode(key_digest),
+    ] {
+        assert!(
+            !logs.contains(&encoded_hash),
+            "API key hash leaked into logs: {logs}"
+        );
+    }
     assert!(
         !logs.contains(payload_canary),
         "event payload canary leaked into logs: {logs}"

@@ -28,7 +28,7 @@ use crate::models::{
     EventResponse, HealthResponse, ListQuery, MeResponse, PageResponse, RotateSecretRequest,
     RotateSecretResponse, SsrfCheckRequest, StatsResponse,
 };
-use crate::services::auth::{self, AuthContext};
+use crate::services::auth::{self, TenantContext};
 use crate::services::ssrf::SsrfCheckResponse;
 use crate::services::{endpoints, events, metrics, openapi, ratelimit};
 
@@ -99,8 +99,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/metrics", get(metrics_handler))
         .merge(authed_v1)
         .merge(SwaggerUi::new("/docs").url("/openapi.json", openapi::api_doc()))
-        .layer(middleware::from_fn(http_metrics_middleware))
         .fallback(not_found_fallback)
+        .layer(middleware::from_fn(http_metrics_middleware))
 }
 
 async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response {
@@ -130,33 +130,37 @@ async fn auth_and_rate_limit_middleware(
     let auth_header = request
         .headers()
         .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
+        .map(|v| v.to_str().unwrap_or(""));
 
-    let auth_ctx =
+    let tenant_ctx =
         auth::authenticate_bearer(&state.db, &state.last_used_throttle, auth_header).await?;
-    let decision =
-        ratelimit::check_rate_limit(&state.redis, auth_ctx.api_key_id, state.rate_limit_per_sec)
-            .await;
+    let decision = ratelimit::check_rate_limit(
+        &state.redis,
+        tenant_ctx.api_key_id,
+        state.rate_limit_per_sec,
+    )
+    .await;
 
     if !decision.allowed {
-        return Err(AppError::rate_limited(decision.retry_after_secs));
+        let mut resp = AppError::rate_limited(decision.retry_after_secs).into_response();
+        apply_rate_limit_headers(resp.headers_mut(), decision);
+        return Ok(resp);
     }
 
-    request.extensions_mut().insert(auth_ctx);
+    request.extensions_mut().insert(tenant_ctx);
     let mut response = next.run(request).await;
-
-    if let Ok(limit_val) = HeaderValue::from_str(&decision.limit.to_string()) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static("ratelimit-limit"), limit_val);
-    }
-    if let Ok(rem_val) = HeaderValue::from_str(&decision.remaining.to_string()) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static("ratelimit-remaining"), rem_val);
-    }
+    apply_rate_limit_headers(response.headers_mut(), decision);
 
     Ok(response)
+}
+
+fn apply_rate_limit_headers(headers: &mut HeaderMap, decision: ratelimit::RateLimitDecision) {
+    if let Ok(limit_val) = HeaderValue::from_str(&decision.limit.to_string()) {
+        headers.insert(HeaderName::from_static("ratelimit-limit"), limit_val);
+    }
+    if let Ok(rem_val) = HeaderValue::from_str(&decision.remaining.to_string()) {
+        headers.insert(HeaderName::from_static("ratelimit-remaining"), rem_val);
+    }
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -178,6 +182,10 @@ async fn metrics_handler(
             tok.len() == expected.len() && bool::from(tok.as_bytes().ct_eq(expected.as_bytes()))
         });
         if !ok {
+            tracing::debug!(
+                reason = "invalid_or_missing_metrics_token",
+                "metrics request rejected"
+            );
             return Err(AppError::unauthorized());
         }
     }
@@ -191,13 +199,13 @@ async fn metrics_handler(
     Ok(response)
 }
 
-async fn get_me(Extension(auth): Extension<AuthContext>) -> Json<MeResponse> {
+async fn get_me(Extension(auth): Extension<TenantContext>) -> Json<MeResponse> {
     Json(auth.to_me_response())
 }
 
 async fn create_api_key(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiJson(payload): ApiJson<CreateApiKeyRequest>,
 ) -> Result<(StatusCode, Json<CreateApiKeyResponse>), AppError> {
     let created = auth::create_api_key(&state.db, auth.tenant_id, payload).await?;
@@ -206,7 +214,7 @@ async fn create_api_key(
 
 async fn list_api_keys(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<PageResponse<ApiKeyResponse>>, AppError> {
     let page = auth::list_api_keys(&state.db, auth.tenant_id, query).await?;
@@ -215,7 +223,7 @@ async fn list_api_keys(
 
 async fn revoke_api_key(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     let key_id = parse_uuid(&id, "api_key")?;
@@ -225,7 +233,7 @@ async fn revoke_api_key(
 
 async fn create_endpoint(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiJson(payload): ApiJson<CreateEndpointRequest>,
 ) -> Result<(StatusCode, Json<CreateEndpointResponse>), AppError> {
     let created =
@@ -235,7 +243,7 @@ async fn create_endpoint(
 
 async fn list_endpoints(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<PageResponse<EndpointResponse>>, AppError> {
     let page = endpoints::list_endpoints(&state.db, auth.tenant_id, query).await?;
@@ -244,7 +252,7 @@ async fn list_endpoints(
 
 async fn get_endpoint(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<EndpointResponse>, AppError> {
     let endpoint_id = parse_uuid(&id, "endpoint")?;
@@ -254,7 +262,7 @@ async fn get_endpoint(
 
 async fn rotate_endpoint_secret(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
     OptionalApiJson(payload): OptionalApiJson<RotateSecretRequest>,
 ) -> Result<Json<RotateSecretResponse>, AppError> {
@@ -266,7 +274,7 @@ async fn rotate_endpoint_secret(
 
 async fn reset_endpoint_circuit(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<EndpointResponse>, AppError> {
     let endpoint_id = parse_uuid(&id, "endpoint")?;
@@ -303,7 +311,7 @@ async fn check_ssrf(
 
 async fn stream_events(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiQuery(query): ApiQuery<StreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     let filter_endpoint_id = match query.endpoint_id.as_deref().map(str::trim) {
@@ -364,7 +372,7 @@ async fn stream_events(
 
 async fn create_event(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     headers: HeaderMap,
     ApiJson(payload): ApiJson<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<CreateEventResponse>), AppError> {
@@ -399,7 +407,7 @@ async fn create_event(
 
 async fn list_events(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<PageResponse<EventListItemResponse>>, AppError> {
     let page = events::list_events(&state.db, auth.tenant_id, query).await?;
@@ -408,7 +416,7 @@ async fn list_events(
 
 async fn get_event(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<EventResponse>, AppError> {
     let event_id = parse_uuid(&id, "event")?;
@@ -418,7 +426,7 @@ async fn get_event(
 
 async fn list_deliveries(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiQuery(query): ApiQuery<DeliveryListQuery>,
 ) -> Result<Json<PageResponse<DeliveryResponse>>, AppError> {
     let page = events::list_deliveries(&state.db, auth.tenant_id, query).await?;
@@ -427,7 +435,7 @@ async fn list_deliveries(
 
 async fn get_delivery(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<DeliveryResponse>, AppError> {
     let delivery_id = parse_uuid(&id, "delivery")?;
@@ -437,7 +445,7 @@ async fn get_delivery(
 
 async fn list_delivery_attempts(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<DataResponse<AttemptResponse>>, AppError> {
     let delivery_id = parse_uuid(&id, "delivery")?;
@@ -447,7 +455,7 @@ async fn list_delivery_attempts(
 
 async fn replay_delivery(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<DeliveryResponse>, AppError> {
     let delivery_id = parse_uuid(&id, "delivery")?;
@@ -463,7 +471,7 @@ async fn replay_delivery(
 
 async fn bulk_replay_deliveries(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
     ApiJson(payload): ApiJson<BulkReplayRequest>,
 ) -> Result<Json<BulkReplayResponse>, AppError> {
     let result =
@@ -477,7 +485,7 @@ async fn bulk_replay_deliveries(
 
 async fn get_stats(
     State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<TenantContext>,
 ) -> Result<Json<StatsResponse>, AppError> {
     let stats = events::get_stats(&state.db, auth.tenant_id).await?;
     Ok(Json(stats))
