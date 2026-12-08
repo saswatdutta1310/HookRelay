@@ -579,3 +579,27 @@
   - `npm --prefix frontend test -- --run` -> passed (11 test files, 51/51 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Ready for Task J3 when sent.
+
+## Task J3: Frontend/Receiver Dockerfiles, SSE-Safe Nginx Proxy, Prometheus/Grafana Provisioning, and MIT License
+- **Status**: Completed
+- **Skills used**: `docker-expert`, `container-security-hardening`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Verified and updated [frontend/Dockerfile](file:///home/dutta/hookrelay/frontend/Dockerfile) (`node:22-alpine` multi-stage build -> `nginx:1.27-alpine`, non-root `USER nginx` (`uid=101`), PID moved to `/tmp/nginx.pid`, stripped root-only `user` directive so nginx starts cleanly without warnings) and [frontend/nginx.conf](file:///home/dutta/hookrelay/frontend/nginx.conf):
+    - Proxies `/v1/stream`, `/v1`, `/healthz`, `/docs`, and `/openapi.json` to `http://backend:8080`.
+    - Configured deferred upstream DNS resolution (`resolver 127.0.0.11 valid=30s ipv6=off; set $backend_upstream http://backend:8080;`) so the frontend container boots cleanly standalone without failing at startup when `backend` is absent while dynamically resolving `backend:8080` on Docker networks.
+    - Configured `/v1/stream` with `proxy_buffering off`, `proxy_cache off`, `proxy_http_version 1.1`, `proxy_set_header Connection ""`, `chunked_transfer_encoding on`, `proxy_read_timeout 3600s`, `Cache-Control: no-cache`, and `X-Accel-Buffering: no`.
+  - Verified [tools/receiver/Dockerfile](file:///home/dutta/hookrelay/tools/receiver/Dockerfile) (`rust:1-bookworm` builder -> `debian:bookworm-slim` runtime, non-root `USER receiver` `uid=10002`).
+  - Verified [deploy/prometheus.yml](file:///home/dutta/hookrelay/deploy/prometheus.yml), [deploy/grafana/provisioning/datasources/prometheus.yml](file:///home/dutta/hookrelay/deploy/grafana/provisioning/datasources/prometheus.yml), [deploy/grafana/provisioning/dashboards/dashboards.yml](file:///home/dutta/hookrelay/deploy/grafana/provisioning/dashboards/dashboards.yml), and updated [deploy/grafana/dashboards/hookrelay.json](file:///home/dutta/hookrelay/deploy/grafana/dashboards/hookrelay.json) (added explicit `hookrelay_rate_limited_total` count series alongside `rate(hookrelay_rate_limited_total[1m])` and verified all metrics match `backend/src/services/metrics.rs`: `hookrelay_http_requests_total`, `hookrelay_http_request_duration_seconds_bucket`, `hookrelay_delivery_attempts_total`, `hookrelay_delivery_attempt_duration_seconds_bucket`, `hookrelay_deliveries`, `hookrelay_oldest_pending_age_seconds`, `hookrelay_circuits_open`, `hookrelay_worker_in_flight`, `hookrelay_sse_clients`, `hookrelay_rate_limited_total`, `hookrelay_redis_errors_total`).
+  - Verified MIT [LICENSE](file:///home/dutta/hookrelay/LICENSE).
+- **Real Docker Build & Run Summary**:
+  - `docker build -t hookrelay-frontend:j3 ./frontend` -> built cleanly (`16/16` steps, `75.3MB`, `uid=101(nginx)`).
+  - `docker build -t hookrelay-receiver:j3 ./tools/receiver` -> built cleanly (`17/17` steps, `141MB`, `uid=10002(receiver)`).
+  - Runtime checks: `nginx -t` passed; `GET http://127.0.0.1:18080/` returned `HTTP/1.1 200 OK` with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Content-Security-Policy`; bridge-network proxy check to `backend:8080` returned `Cache-Control: no-cache` and `X-Accel-Buffering: no` on `/v1/stream`; receiver returned `{"status":"ok"}` on `/ok` and recorded it on `/received`.
+- **Assumptions**:
+  - Used Docker embedded DNS `127.0.0.11` with variable-based `proxy_pass $backend_upstream` in `frontend/nginx.conf` so standalone `docker run` does not crash at startup with `host not found in upstream "backend"` while Docker Compose resolves `backend:8080` at request time.
+- **Quality gates**:
+  - `python3` JSON/YAML validation (`deploy/prometheus.yml`, `deploy/grafana/**`) -> passed
+  - `frontend`: `npm run lint` -> passed; `npm run typecheck` -> passed; `npm test -- --run` -> passed (11 files, 51/51 tests); `npm run build` -> passed
+  - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (10/10 tests)
+- **Next task**: Ready for Task J4 when sent.
