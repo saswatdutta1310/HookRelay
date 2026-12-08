@@ -3,7 +3,7 @@
 HookRelay is a self-hosted webhook delivery gateway and observability console.
 Producers `POST` JSON events to HookRelay; the gateway delivers them asynchronously to registered HTTP/HTTPS endpoints (at-least-once delivery), signs every attempt with Standard Webhooks (`whsec_` HMAC-SHA256 + secret rotation overlap), guards outbound connections against SSRF with DNS pinning, protects unhealthy destinations with durable per-endpoint circuit breakers, retries failures with exponential backoff and full jitter, routes exhausted deliveries to a dead-letter state (`dead`) with one-click or bulk replay, and streams live updates via SSE into a React console.
 
-> **Milestone 3 (Secure & Resilient Delivery)**: Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature` with multi-signature secret rotation), shared-policy SSRF guard (`POST /v1/ssrf/check` + `reqwest::dns::Resolve` pinning + `blocked` terminal state), durable PostgreSQL circuit breakers (`closed`/`open`/`half_open` with single-probe recovery + `POST /v1/endpoints/{id}/circuit/reset`), and live Server-Sent Events (`GET /v1/stream`).
+> **Milestone 4 (Multi-Tenancy, Operability & Full Deployment)**: API-key multi-tenancy (`hrk_` SHA-256 bearer keys with `admin` CLI bootstrap and strict `tenant_id` 404 isolation), per-key Redis fixed-window rate limiting (`RATE_LIMIT_PER_SEC`), Prometheus metrics (`GET /metrics`), live OpenAPI 3.1 + Swagger UI (`/openapi.json`, `/docs`), non-root multi-stage Docker Compose deployment (`--profile app`, `--profile observability` Prometheus + Grafana), and reproducible Rust benchmark harness (`tools/bench`).
 
 ## Prerequisites
 
@@ -40,21 +40,46 @@ Defaults in `.env.example`:
 - `LEASE_SECS=60`
 - `RETRY_SCHEDULE_SECS=10,60,300,1800,7200,21600,43200`
 - `RETRY_AFTER_CAP_SECS=21600`
-- `ALLOW_PRIVATE_TARGETS=true` (`.env.example` sets `true` for local `localhost`/`127.0.0.1` receivers; code default is `false` — link-local and cloud metadata `169.254.0.0/16`, `fe80::/10` are **always** blocked and DNS pinning remains active)
+- `ALLOW_PRIVATE_TARGETS=false` (code & `.env.example` default `false`; set `true` only if you want all loopback/private targets allowed; link-local and cloud metadata `169.254.0.0/16`, `fe80::/10` are **always** blocked and DNS pinning remains active)
+- `SSRF_ALLOW_HOSTS=receiver` (comma-separated exact hostnames permitted to resolve to loopback/private IPs; used by the Docker Compose `receiver` service)
 - `SSRF_ALLOWED_PORTS=80,443`
 - `SSRF_REQUIRE_HTTPS=false`
 - `CB_FAILURE_THRESHOLD=5`
 - `CB_OPEN_SECS=60`
 - `CB_MAX_OPEN_SECS=900`
 - `SSE_MAX_CLIENTS=100`
+- `RATE_LIMIT_PER_SEC=100` (per-API-key fixed-window limit across `/v1/*`, failing open with a warning & metric if Redis is unreachable)
+- `METRICS_TOKEN=` (optional bearer token protecting `GET /metrics`; restrict `/metrics` at the network layer in production)
 
-### 3. Start the Rust backend + worker (`:8080`)
+### 3. Full Containerized Stack (Recommended for M4)
 
-SQLx migrations (`backend/migrations/0001..0006`) run automatically at startup:
+Start PostgreSQL, Redis, backend, test receiver, and nginx-served frontend (`http://localhost:3000`):
+
+```bash
+docker compose --profile app up -d --build --wait
+```
+
+Bootstrap a tenant + initial API key via the CLI (`admin` prints the plaintext key once; there is no unauthenticated admin HTTP surface):
+
+```bash
+docker compose exec backend /app/hookrelay admin create-tenant --name demo
+```
+
+Add `--profile observability` to also start Prometheus (`:9090`) and Grafana (`:3001`) with a pre-provisioned **HookRelay Operations** dashboard.
+
+### 4. Local Development: Start the Rust backend + worker (`:8080`)
+
+SQLx migrations (`backend/migrations/0001..0007`) run automatically at startup:
 
 ```bash
 cd backend
 DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo run
+```
+
+Provision a local tenant + key with:
+
+```bash
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo run -- admin create-tenant --name demo
 ```
 
 For fast local circuit-breaker and dead-letter demos (`CB_OPEN_SECS=10`, ~15s `open -> half_open` recovery, ~8–30s exhaustion into `dead`):
@@ -114,6 +139,14 @@ npm run dev
 
 Open `http://localhost:5173`. See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the Milestone 3 walkthrough (signing, secret rotation, circuit breaker trip/recovery, Attack Lab, and DNS rebinding) or [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 async retry & dead-letter demo.
 
+## Milestone 4 Operability & Multi-Tenancy Capabilities
+
+- **API-Key Multi-Tenancy**: Every `/v1/*` route requires `Authorization: Bearer hrk_<prefix>_<secret>` (constant-time SHA-256 verification). Cross-tenant resource access always returns `404 not_found`. Manage additional keys via `GET/POST /v1/api-keys`, `DELETE /v1/api-keys/{id}` (`409 last_key` prevents revoking the last active key), and `GET /v1/me`.
+- **Rate Limiting**: Per-key fixed-window Redis counter (`RATE_LIMIT_PER_SEC=100`) returning `RateLimit-Limit` / `RateLimit-Remaining` and `429 rate_limit_exceeded` with `Retry-After` (fails open when Redis is unreachable).
+- **Prometheus Metrics**: `GET /metrics` exposes `hookrelay_http_requests_total`, `hookrelay_http_request_duration_seconds`, `hookrelay_deliveries`, `hookrelay_delivery_attempts_total`, `hookrelay_delivery_attempt_duration_seconds`, `hookrelay_oldest_pending_age_seconds`, `hookrelay_circuits_open`, `hookrelay_worker_in_flight`, `hookrelay_sse_clients`, `hookrelay_rate_limited_total`, and `hookrelay_redis_errors_total`. Restrict `/metrics` at the network layer or set `METRICS_TOKEN`.
+- **OpenAPI 3.1 & Swagger UI**: Live specification generated in Rust at `GET /openapi.json` and interactive UI at `GET /docs/`.
+- **Benchmarks**: Run `cargo run --manifest-path tools/bench/Cargo.toml --release -- --api-key <hrk_...>` and inspect [docs/BENCHMARKS.md](docs/BENCHMARKS.md). See [docs/DEMO_M4.md](docs/DEMO_M4.md) for the full M4 Compose walkthrough.
+
 ## Milestone 3 Endpoints & Console Capabilities
 
 - **Signing & Secret Rotation**: `POST /v1/endpoints/{id}/rotate-secret` (`{"overlap_secs": 86400}`) generates a new `whsec_` secret, sets `expires_at` on prior secrets, and signs every attempt with all non-expired secrets. Cross-check HookRelay's Rust signing and verification bidirectionally against the official `standardwebhooks` library:
@@ -137,6 +170,12 @@ Open `http://localhost:5173`. See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the Mil
 - **Milestone 2 (Async Queue, Idempotency & Dead-Letter Replay)**: See [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 walkthrough (`API Healthy` / `Redis up`, `"Send twice"` & `409`, jittered retry countdowns, Delivery Timeline Waterfall, and bulk dead-letter replay).
 
 ## End-to-End Smoke Tests
+
+Full Milestone 4 containerized smoke test (multi-tenant isolation, `admin` CLI, `/metrics`, `/openapi.json`, `/docs`, `SSRF_ALLOW_HOSTS=receiver`, signed delivery):
+
+```bash
+./scripts/smoke_m4.sh
+```
 
 Basic async flow against Postgres, Redis, and a running backend on `:8080`:
 
@@ -190,6 +229,19 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+### Benchmark CLI (`tools/bench/`)
+
+```bash
+cd tools/bench
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+[MIT](LICENSE)
 
 ## Stopping Services
 

@@ -49,6 +49,9 @@ export const ApiErrorCodeSchema = z.enum([
   'not_found',
   'idempotency_conflict',
   'invalid_state',
+  'unauthorized',
+  'rate_limit_exceeded',
+  'last_key',
   'service_unavailable',
   'internal',
 ]);
@@ -74,6 +77,55 @@ export const HealthzResponseSchema = z.object({
   redis: z.enum(['up', 'down']),
 });
 export type HealthzResponse = z.infer<typeof HealthzResponseSchema>;
+
+export const TenantSummarySchema = z.object({
+  id: z.guid(),
+  name: z.string(),
+});
+export type TenantSummary = z.infer<typeof TenantSummarySchema>;
+
+export const ApiKeySummarySchema = z.object({
+  id: z.guid(),
+  name: z.string(),
+  prefix: z.string(),
+});
+export type ApiKeySummary = z.infer<typeof ApiKeySummarySchema>;
+
+export const MeResponseSchema = z.object({
+  tenant: TenantSummarySchema,
+  api_key: ApiKeySummarySchema,
+});
+export type MeResponse = z.infer<typeof MeResponseSchema>;
+
+export const ApiKeyRecordSchema = z.object({
+  id: z.guid(),
+  name: z.string(),
+  prefix: z.string(),
+  created_at: z.iso.datetime({ offset: true }),
+  last_used_at: z.iso.datetime({ offset: true }).nullable(),
+  revoked_at: z.iso.datetime({ offset: true }).nullable(),
+});
+export type ApiKeyRecord = z.infer<typeof ApiKeyRecordSchema>;
+
+export const CreateApiKeyRequestSchema = z.object({
+  name: z.string().min(1).max(100),
+});
+export type CreateApiKeyRequest = z.infer<typeof CreateApiKeyRequestSchema>;
+
+export const CreateApiKeyResponseSchema = z.object({
+  id: z.guid(),
+  name: z.string(),
+  prefix: z.string(),
+  created_at: z.iso.datetime({ offset: true }),
+  key: z.string().startsWith('hrk_'),
+});
+export type CreateApiKeyResponse = z.infer<typeof CreateApiKeyResponseSchema>;
+
+export const ApiKeyListResponseSchema = z.object({
+  data: z.array(ApiKeyRecordSchema),
+  next_cursor: z.string().nullable(),
+});
+export type ApiKeyListResponse = z.infer<typeof ApiKeyListResponseSchema>;
 
 export const EndpointSchema = z.object({
   id: z.uuid(),
@@ -326,18 +378,21 @@ export class ApiHttpError extends Error {
   readonly status: number;
   readonly code: ApiErrorCode;
   readonly details: ApiErrorDetail[];
+  readonly retryAfterSecs?: number;
 
   constructor(
     status: number,
     code: ApiErrorCode,
     message: string,
     details: ApiErrorDetail[] = [],
+    retryAfterSecs?: number,
   ) {
     super(message);
     this.name = 'ApiHttpError';
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfterSecs = retryAfterSecs;
   }
 }
 

@@ -1,0 +1,129 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        {
+          "expr": "sum by (route, status) (rate(hookrelay_http_requests_total[1m]))",
+          "legendFormat": "{{route}} ({{status}})"
+        }
+      ],
+      "title": "HTTP Request Rate by Route & Status",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(hookrelay_http_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p95 {{route}}"
+        }
+      ],
+      "title": "HTTP Latency p95 by Route",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "hookrelay_deliveries",
+          "legendFormat": "{{state}}"
+        }
+      ],
+      "title": "Deliveries by State (DB Gauge)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(hookrelay_delivery_attempts_total[1m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "title": "Delivery Attempt Rate by Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(hookrelay_delivery_attempt_duration_seconds_bucket[1m])))",
+          "legendFormat": "attempt p95"
+        },
+        {
+          "expr": "hookrelay_oldest_pending_age_seconds",
+          "legendFormat": "oldest pending age"
+        }
+      ],
+      "title": "Attempt Latency p95 & Oldest Pending Age",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "id": 6,
+      "targets": [
+        { "expr": "hookrelay_circuits_open", "legendFormat": "open circuits" },
+        { "expr": "hookrelay_worker_in_flight", "legendFormat": "worker in flight" },
+        { "expr": "hookrelay_sse_clients", "legendFormat": "SSE clients" }
+      ],
+      "title": "Circuits, Worker In-Flight & SSE Clients",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "rate(hookrelay_rate_limited_total[1m])",
+          "legendFormat": "rate limited/s"
+        },
+        {
+          "expr": "rate(hookrelay_redis_errors_total[1m])",
+          "legendFormat": "redis errors/s"
+        }
+      ],
+      "title": "Rate Limiting & Redis Error Rate",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["hookrelay", "webhooks"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "HookRelay Operations",
+  "uid": "hookrelay-ops",
+  "version": 1
+}

@@ -7,10 +7,14 @@ import {
   BulkReplayRequestSchema,
   EVENT_TYPE_REGEX,
   type ApiErrorDetail,
+  type ApiKeyListResponse,
+  type ApiKeyRecord,
   type Attempt,
   type AttemptListResponse,
   type BulkReplayRequest,
   type BulkReplayResponse,
+  type CreateApiKeyRequest,
+  type CreateApiKeyResponse,
   type CreateEndpointRequest,
   type CreateEndpointResponse,
   type CreateEventRequest,
@@ -28,6 +32,7 @@ import {
   type EventListItem,
   type EventListResponse,
   type HealthzResponse,
+  type MeResponse,
   type PaginationParams,
   type ResolvedIpVerdict,
   type RotateSecretResponse,
@@ -125,6 +130,8 @@ interface MockReceiverSlot {
 }
 
 interface MockState {
+  apiKeys: ApiKeyRecord[];
+  apiKeyByToken: Map<string, string>;
   endpoints: Endpoint[];
   events: Event[];
   deliveries: Delivery[];
@@ -992,7 +999,20 @@ function createInitialState(): MockState {
     });
   }
 
+  const defaultKeyId = '11111111-1111-4111-8111-111111111111';
+  const defaultMockToken = 'hrk_mockdemo_bW9ja19kZWZhdWx0X2tleV8zMl9ieXRlc19sb25nMDA';
+  const defaultKeyRecord: ApiKeyRecord = {
+    id: defaultKeyId,
+    name: 'mock-console',
+    prefix: 'mockdemo',
+    created_at: new Date(Date.now() - 3600_000).toISOString(),
+    last_used_at: new Date().toISOString(),
+    revoked_at: null,
+  };
+
   const state: MockState = {
+    apiKeys: [defaultKeyRecord],
+    apiKeyByToken: new Map([[defaultMockToken, defaultKeyId]]),
     endpoints,
     events,
     deliveries,
@@ -2657,6 +2677,91 @@ export const mockApi = {
       deliveries: counts,
       oldest_pending_age_secs,
     };
+  },
+
+  async getMe(apiKey?: string): Promise<MeResponse> {
+    if (apiKey !== undefined) {
+      const trimmed = apiKey.trim();
+      const matchedId = store.apiKeyByToken.get(trimmed);
+      const matched = matchedId
+        ? store.apiKeys.find((k) => k.id === matchedId && k.revoked_at === null)
+        : store.apiKeys.find((k) => k.revoked_at === null);
+      if (!trimmed.startsWith('hrk_') || !matched) {
+        throw new ApiHttpError(401, 'unauthorized', 'Invalid or missing API key');
+      }
+      matched.last_used_at = new Date().toISOString();
+      return {
+        tenant: { id: '00000000-0000-0000-0000-000000000001', name: 'default (mock)' },
+        api_key: { id: matched.id, name: matched.name, prefix: matched.prefix },
+      };
+    }
+
+    const active = store.apiKeys.find((k) => k.revoked_at === null) ?? store.apiKeys[0];
+    return {
+      tenant: { id: '00000000-0000-0000-0000-000000000001', name: 'default (mock)' },
+      api_key: { id: active.id, name: active.name, prefix: active.prefix },
+    };
+  },
+
+  async listApiKeys(params?: PaginationParams): Promise<ApiKeyListResponse> {
+    const offset = decodeCursor(params?.cursor);
+    const limit = clampLimit(params?.limit);
+    const slice = store.apiKeys.slice(offset, offset + limit);
+    const next_cursor =
+      offset + limit < store.apiKeys.length ? encodeCursor(offset + limit) : null;
+    return {
+      data: slice.map((item) => ({ ...item })),
+      next_cursor,
+    };
+  },
+
+  async createApiKey(input: CreateApiKeyRequest): Promise<CreateApiKeyResponse> {
+    const cleanName = input.name.trim();
+    if (!cleanName || cleanName.length > 100) {
+      throw new ApiHttpError(422, 'validation_error', 'Validation failed', [
+        { field: 'name', message: 'name must be between 1 and 100 characters' },
+      ]);
+    }
+    const id = makeUuid();
+    const prefix = Math.random().toString(36).slice(2, 10).padEnd(8, '0').slice(0, 8);
+    const secret = generateSecret().replace('whsec_', '').replace(/[^A-Za-z0-9_-]/g, 'a');
+    const fullKey = `hrk_${prefix}_${secret.slice(0, 43).padEnd(43, 'A')}`;
+    const created_at = new Date().toISOString();
+    const record: ApiKeyRecord = {
+      id,
+      name: cleanName,
+      prefix,
+      created_at,
+      last_used_at: null,
+      revoked_at: null,
+    };
+    store.apiKeys.unshift(record);
+    store.apiKeyByToken.set(fullKey, id);
+    return {
+      id,
+      name: cleanName,
+      prefix,
+      created_at,
+      key: fullKey,
+    };
+  },
+
+  async revokeApiKey(keyId: string): Promise<void> {
+    const target = store.apiKeys.find((k) => k.id === keyId);
+    if (!target) {
+      throw new ApiHttpError(404, 'not_found', 'API key not found');
+    }
+    if (target.revoked_at === null) {
+      const activeCount = store.apiKeys.filter((k) => k.revoked_at === null).length;
+      if (activeCount <= 1) {
+        throw new ApiHttpError(
+          409,
+          'last_key',
+          "Cannot revoke the tenant's last active API key",
+        );
+      }
+      target.revoked_at = new Date().toISOString();
+    }
   },
 };
 
