@@ -167,8 +167,17 @@ pub async fn refresh_db_gauges(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Spawn a 5-second background loop refreshing database-backed Prometheus gauges.
-pub async fn run_db_gauge_refresher(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+pub async fn run_db_gauge_refresher(pool: PgPool, shutdown: watch::Receiver<bool>) {
+    run_db_gauge_refresher_with_interval(pool, Duration::from_secs(5), shutdown).await;
+}
+
+/// Background loop refreshing database-backed Prometheus gauges on the provided `interval`.
+pub async fn run_db_gauge_refresher_with_interval(
+    pool: PgPool,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

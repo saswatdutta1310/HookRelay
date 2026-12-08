@@ -44,6 +44,7 @@ async fn run_admin_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         return Err(admin_usage_error());
     };
 
+    let _ = dotenvy::dotenv();
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL must be set for admin commands")?;
     let pool = PgPoolOptions::new()

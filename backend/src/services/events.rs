@@ -38,7 +38,7 @@ macro_rules! delivery_sql {
                 d.created_at, \
                 d.updated_at \
             FROM deliveries d \
-            INNER JOIN endpoints ep ON ep.id = d.endpoint_id \
+            INNER JOIN endpoints ep ON ep.id = d.endpoint_id AND ep.tenant_id = d.tenant_id \
             LEFT JOIN LATERAL ( \
                 SELECT da.http_status, da.duration_ms \
                 FROM delivery_attempts da \
@@ -743,12 +743,14 @@ pub async fn list_delivery_attempts(
     }
 
     let attempts = sqlx::query_as::<_, AttemptResponse>(
-        "SELECT id, delivery_id, attempt_no, started_at, duration_ms, http_status, error_class, error_detail, response_snippet, next_retry_at \
-         FROM delivery_attempts \
-         WHERE delivery_id = $1 \
-         ORDER BY attempt_no ASC",
+        "SELECT da.id, da.delivery_id, da.attempt_no, da.started_at, da.duration_ms, da.http_status, da.error_class, da.error_detail, da.response_snippet, da.next_retry_at \
+         FROM delivery_attempts da \
+         INNER JOIN deliveries d ON d.id = da.delivery_id \
+         WHERE da.delivery_id = $1 AND d.tenant_id = $2 \
+         ORDER BY da.attempt_no ASC",
     )
     .bind(delivery_id)
+    .bind(tenant_id)
     .fetch_all(pool)
     .await?;
 

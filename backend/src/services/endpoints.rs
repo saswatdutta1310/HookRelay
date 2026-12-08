@@ -301,14 +301,13 @@ pub async fn rotate_endpoint_secret(
     }
 
     let mut tx = pool.begin().await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM endpoints WHERE id = $1 AND tenant_id = $2)",
-    )
-    .bind(endpoint_id)
-    .bind(tenant_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
+    let owned: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM endpoints WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(endpoint_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if owned.is_none() {
         return Err(AppError::not_found("Endpoint not found"));
     }
 

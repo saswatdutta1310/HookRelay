@@ -23,7 +23,9 @@ Exercises the HookRelay Milestone 2 HTTP flow against a running backend:
   7. Verify mock receiver headers, GET /v1/events, GET /v1/deliveries, attempts, and GET /v1/stats
 
 Environment variables:
-  HOOKRELAY_URL   Base URL of the running backend (default: http://127.0.0.1:8080)
+  HOOKRELAY_URL       Base URL of the running backend (default: http://127.0.0.1:8080)
+  HOOKRELAY_API_KEY   Optional Bearer API key (auto-provisioned via admin CLI if unset)
+  DATABASE_URL        Used only when auto-provisioning an API key via admin CLI
 EOF
   exit 0
 fi
@@ -35,8 +37,12 @@ for cmd in curl python3; do
   fi
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 MOCK_PID=""
+API_KEY="${HOOKRELAY_API_KEY:-}"
+SKIP_AUTH=0
 
 cleanup() {
   local exit_code=$?
@@ -71,19 +77,27 @@ request() {
   local hdr_file="$TMP_DIR/headers.txt"
   local curl_exit=0
 
+  local auth_args=()
+  if [[ "$SKIP_AUTH" -eq 0 && -n "$API_KEY" && "$url" == "$BASE_URL/v1/"* ]]; then
+    auth_args=(-H "Authorization: Bearer $API_KEY")
+  fi
+
   if [[ -n "$body" && -n "$extra_header" ]]; then
     HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
       -H 'content-type: application/json' \
+      "${auth_args[@]}" \
       -H "$extra_header" \
       --data "$body" \
       "$url")" || curl_exit=$?
   elif [[ -n "$body" ]]; then
     HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
       -H 'content-type: application/json' \
+      "${auth_args[@]}" \
       --data "$body" \
       "$url")" || curl_exit=$?
   else
     HTTP_STATUS="$(curl -sS -D "$hdr_file" -o "$resp_file" -w '%{http_code}' -X "$method" \
+      "${auth_args[@]}" \
       "$url")" || curl_exit=$?
   fi
 
@@ -165,8 +179,33 @@ assert data.get("status") == "ok", f"unexpected healthz payload: {data}"
 assert data.get("redis") in ("up", "down"), f"unexpected healthz redis field: {data}"
 PY
 
-# 2. Create endpoint
 RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+
+# Ensure bearer API key is available (use HOOKRELAY_API_KEY or provision via admin CLI).
+if [[ -z "$API_KEY" ]]; then
+  DATABASE_URL="${DATABASE_URL:-postgres://hookrelay:hookrelay@localhost:5432/hookrelay}"
+  ADMIN_OUT=""
+  if [[ -x "$REPO_ROOT/backend/target/debug/hookrelay" ]]; then
+    ADMIN_OUT="$(DATABASE_URL="$DATABASE_URL" "$REPO_ROOT/backend/target/debug/hookrelay" admin create-tenant --name "smoke-${RUN_ID}")"
+  elif [[ -x "$REPO_ROOT/backend/target/release/hookrelay" ]]; then
+    ADMIN_OUT="$(DATABASE_URL="$DATABASE_URL" "$REPO_ROOT/backend/target/release/hookrelay" admin create-tenant --name "smoke-${RUN_ID}")"
+  elif command -v cargo >/dev/null 2>&1 && [[ -f "$REPO_ROOT/backend/Cargo.toml" ]]; then
+    ADMIN_OUT="$(cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" cargo run --quiet -- admin create-tenant --name "smoke-${RUN_ID}")"
+  else
+    fail "HOOKRELAY_API_KEY is not set and no hookrelay admin binary is available to provision a tenant"
+  fi
+  API_KEY="$(printf '%s\n' "$ADMIN_OUT" | awk -F= '/^api_key=/{print $2}')"
+  [[ -n "$API_KEY" ]] || fail "failed to provision API key via admin create-tenant"
+fi
+
+# Verify unauthenticated /v1/me returns 401 and authenticated /v1/me succeeds.
+SKIP_AUTH=1 request GET "$BASE_URL/v1/me"
+assert_status 401 "unauthenticated GET /v1/me"
+SKIP_AUTH=0
+request GET "$BASE_URL/v1/me"
+assert_status 200 "authenticated GET /v1/me"
+
+# 2. Create endpoint
 EVENT_TYPE="smoke.test.${RUN_ID}"
 log "2. Creating endpoint via POST /v1/endpoints"
 CREATE_EP_PAYLOAD="$(python3 - "$MOCK_URL" "$EVENT_TYPE" <<'PY'

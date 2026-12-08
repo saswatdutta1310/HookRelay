@@ -2,13 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use rand::{Rng as _, RngExt as _};
-use sha2::{Digest as _, Sha256};
 use sqlx::{FromRow, PgPool};
-use subtle::ConstantTimeEq as _;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -17,18 +12,19 @@ use crate::models::{
     ApiKeyResponse, ApiKeySummary, CreateApiKeyRequest, CreateApiKeyResponse, Cursor, ListQuery,
     MeResponse, PageResponse, TenantSummary, build_page, parse_page_limit,
 };
+pub use crate::services::api_keys::{
+    API_KEY_PREFIX_LEN, API_KEY_SCHEME_PREFIX, dummy_verify_key_hash, extract_bearer_token,
+    generate_api_key, hash_api_key, parse_api_key_prefix, verify_api_key_candidate,
+    verify_key_hash_ct,
+};
 
-pub const API_KEY_SCHEME_PREFIX: &str = "hrk_";
-pub const API_KEY_PREFIX_LEN: usize = 8;
 pub const MAX_TENANT_NAME_LEN: usize = 100;
 pub const MAX_KEY_NAME_LEN: usize = 100;
 const LAST_USED_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
-const PREFIX_CHARSET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const DUMMY_KEY_HASH: [u8; 32] = [0xA5u8; 32];
 
-/// Authenticated caller identity attached to `/v1/*` requests.
+/// Authenticated caller identity attached to `/v1/*` request extensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthContext {
+pub struct TenantContext {
     pub tenant_id: Uuid,
     pub tenant_name: String,
     pub api_key_id: Uuid,
@@ -36,7 +32,7 @@ pub struct AuthContext {
     pub api_key_prefix: String,
 }
 
-impl AuthContext {
+impl TenantContext {
     pub fn to_me_response(&self) -> MeResponse {
         MeResponse {
             tenant: TenantSummary {
@@ -75,7 +71,7 @@ impl LastUsedThrottle {
         Self::default()
     }
 
-    async fn should_update(&self, key_id: Uuid, now: Instant) -> bool {
+    pub async fn should_update(&self, key_id: Uuid, now: Instant) -> bool {
         {
             let guard = self.seen.read().await;
             if let Some(last) = guard.get(&key_id)
@@ -139,65 +135,6 @@ pub fn validate_label(raw: Option<&str>, field: &str, max_len: usize) -> Result<
     Ok(value.to_string())
 }
 
-/// Generate a fresh API key formatted as `"hrk_" + 8-char prefix + "_" + base64url(32 random bytes)`.
-pub fn generate_api_key() -> (String, String, [u8; 32]) {
-    let mut rng = rand::rng();
-    let mut prefix = String::with_capacity(API_KEY_PREFIX_LEN);
-    for _ in 0..API_KEY_PREFIX_LEN {
-        let idx = rng.random_range(0..PREFIX_CHARSET.len());
-        prefix.push(char::from(PREFIX_CHARSET[idx]));
-    }
-    let mut secret_bytes = [0u8; 32];
-    rng.fill_bytes(&mut secret_bytes);
-    let encoded_secret = URL_SAFE_NO_PAD.encode(secret_bytes);
-    let full_key = format!("{API_KEY_SCHEME_PREFIX}{prefix}_{encoded_secret}");
-    let key_hash = hash_api_key(&full_key);
-    (prefix, full_key, key_hash)
-}
-
-/// Compute SHA-256 over the full API key string.
-pub fn hash_api_key(full_key: &str) -> [u8; 32] {
-    let digest = Sha256::digest(full_key.as_bytes());
-    digest.into()
-}
-
-/// Parse `"hrk_<8-char-prefix>_<base64url-32B>"` and return its prefix if structurally valid.
-pub fn parse_api_key_prefix(raw_key: &str) -> Option<&str> {
-    let rest = raw_key.strip_prefix(API_KEY_SCHEME_PREFIX)?;
-    let (prefix, secret) = rest.split_once('_')?;
-    if prefix.len() != API_KEY_PREFIX_LEN || !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let decoded = URL_SAFE_NO_PAD.decode(secret.as_bytes()).ok()?;
-    if decoded.len() != 32 {
-        return None;
-    }
-    Some(prefix)
-}
-
-/// Extract bearer token from an HTTP `Authorization` header value.
-pub fn extract_bearer_token(auth_header: Option<&str>) -> Option<&str> {
-    let raw = auth_header?.trim();
-    let (scheme, token) = raw.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
-    }
-    let token = token.trim();
-    if token.is_empty() || token.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(token)
-}
-
-/// Constant-time hash comparison helper.
-pub fn verify_key_hash_ct(computed: &[u8; 32], stored: &[u8]) -> bool {
-    if stored.len() != computed.len() {
-        let _ = computed.as_slice().ct_eq(&DUMMY_KEY_HASH);
-        return false;
-    }
-    bool::from(computed.as_slice().ct_eq(stored))
-}
-
 /// Authenticate a request's `Authorization: Bearer <key>` header.
 ///
 /// Runs a dummy constant-time hash comparison even when the header is missing, malformed,
@@ -206,16 +143,21 @@ pub async fn authenticate_bearer(
     pool: &PgPool,
     throttle: &LastUsedThrottle,
     auth_header: Option<&str>,
-) -> Result<AuthContext, AppError> {
-    let Some(token) = extract_bearer_token(auth_header) else {
-        let _ = DUMMY_KEY_HASH.as_slice().ct_eq(&DUMMY_KEY_HASH);
-        tracing::debug!(reason = "missing_or_malformed_header", "API key rejected");
+) -> Result<TenantContext, AppError> {
+    let Some(raw_header) = auth_header else {
+        dummy_verify_key_hash(None);
+        tracing::debug!(reason = "missing_header", "API key rejected");
+        return Err(AppError::unauthorized());
+    };
+    let Some(token) = extract_bearer_token(Some(raw_header)) else {
+        dummy_verify_key_hash(None);
+        tracing::debug!(reason = "malformed_header", "API key rejected");
         return Err(AppError::unauthorized());
     };
 
     let computed_hash = hash_api_key(token);
     let Some(prefix) = parse_api_key_prefix(token) else {
-        let _ = computed_hash.as_slice().ct_eq(&DUMMY_KEY_HASH);
+        dummy_verify_key_hash(Some(&computed_hash));
         tracing::debug!(reason = "invalid_key_format", "API key rejected");
         return Err(AppError::unauthorized());
     };
@@ -231,7 +173,7 @@ pub async fn authenticate_bearer(
     .await?;
 
     let Some(row) = row else {
-        let _ = computed_hash.as_slice().ct_eq(&DUMMY_KEY_HASH);
+        dummy_verify_key_hash(Some(&computed_hash));
         tracing::debug!(reason = "unknown_prefix", "API key rejected");
         return Err(AppError::unauthorized());
     };
@@ -267,7 +209,7 @@ pub async fn authenticate_bearer(
         .await;
     }
 
-    Ok(AuthContext {
+    Ok(TenantContext {
         tenant_id: row.tenant_id,
         tenant_name: row.tenant_name,
         api_key_id: row.id,
@@ -571,35 +513,22 @@ pub async fn revoke_api_key(pool: &PgPool, tenant_id: Uuid, key_id: Uuid) -> Res
 mod tests {
     use super::*;
 
-    #[test]
-    fn generated_api_key_has_hrk_format_and_sha256_hash() {
-        let (prefix, full_key, hash) = generate_api_key();
-        assert_eq!(prefix.len(), 8);
-        assert!(full_key.starts_with("hrk_"));
-        assert_eq!(parse_api_key_prefix(&full_key), Some(prefix.as_str()));
-        assert_eq!(hash, hash_api_key(&full_key));
-        assert!(verify_key_hash_ct(&hash, &hash));
+    #[tokio::test]
+    async fn last_used_throttle_limits_updates_to_once_per_interval() {
+        let throttle = LastUsedThrottle::new();
+        let key_id = Uuid::new_v4();
+        let t0 = Instant::now();
 
-        let mut wrong = hash;
-        wrong[0] ^= 0xff;
-        assert!(!verify_key_hash_ct(&wrong, &hash));
-        assert!(!verify_key_hash_ct(&hash, &[1, 2, 3]));
-    }
-
-    #[test]
-    fn extract_bearer_token_handles_valid_and_invalid_headers() {
-        assert_eq!(extract_bearer_token(None), None);
-        assert_eq!(extract_bearer_token(Some("")), None);
-        assert_eq!(extract_bearer_token(Some("Basic abc")), None);
-        assert_eq!(extract_bearer_token(Some("Bearer ")), None);
-        assert_eq!(extract_bearer_token(Some("Bearer a b")), None);
-        assert_eq!(
-            extract_bearer_token(Some("Bearer hrk_12345678_abc")),
-            Some("hrk_12345678_abc")
+        assert!(throttle.should_update(key_id, t0).await);
+        assert!(
+            !throttle
+                .should_update(key_id, t0 + Duration::from_secs(59))
+                .await
         );
-        assert_eq!(
-            extract_bearer_token(Some("bearer   hrk_12345678_abc")),
-            Some("hrk_12345678_abc")
+        assert!(
+            throttle
+                .should_update(key_id, t0 + LAST_USED_UPDATE_INTERVAL)
+                .await
         );
     }
 }

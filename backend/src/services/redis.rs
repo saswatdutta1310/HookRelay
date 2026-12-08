@@ -44,7 +44,10 @@ impl RedisBus {
             }
         }
 
-        let client = self.client.as_ref()?;
+        let Some(client) = self.client.as_ref() else {
+            metrics::record_redis_error();
+            return None;
+        };
         let mut guard = self.manager.write().await;
         if let Some(mgr) = guard.as_ref() {
             return Some(mgr.clone());

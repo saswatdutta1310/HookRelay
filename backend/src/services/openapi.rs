@@ -91,7 +91,7 @@ async fn doc_create_api_key() {}
     tag = "API Keys",
     security(("bearer_auth" = [])),
     params(
-        ("limit" = Option<i64>, Query, description = "Page size (1..=100, default 50)"),
+        ("limit" = Option<i64>, Query, description = "Page size (1..=200, default 50)"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor returned by previous page")
     ),
     responses(
@@ -112,10 +112,10 @@ async fn doc_list_api_keys() {}
     params(("id" = uuid::Uuid, Path, description = "API key UUID")),
     responses(
         (status = 204, description = "API key revoked"),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "API key not found for this tenant", body = ErrorEnvelope),
         (status = 409, description = "Cannot revoke tenant's last active API key (code: last_key)", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -145,7 +145,7 @@ async fn doc_create_endpoint() {}
     tag = "Endpoints",
     security(("bearer_auth" = [])),
     params(
-        ("limit" = Option<i64>, Query, description = "Page size (1..=100, default 50)"),
+        ("limit" = Option<i64>, Query, description = "Page size (1..=200, default 50)"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor")
     ),
     responses(
@@ -166,9 +166,9 @@ async fn doc_list_endpoints() {}
     params(("id" = uuid::Uuid, Path, description = "Endpoint UUID")),
     responses(
         (status = 200, description = "Endpoint details", body = EndpointResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Endpoint not found", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -202,10 +202,10 @@ async fn doc_rotate_secret() {}
     params(("id" = uuid::Uuid, Path, description = "Endpoint UUID")),
     responses(
         (status = 200, description = "Circuit reset to closed", body = EndpointResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Endpoint not found", body = ErrorEnvelope),
         (status = 409, description = "Circuit already closed (code: invalid_state)", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -273,7 +273,7 @@ async fn doc_create_event() {}
     tag = "Events",
     security(("bearer_auth" = [])),
     params(
-        ("limit" = Option<i64>, Query, description = "Page size (1..=100, default 50)"),
+        ("limit" = Option<i64>, Query, description = "Page size (1..=200, default 50)"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor")
     ),
     responses(
@@ -294,9 +294,9 @@ async fn doc_list_events() {}
     params(("id" = uuid::Uuid, Path, description = "Event UUID")),
     responses(
         (status = 200, description = "Event details", body = EventResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Event not found", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -312,7 +312,7 @@ async fn doc_get_event() {}
         ("event_id" = Option<uuid::Uuid>, Query, description = "Filter by event UUID"),
         ("endpoint_id" = Option<uuid::Uuid>, Query, description = "Filter by endpoint UUID"),
         ("state" = Option<String>, Query, description = "Filter by state (pending|delivering|retrying|succeeded|dead|blocked)"),
-        ("limit" = Option<i64>, Query, description = "Page size (1..=100, default 50)"),
+        ("limit" = Option<i64>, Query, description = "Page size (1..=200, default 50)"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor")
     ),
     responses(
@@ -350,9 +350,9 @@ async fn doc_bulk_replay() {}
     params(("id" = uuid::Uuid, Path, description = "Delivery UUID")),
     responses(
         (status = 200, description = "Delivery details", body = DeliveryResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Delivery not found", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -367,10 +367,10 @@ async fn doc_get_delivery() {}
     params(("id" = uuid::Uuid, Path, description = "Delivery UUID")),
     responses(
         (status = 200, description = "Dead delivery requeued as pending", body = DeliveryResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Delivery not found", body = ErrorEnvelope),
         (status = 409, description = "Delivery is not in dead state (code: invalid_state)", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
@@ -385,9 +385,9 @@ async fn doc_replay_delivery() {}
     params(("id" = uuid::Uuid, Path, description = "Delivery UUID")),
     responses(
         (status = 200, description = "Delivery attempt history ordered oldest-first", body = DataResponse<AttemptResponse>),
+        (status = 400, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
         (status = 404, description = "Delivery not found", body = ErrorEnvelope),
-        (status = 422, description = "Invalid UUID", body = ErrorEnvelope),
         (status = 429, description = "Rate limit exceeded", body = ErrorEnvelope)
     )
 )]
