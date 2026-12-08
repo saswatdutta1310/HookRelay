@@ -525,3 +525,16 @@
   - `frontend`: `npm run lint`, `npm run typecheck`, `npm test -- --run` (11 files, 43/43 tests), `npm run build` -> all passed.
   - `tools/receiver`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (10/10 passed) -> all passed.
   - `tools/bench`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (1/1 passed), real 3-run execution -> passed.
+
+---
+
+### M4 Anti-Skills Re-Check & Scope Alignment (AGY-2)
+- **Git state observed**: `git pull --rebase origin main` succeeded (`Already up to date` at `0ad98da`). `docs/MILESTONE_4.md` is not present on disk; `origin/main` already contains initial M4 commits (`7b50f39` backend/infra, `0ad98da` frontend/tooling).
+- **Anti-Skills path check**: `/home/dutta/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills packs are installed under `/home/dutta/.gemini/config/plugins/skills-*/` and `/home/dutta/.gemini/config/skills/` (referenced against logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`).
+- **Applicable Anti-Skills for M4**:
+  - **Frontend Auth UX & Security**: `kinetic-editorial-frontend` (Mode 2 dashboard craft), `design-ux` (heuristics & error recovery), `api-security-best-practices` (`sessionStorage` token hygiene, `Authorization: Bearer` headers, `401`/`409`/`429` handling, strict CSP), `react-patterns`, `vitest-skill`.
+  - **Docker & Containers**: `docker-expert`, `container-security-hardening` (multi-stage builds, non-root `nginx` user, healthchecks, `.dockerignore`, reverse proxy SSE flush + CSP headers).
+  - **Benchmarking & Load Testing**: `rust-pro`, `k6-load-testing` / `performance-optimization` (concurrency-bounded async load generation, percentile latency calculation, multi-run medians, invariants under chaos failure).
+  - **Documentation & CI**: `documentation`, `readme`, `github-actions-advanced` (reproducible benchmark reports, Compose quickstart, Demo M4 runbook, `bench` + `docker` + audit CI jobs).
+  - **Lifecycle**: `concise-planning`, `lint-and-validate`, `verification-before-completion`.
+- **Status**: Baseline verified; ready for Task J1 when sent.
