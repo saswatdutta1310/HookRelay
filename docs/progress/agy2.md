@@ -538,3 +538,24 @@
   - **Documentation & CI**: `documentation`, `readme`, `github-actions-advanced` (reproducible benchmark reports, Compose quickstart, Demo M4 runbook, `bench` + `docker` + audit CI jobs).
   - **Lifecycle**: `concise-planning`, `lint-and-validate`, `verification-before-completion`.
 - **Status**: Baseline verified; ready for Task J1 when sent.
+
+---
+
+## Task J1: Bearer Auth, `hrk_mock_` Mock Enforcement, `RateLimit-*` / `401` / `429` / `409 last_key`, and `fetch()` SSE Client
+- **Status**: Completed
+- **Skills used**: `api-security-best-practices`, `design-ux`, `react-patterns`, `vitest-skill`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/api/types.ts](file:///home/dutta/hookrelay/frontend/src/api/types.ts): added `RateLimitInfoSchema` / `RateLimitInfo` and attached optional `rateLimit` metadata to `ApiHttpError` alongside `retryAfterSecs`, `MeResponseSchema`, `ApiKeyRecordSchema`, `CreateApiKeyRequestSchema`/`CreateApiKeyResponseSchema`, `ApiKeyListResponseSchema`, and `unauthorized` / `rate_limit_exceeded` / `last_key` error codes.
+  - Updated [frontend/src/api/authStorage.ts](file:///home/dutta/hookrelay/frontend/src/api/authStorage.ts) & [frontend/src/components/LoginScreen.tsx](file:///home/dutta/hookrelay/frontend/src/components/LoginScreen.tsx): aligned `MOCK_DEFAULT_API_KEY` (`hrk_mock_...`) so all default and mock-created keys strictly start with `hrk_mock_`.
+  - Updated [frontend/src/api/mock.ts](file:///home/dutta/hookrelay/frontend/src/api/mock.ts): added `assertMockAuthAndRateLimit` enforcing `hrk_mock_` bearer tokens (and non-revoked keys) across `/v1/*` requests (`401 unauthorized` otherwise), `hrk_mock_` prefix generation in `createApiKey`, `409 last_key` guard on `revokeApiKey`, and `setMockRateLimitConfig` / `getMockRateLimitInfo` for `RateLimit-*` and `429` + `Retry-After` simulation.
+  - Updated [frontend/src/api/client.ts](file:///home/dutta/hookrelay/frontend/src/api/client.ts) & [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx): added `parseRetryAfterHeader`, `parseRateLimitHeaders`, `onRateLimitUpdate` / `apiClient.getLastRateLimit()`, unified `runMockRequest` auth/401/429/rate-limit hook dispatch across all `/v1/*` methods, and `createFetchEventSource` `RateLimit-*` + `429` (`Retry-After`) + `401` handling alongside `Authorization: Bearer` streaming, exponential backoff reconnect, polling fallback, and `resync`.
+  - Expanded [frontend/src/api/m4AuthAndStream.test.tsx](file:///home/dutta/hookrelay/frontend/src/api/m4AuthAndStream.test.tsx) (8 tests covering `hrk_mock_` enforcement, `401`, `429` + `Retry-After`, `RateLimit-*` header parsing, live `fetch()` bearer auth + `409 last_key`, `fetch()` SSE streaming + `401`/`429`/backoff reconnect/`resync`, and full Console Logout -> invalid key `401` -> `hrk_mock_` Login -> API Keys flow).
+- **Assumptions**:
+  - `assertMockAuthAndRateLimit` accepts any non-revoked bearer token starting with `hrk_mock_` (including `MOCK_DEFAULT_API_KEY`, keys created via `POST /v1/api-keys`, and ad-hoc test keys like `hrk_mock_custom`) while rejecting all other keys with HTTP `401`.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (11 test files, 48/48 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Ready for Task J2 when sent.

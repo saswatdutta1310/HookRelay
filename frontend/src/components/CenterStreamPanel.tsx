@@ -209,12 +209,12 @@ export function CenterStreamPanel({
             type="button"
             role="switch"
             aria-checked={autoRefreshEnabled}
-            aria-label="Toggle live EventSource updates and polling fallback"
+            aria-label="Toggle live stream updates and polling fallback"
             title={
               autoRefreshEnabled
                 ? sseStatus === 'connected'
-                  ? 'EventSource live stream connected'
-                  : 'EventSource reconnecting with polling fallback'
+                  ? 'Live fetch stream connected'
+                  : 'Live stream reconnecting with polling fallback'
                 : 'Live updates paused'
             }
             onClick={onToggleAutoRefresh}

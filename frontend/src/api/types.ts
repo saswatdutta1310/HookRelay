@@ -78,6 +78,12 @@ export const HealthzResponseSchema = z.object({
 });
 export type HealthzResponse = z.infer<typeof HealthzResponseSchema>;
 
+export const RateLimitInfoSchema = z.object({
+  limit: z.number().int().positive(),
+  remaining: z.number().int().nonnegative(),
+});
+export type RateLimitInfo = z.infer<typeof RateLimitInfoSchema>;
+
 export const TenantSummarySchema = z.object({
   id: z.guid(),
   name: z.string(),
@@ -379,6 +385,7 @@ export class ApiHttpError extends Error {
   readonly code: ApiErrorCode;
   readonly details: ApiErrorDetail[];
   readonly retryAfterSecs?: number;
+  readonly rateLimit?: RateLimitInfo;
 
   constructor(
     status: number,
@@ -386,6 +393,7 @@ export class ApiHttpError extends Error {
     message: string,
     details: ApiErrorDetail[] = [],
     retryAfterSecs?: number,
+    rateLimit?: RateLimitInfo,
   ) {
     super(message);
     this.name = 'ApiHttpError';
@@ -393,6 +401,7 @@ export class ApiHttpError extends Error {
     this.code = code;
     this.details = details;
     this.retryAfterSecs = retryAfterSecs;
+    this.rateLimit = rateLimit;
   }
 }
 
