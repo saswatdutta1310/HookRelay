@@ -98,10 +98,14 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "hookrelay-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
       "id": 7,
       "targets": [
+        {
+          "expr": "hookrelay_rate_limited_total",
+          "legendFormat": "rate limited total"
+        },
         {
           "expr": "rate(hookrelay_rate_limited_total[1m])",
           "legendFormat": "rate limited/s"
@@ -111,7 +115,7 @@
           "legendFormat": "redis errors/s"
         }
       ],
-      "title": "Rate Limiting & Redis Error Rate",
+      "title": "Rate Limiting & Redis Errors",
       "type": "timeseries"
     }
   ],
