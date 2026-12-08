@@ -17,6 +17,7 @@ pub const DEFAULT_CB_FAILURE_THRESHOLD: i32 = 5;
 pub const DEFAULT_CB_OPEN_SECS: u64 = 60;
 pub const DEFAULT_CB_MAX_OPEN_SECS: u64 = 900;
 pub const DEFAULT_SSE_MAX_CLIENTS: usize = 100;
+pub const DEFAULT_RATE_LIMIT_PER_SEC: u64 = 100;
 
 /// SSRF egress policy settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub struct SsrfConfig {
     pub allowed_ports: Vec<u16>,
     pub allow_private_targets: bool,
     pub require_https: bool,
+    pub allow_hosts: Vec<String>,
 }
 
 impl Default for SsrfConfig {
@@ -32,6 +34,7 @@ impl Default for SsrfConfig {
             allowed_ports: DEFAULT_SSRF_ALLOWED_PORTS.to_vec(),
             allow_private_targets: DEFAULT_ALLOW_PRIVATE_TARGETS,
             require_https: DEFAULT_SSRF_REQUIRE_HTTPS,
+            allow_hosts: Vec::new(),
         }
     }
 }
@@ -70,6 +73,8 @@ pub struct Config {
     pub ssrf: SsrfConfig,
     pub circuit_breaker: CircuitBreakerConfig,
     pub sse_max_clients: usize,
+    pub rate_limit_per_sec: u64,
+    pub metrics_token: Option<String>,
 }
 
 impl Config {
@@ -141,6 +146,11 @@ impl Config {
             Err(_) => DEFAULT_SSRF_REQUIRE_HTTPS,
         };
 
+        let allow_hosts = match env::var("SSRF_ALLOW_HOSTS") {
+            Ok(raw) => parse_allow_hosts(&raw),
+            Err(_) => Vec::new(),
+        };
+
         let failure_threshold_u64 = match env::var("CB_FAILURE_THRESHOLD") {
             Ok(raw) => parse_min_u64(&raw, "CB_FAILURE_THRESHOLD", 1)?,
             Err(_) => u64::try_from(DEFAULT_CB_FAILURE_THRESHOLD).unwrap_or(5),
@@ -168,6 +178,16 @@ impl Config {
             Err(_) => DEFAULT_SSE_MAX_CLIENTS,
         };
 
+        let rate_limit_per_sec = match env::var("RATE_LIMIT_PER_SEC") {
+            Ok(raw) => parse_min_u64(&raw, "RATE_LIMIT_PER_SEC", 1)?,
+            Err(_) => DEFAULT_RATE_LIMIT_PER_SEC,
+        };
+
+        let metrics_token = env::var("METRICS_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             database_url,
             bind_addr,
@@ -183,6 +203,7 @@ impl Config {
                 allowed_ports,
                 allow_private_targets,
                 require_https,
+                allow_hosts,
             },
             circuit_breaker: CircuitBreakerConfig {
                 failure_threshold,
@@ -190,6 +211,8 @@ impl Config {
                 max_open_secs,
             },
             sse_max_clients,
+            rate_limit_per_sec,
+            metrics_token,
         })
     }
 }
@@ -278,6 +301,17 @@ pub fn parse_allowed_ports(raw: &str) -> Result<Vec<u16>, String> {
         return Err("SSRF_ALLOWED_PORTS must contain at least one port".to_string());
     }
     Ok(ports)
+}
+
+pub fn parse_allow_hosts(raw: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for part in raw.split(',') {
+        let normalized = part.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !normalized.is_empty() && !hosts.contains(&normalized) {
+            hosts.push(normalized);
+        }
+    }
+    hosts
 }
 
 #[cfg(test)]

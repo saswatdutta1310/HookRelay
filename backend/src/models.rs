@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::FromRow;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::error::{AppError, ErrorDetail};
@@ -12,21 +13,70 @@ pub const DEFAULT_PAGE_LIMIT: i64 = 50;
 pub const MAX_PAGE_LIMIT: i64 = 200;
 
 /// Response payload for `GET /healthz`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct HealthResponse {
     pub status: &'static str,
     pub redis: &'static str,
 }
 
+/// Tenant summary embedded in `GET /v1/me`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
+pub struct TenantSummary {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// API key summary embedded in `GET /v1/me`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
+pub struct ApiKeySummary {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+}
+
+/// Response payload for `GET /v1/me`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
+pub struct MeResponse {
+    pub tenant: TenantSummary,
+    pub api_key: ApiKeySummary,
+}
+
+/// Request payload for `POST /v1/api-keys`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateApiKeyRequest {
+    pub name: Option<String>,
+}
+
+/// Response payload for `POST /v1/api-keys` (includes one-time `key`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
+pub struct CreateApiKeyResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: DateTime<Utc>,
+    pub key: String,
+}
+
+/// Metadata projection for `api_keys` (never includes hash or secret).
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq, ToSchema)]
+pub struct ApiKeyResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
 /// Standard cursor-paginated list response.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct PageResponse<T> {
     pub data: Vec<T>,
     pub next_cursor: Option<String>,
 }
 
 /// Standard list pagination query parameters.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, IntoParams)]
 pub struct ListQuery {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
@@ -84,7 +134,7 @@ pub fn parse_page_limit(limit: Option<i64>) -> Result<i64, AppError> {
 }
 
 /// Request body for `POST /v1/endpoints`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateEndpointRequest {
     pub url: Option<String>,
     pub description: Option<String>,
@@ -93,7 +143,7 @@ pub struct CreateEndpointRequest {
 }
 
 /// Circuit breaker snapshot embedded in `EndpointResponse`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct EndpointCircuit {
     pub state: String,
     pub consecutive_failures: i32,
@@ -101,7 +151,7 @@ pub struct EndpointCircuit {
 }
 
 /// Database projection for `endpoints` without secrets.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct EndpointResponse {
     pub id: Uuid,
     pub url: String,
@@ -114,7 +164,7 @@ pub struct EndpointResponse {
 }
 
 /// Response body for `POST /v1/endpoints` (includes one-time `secret`).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct CreateEndpointResponse {
     pub id: Uuid,
     pub url: String,
@@ -128,25 +178,25 @@ pub struct CreateEndpointResponse {
 }
 
 /// Request body for `POST /v1/endpoints/{id}/rotate-secret`.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, ToSchema)]
 pub struct RotateSecretRequest {
     pub overlap_secs: Option<i64>,
 }
 
 /// Response body for `POST /v1/endpoints/{id}/rotate-secret` (returned once).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct RotateSecretResponse {
     pub secret: String,
 }
 
 /// Request body for `POST /v1/ssrf/check`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct SsrfCheckRequest {
     pub url: Option<String>,
 }
 
 /// Non-paginated list wrapper (used by `GET /v1/deliveries/{id}/attempts`).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct DataResponse<T> {
     pub data: Vec<T>,
 }
@@ -174,7 +224,7 @@ pub fn build_page<T>(
 }
 
 /// Request body for `POST /v1/events`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateEventRequest {
     #[serde(rename = "type")]
     pub event_type: Option<String>,
@@ -182,7 +232,7 @@ pub struct CreateEventRequest {
 }
 
 /// Canonical event representation returned by `POST /v1/events` and `GET /v1/events/{id}`.
-#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq, ToSchema)]
 pub struct EventResponse {
     pub id: Uuid,
     #[serde(rename = "type")]
@@ -192,7 +242,7 @@ pub struct EventResponse {
 }
 
 /// Aggregated delivery state counts for events and `/v1/stats`.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, ToSchema)]
 pub struct DeliveryCounts {
     pub pending: i64,
     pub delivering: i64,
@@ -203,7 +253,7 @@ pub struct DeliveryCounts {
 }
 
 /// Event item returned by `GET /v1/events`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct EventListItemResponse {
     pub id: Uuid,
     #[serde(rename = "type")]
@@ -215,7 +265,7 @@ pub struct EventListItemResponse {
 
 /// Delivery representation returned by `POST /v1/events`, `GET /v1/deliveries`,
 /// `GET /v1/deliveries/{id}`, and `POST /v1/deliveries/{id}/replay`.
-#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq, ToSchema)]
 pub struct DeliveryResponse {
     pub id: Uuid,
     pub event_id: Uuid,
@@ -233,14 +283,14 @@ pub struct DeliveryResponse {
 }
 
 /// Response body for `POST /v1/events`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct CreateEventResponse {
     pub event: EventResponse,
     pub deliveries: Vec<DeliveryResponse>,
 }
 
 /// Query parameters for `GET /v1/deliveries`.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, IntoParams)]
 pub struct DeliveryListQuery {
     pub event_id: Option<String>,
     pub endpoint_id: Option<String>,
@@ -250,7 +300,7 @@ pub struct DeliveryListQuery {
 }
 
 /// Delivery attempt representation returned by `GET /v1/deliveries/{id}/attempts`.
-#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq, Eq, ToSchema)]
 pub struct AttemptResponse {
     pub id: Uuid,
     pub delivery_id: Uuid,
@@ -265,7 +315,7 @@ pub struct AttemptResponse {
 }
 
 /// Request body for `POST /v1/deliveries/replay`.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, ToSchema)]
 pub struct BulkReplayRequest {
     pub endpoint_id: Option<String>,
     pub event_id: Option<String>,
@@ -273,13 +323,13 @@ pub struct BulkReplayRequest {
 }
 
 /// Response body for `POST /v1/deliveries/replay`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct BulkReplayResponse {
     pub replayed: i64,
 }
 
 /// Response body for `GET /v1/stats`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct StatsResponse {
     pub deliveries: DeliveryCounts,
     pub oldest_pending_age_secs: Option<i64>,

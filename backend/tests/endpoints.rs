@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::Client;
@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::auth::create_tenant_with_key;
 use hookrelay::services::sse::SseHub;
 use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
 use hookrelay::{AppState, build_app};
@@ -40,7 +41,7 @@ impl DnsLookup for StubPublicDns {
     }
 }
 
-async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>) {
+async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>, Client, Uuid) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hookrelay:hookrelay@localhost:5432/hookrelay".to_string());
 
@@ -56,18 +57,38 @@ async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>) {
         .await
         .expect("run migrations");
 
+    let provisioned = create_tenant_with_key(
+        &pool,
+        &format!("endpoints-test-{}", Uuid::new_v4().simple()),
+        "default",
+    )
+    .await
+    .expect("provision test tenant");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", provisioned.key)).expect("auth header"),
+    );
+    let client = Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build authed client");
+
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let ssrf = Arc::new(SsrfGuard::with_lookup(
         SsrfConfig::default(),
         Arc::new(StubPublicDns),
     ));
-    let state = AppState::with_components(
+    let state = AppState::with_settings(
         pool.clone(),
         &redis_url,
         ssrf,
         CircuitBreakerConfig::default(),
         SseHub::default(),
+        10_000,
+        None,
     )
     .expect("build AppState");
     let app = build_app(state);
@@ -81,7 +102,13 @@ async fn setup_test_server() -> (String, PgPool, tokio::task::JoinHandle<()>) {
         axum::serve(listener, app).await.expect("serve app");
     });
 
-    (format!("http://{addr}"), pool, handle)
+    (
+        format!("http://{addr}"),
+        pool,
+        handle,
+        client,
+        provisioned.tenant_id,
+    )
 }
 
 fn keys_of(obj: &Value) -> BTreeSet<String> {
@@ -94,8 +121,7 @@ fn keys_of(obj: &Value) -> BTreeSet<String> {
 
 #[tokio::test]
 async fn endpoints_crud_and_secret_once_flow() {
-    let (base, pool, server) = setup_test_server().await;
-    let client = Client::new();
+    let (base, pool, server, client, tenant_id) = setup_test_server().await;
 
     // 1. Create endpoint with all fields.
     let create_resp = client
@@ -248,14 +274,18 @@ async fn endpoints_crud_and_secret_once_flow() {
             .await
             .expect("cleanup endpoint");
     }
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup tenant");
 
     server.abort();
 }
 
 #[tokio::test]
 async fn endpoints_error_envelopes_match_spec() {
-    let (base, _pool, server) = setup_test_server().await;
-    let client = Client::new();
+    let (base, pool, server, client, tenant_id) = setup_test_server().await;
 
     // 400 bad_request on malformed JSON
     let bad_json_resp = client
@@ -316,6 +346,12 @@ async fn endpoints_error_envelopes_match_spec() {
     assert_eq!(bad_id_resp.status(), StatusCode::BAD_REQUEST);
     let bad_id_body: Value = bad_id_resp.json().await.expect("json");
     assert_eq!(bad_id_body["error"]["code"], "bad_request");
+
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup tenant");
 
     server.abort();
 }

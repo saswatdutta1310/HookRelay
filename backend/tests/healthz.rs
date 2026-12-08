@@ -37,11 +37,13 @@ async fn healthz_and_migrations_work() {
     .expect("query tables");
 
     for expected in [
+        "api_keys",
         "deliveries",
         "delivery_attempts",
         "endpoint_secrets",
         "endpoints",
         "events",
+        "tenants",
     ] {
         assert!(
             tables.iter().any(|t| t == expected),
@@ -213,11 +215,11 @@ async fn migration_0005_upgrades_existing_m1_data_and_migrates_failed_to_dead() 
         .await
         .expect("apply M2 migration 0005 on M1 data");
 
-    // Also verify standard SQLx Migrator parses all 6 migrations cleanly.
+    // Also verify standard SQLx Migrator parses all 7 migrations cleanly.
     let migrator = Migrator::new(Path::new("./migrations"))
         .await
         .expect("load migrations dir");
-    assert_eq!(migrator.migrations.len(), 6);
+    assert_eq!(migrator.migrations.len(), 7);
 
     // Apply M3 migration 0006 on top of the M2 database.
     let m3_sql = include_str!("../migrations/0006_milestone_3.sql");

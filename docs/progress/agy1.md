@@ -773,3 +773,27 @@
 
 
 
+---
+
+## Milestone 4: Multi-Tenancy, Rate Limiting, Prometheus Metrics, OpenAPI, Containerization (Backend)
+
+- **Status**: Complete
+- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used**: `rust-pro`, `postgres-best-practices`, `api-security-best-practices`, `openapi-spec-generation`, `docker-expert`, `writing-plans`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**:
+  - `utoipa@6.0.0` (`axum_extras,chrono,uuid`): compile-time OpenAPI 3.1 schema and path generation from Rust DTOs.
+  - `utoipa-swagger-ui@10.0.2` (`axum,vendored`): serves offline Swagger UI at `/docs` alongside `/openapi.json`.
+  - `metrics@0.25.1`: lightweight instrumentation facade for HTTP, delivery, circuit, worker, SSE, rate limit, and Redis counters/histograms/gauges.
+  - `metrics-exporter-prometheus@0.19.0`: Prometheus text exposition renderer for `GET /metrics`.
+- **Assumptions**:
+  - `SSRF_ALLOW_HOSTS` relaxes `SSRF_ALLOWED_PORTS` alongside loopback/private IP checks for exact allowlisted hostnames (e.g., `http://receiver:9000` in Compose) while keeping link-local/metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT, and send-time rebinding strictly blocked.
+  - Auth throttle updates `api_keys.last_used_at` via an in-memory 60-second `RwLock` map plus conditional SQL predicate (`last_used_at IS NULL OR last_used_at < now() - interval '1 minute'`).
+- **Summary**:
+  - Added `backend/migrations/0007_milestone_4.sql` (`tenants`, `api_keys`, `"default"` tenant `00000000-0000-0000-0000-000000000001` backfill, `deliveries.tenant_id` NOT NULL + indexes, tenant-scoped `idempotency_key` index).
+  - Implemented bearer auth (`hrk_<8>_<b64url(32B)>`), SHA-256 + `subtle::ConstantTimeEq` verification with dummy compare on unknown/malformed keys, `admin` CLI subcommands (`create-tenant`, `create-key`, `revoke-key`), `/v1/me`, `/v1/api-keys`, `/v1/api-keys/{id}` (`409 last_key`), strict `tenant_id` scoping returning `404` across all resources and SSE streams.
+  - Added Redis Lua fixed-window rate limiter (`RATE_LIMIT_PER_SEC=100`, fail-open when Redis unreachable), Prometheus `/metrics` (optional `METRICS_TOKEN`, 5s DB gauge loop, low-cardinality labels only), `/openapi.json`, `/docs`, `backend/Dockerfile`, `docker-compose.yml` (`app` & `observability` profiles), and `scripts/smoke_m4.sh`.
+- **Verification**:
+  - `cargo fmt --check` -> passed
+  - `cargo clippy --all-targets -- -D warnings` -> passed
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 56 unit + 44 integration = 100 passed, 0 failed.
+  - `./scripts/smoke_m4.sh` against Docker Compose `app` stack -> `SMOKE M4 PASS`.

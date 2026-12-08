@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
 use axum::routing::post;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::auth::create_tenant_with_key;
 use hookrelay::services::retry::RetryPolicy;
 use hookrelay::services::sse::SseHub;
 use hookrelay::services::ssrf::SsrfGuard;
@@ -191,7 +192,19 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
 
-    let client = Client::new();
+    let provisioned = create_tenant_with_key(&db.pool, "redaction-test", "default")
+        .await
+        .expect("provision tenant key");
+
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", provisioned.key)).expect("auth header"),
+    );
+    let client = Client::builder()
+        .default_headers(default_headers)
+        .build()
+        .unwrap();
     let create_ep = client
         .post(format!("{base}/v1/endpoints"))
         .json(&json!({
@@ -340,6 +353,10 @@ async fn secret_never_returned_after_creation_and_never_appears_in_logs() {
     assert!(
         !logs.contains(&secret) && !logs.contains(&rotated_secret) && !logs.contains("whsec_"),
         "secret leaked into logs: {logs}"
+    );
+    assert!(
+        !logs.contains(&provisioned.key) && !logs.contains("hrk_"),
+        "API key leaked into logs: {logs}"
     );
     assert!(
         !logs.contains(payload_canary),

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State as AxumState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::post;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use hookrelay::config::{CircuitBreakerConfig, SsrfConfig};
+use hookrelay::services::auth::create_tenant_with_key;
 use hookrelay::services::retry::RetryPolicy;
 use hookrelay::services::sse::SseHub;
 use hookrelay::services::ssrf::{DnsLookup, SsrfGuard};
@@ -48,6 +50,7 @@ struct IsolatedDb {
     pool: PgPool,
     schema: String,
     admin_url: String,
+    api_key: String,
 }
 
 impl IsolatedDb {
@@ -92,11 +95,28 @@ impl IsolatedDb {
             .await
             .expect("run migrations in isolated schema");
 
+        let provisioned = create_tenant_with_key(&pool, "events-test", "default")
+            .await
+            .expect("provision test tenant");
+
         Self {
             pool,
             schema,
             admin_url: database_url,
+            api_key: provisioned.key,
         }
+    }
+
+    fn authed_client(&self) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", self.api_key)).expect("auth header"),
+        );
+        Client::builder()
+            .default_headers(headers)
+            .build()
+            .expect("authed client")
     }
 
     async fn cleanup(self) {
@@ -138,12 +158,14 @@ impl TestHarness {
             },
             Arc::new(StubTestDns),
         ));
-        let state = AppState::with_components(
+        let state = AppState::with_settings(
             db.pool.clone(),
             &redis_url,
             ssrf,
             CircuitBreakerConfig::default(),
             SseHub::default(),
+            10_000,
+            None,
         )
         .expect("build AppState");
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -417,7 +439,7 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
     let harness = TestHarness::start(true).await;
     let base = harness.base.clone();
     let (mock_base, received, mock_server) = start_mock_receiver(Duration::from_millis(150)).await;
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     let ep_exact = register_endpoint(
         &client,
@@ -636,7 +658,7 @@ async fn fanout_matches_active_endpoints_delivers_concurrently_and_records_attem
 async fn no_matching_endpoints_creates_event_and_returns_empty_deliveries() {
     let harness = TestHarness::start(false).await;
     let base = harness.base.clone();
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     register_endpoint(
         &client,
@@ -691,7 +713,7 @@ async fn mixed_success_and_failure_records_outcomes_and_filters_deliveries() {
     let harness = TestHarness::start(true).await;
     let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
@@ -822,7 +844,7 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
     let harness = TestHarness::start(true).await;
     let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     register_endpoint(&client, &base, &format!("{mock_base}/ok"), vec![]).await;
 
@@ -950,7 +972,7 @@ async fn events_and_deliveries_pagination_and_error_envelopes() {
 async fn payload_size_limits_and_malformed_json_return_spec_envelopes() {
     let harness = TestHarness::start(false).await;
     let base = harness.base.clone();
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     let exact_pad = "x".repeat((256 * 1024) - 8);
     let exact_resp = client
@@ -1038,7 +1060,7 @@ async fn snippet_truncation_and_timeout_persist_within_db_constraints() {
     let harness = TestHarness::start(true).await;
     let base = harness.base.clone();
     let (mock_base, _received, mock_server) = start_mock_receiver(Duration::ZERO).await;
-    let client = Client::new();
+    let client = harness.db.authed_client();
 
     let ep_large =
         register_endpoint(&client, &base, &format!("{mock_base}/large-body"), vec![]).await;

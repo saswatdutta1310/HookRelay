@@ -2,30 +2,32 @@ use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
-use axum::http::StatusCode;
+use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Field-level validation error detail.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct ErrorDetail {
     pub field: String,
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    code: &'static str,
-    message: String,
-    details: Vec<ErrorDetail>,
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorBody {
+    pub code: &'static str,
+    pub message: String,
+    pub details: Vec<ErrorDetail>,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorEnvelope {
-    error: ErrorBody,
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorEnvelope {
+    pub error: ErrorBody,
 }
 
 /// Unified API error type mapped to the HookRelay error JSON envelope.
@@ -40,6 +42,10 @@ pub enum AppError {
     Conflict {
         code: &'static str,
         message: String,
+    },
+    Unauthorized,
+    RateLimited {
+        retry_after_secs: u64,
     },
     ServiceUnavailable(String),
     Internal(String),
@@ -68,6 +74,16 @@ impl AppError {
         }
     }
 
+    pub fn unauthorized() -> Self {
+        Self::Unauthorized
+    }
+
+    pub fn rate_limited(retry_after_secs: u64) -> Self {
+        Self::RateLimited {
+            retry_after_secs: retry_after_secs.max(1),
+        }
+    }
+
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self::ServiceUnavailable(message.into())
     }
@@ -77,47 +93,110 @@ impl AppError {
     }
 }
 
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation { message, .. } => write!(f, "{message}"),
+            Self::BadRequest(msg) | Self::NotFound(msg) | Self::ServiceUnavailable(msg) => {
+                write!(f, "{msg}")
+            }
+            Self::Conflict { code, message } => write!(f, "{code}: {message}"),
+            Self::Unauthorized => write!(f, "unauthorized"),
+            Self::RateLimited { retry_after_secs } => {
+                write!(f, "rate limit exceeded (retry after {retry_after_secs}s)")
+            }
+            Self::Internal(msg) => write!(f, "internal error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code, message, details) = match self {
-            Self::Validation { message, details } => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_error",
-                message,
-                details,
-            ),
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message, vec![]),
-            Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message, vec![]),
-            Self::Conflict { code, message } => (StatusCode::CONFLICT, code, message, vec![]),
-            Self::ServiceUnavailable(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                message,
-                vec![],
-            ),
-            Self::Internal(log_context) => {
-                // Never expose internal/SQL error details to API callers.
-                tracing::error!(error = %log_context, "internal server error");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "An internal error occurred".to_string(),
-                    vec![],
+        match self {
+            Self::Unauthorized => {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorEnvelope {
+                        error: ErrorBody {
+                            code: "unauthorized",
+                            message: "Invalid or missing API key".to_string(),
+                            details: vec![],
+                        },
+                    }),
                 )
+                    .into_response();
+                resp.headers_mut()
+                    .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                resp
             }
-        };
+            Self::RateLimited { retry_after_secs } => {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(ErrorEnvelope {
+                        error: ErrorBody {
+                            code: "rate_limit_exceeded",
+                            message: "Rate limit exceeded".to_string(),
+                            details: vec![],
+                        },
+                    }),
+                )
+                    .into_response();
+                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(RETRY_AFTER, val);
+                }
+                resp
+            }
+            other => {
+                let (status, code, message, details) = match other {
+                    Self::Validation { message, details } => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "validation_error",
+                        message,
+                        details,
+                    ),
+                    Self::BadRequest(message) => {
+                        (StatusCode::BAD_REQUEST, "bad_request", message, vec![])
+                    }
+                    Self::NotFound(message) => {
+                        (StatusCode::NOT_FOUND, "not_found", message, vec![])
+                    }
+                    Self::Conflict { code, message } => {
+                        (StatusCode::CONFLICT, code, message, vec![])
+                    }
+                    Self::ServiceUnavailable(message) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "service_unavailable",
+                        message,
+                        vec![],
+                    ),
+                    Self::Internal(log_context) => {
+                        // Never expose internal/SQL error details to API callers.
+                        tracing::error!(error = %log_context, "internal server error");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            "An internal error occurred".to_string(),
+                            vec![],
+                        )
+                    }
+                    Self::Unauthorized | Self::RateLimited { .. } => unreachable!(),
+                };
 
-        (
-            status,
-            Json(ErrorEnvelope {
-                error: ErrorBody {
-                    code,
-                    message,
-                    details,
-                },
-            }),
-        )
-            .into_response()
+                (
+                    status,
+                    Json(ErrorEnvelope {
+                        error: ErrorBody {
+                            code,
+                            message,
+                            details,
+                        },
+                    }),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
