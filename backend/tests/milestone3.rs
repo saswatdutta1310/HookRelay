@@ -1946,6 +1946,19 @@ async fn sse_stream_delivers_live_events_and_emits_resync_on_lag() {
             .starts_with("text/event-stream")
     );
 
+    // Stream emits an immediate `: connected` SSE comment so EventSource.onopen fires without
+    // waiting 15s for the first keepalive.
+    let initial_chunk = tokio::time::timeout(Duration::from_millis(500), filtered_resp.chunk())
+        .await
+        .expect("initial SSE comment arrives immediately")
+        .unwrap()
+        .expect("initial SSE chunk present");
+    assert!(
+        String::from_utf8_lossy(&initial_chunk).contains(": connected"),
+        "expected initial `: connected` comment, got: {:?}",
+        String::from_utf8_lossy(&initial_chunk)
+    );
+
     let mut unfiltered_resp = client
         .get(format!("{base}/v1/stream"))
         .send()
