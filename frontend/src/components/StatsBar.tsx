@@ -92,7 +92,7 @@ export function StatsBar({ stats, loading, onSelectState }: StatsBarProps) {
         })}
 
         <div
-          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-1.5"
+          className="col-span-2 flex items-center justify-between gap-2 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-3 py-1.5 sm:col-span-2 lg:col-span-1"
           title="Age of the oldest delivery currently waiting in pending state"
         >
           <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--hr-text-subtle)]">
