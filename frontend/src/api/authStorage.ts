@@ -12,7 +12,7 @@
 const API_KEY_STORAGE_KEY = 'hookrelay.api_key';
 const MOCK_LOGGED_OUT_KEY = 'hookrelay.mock_logged_out';
 export const MOCK_DEFAULT_API_KEY =
-  'hrk_mockdemo_bW9ja19kZWZhdWx0X2tleV8zMl9ieXRlc19sb25nMDA';
+  'hrk_mock_bW9ja19kZWZhdWx0X2tleV8zMl9ieXRlc19sb25nMDA';
 
 export function getStoredApiKey(useMock = false): string | null {
   try {

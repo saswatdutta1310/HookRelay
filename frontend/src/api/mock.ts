@@ -1,3 +1,4 @@
+import { MOCK_DEFAULT_API_KEY } from './authStorage';
 import {
   decodeWhsecSecret,
   STANDARD_WEBHOOK_TOLERANCE_SECS,
@@ -34,6 +35,7 @@ import {
   type HealthzResponse,
   type MeResponse,
   type PaginationParams,
+  type RateLimitInfo,
   type ResolvedIpVerdict,
   type RotateSecretResponse,
   type SseStreamEvent,
@@ -129,9 +131,18 @@ interface MockReceiverSlot {
   received: MockNamedRecordedRequest[];
 }
 
+interface MockRateLimitState {
+  limit: number;
+  remaining: number;
+  force429Count: number;
+  retryAfterSecs: number;
+  enforceExhaustion: boolean;
+}
+
 interface MockState {
   apiKeys: ApiKeyRecord[];
   apiKeyByToken: Map<string, string>;
+  rateLimit: MockRateLimitState;
   endpoints: Endpoint[];
   events: Event[];
   deliveries: Delivery[];
@@ -1000,11 +1011,10 @@ function createInitialState(): MockState {
   }
 
   const defaultKeyId = '11111111-1111-4111-8111-111111111111';
-  const defaultMockToken = 'hrk_mockdemo_bW9ja19kZWZhdWx0X2tleV8zMl9ieXRlc19sb25nMDA';
   const defaultKeyRecord: ApiKeyRecord = {
     id: defaultKeyId,
     name: 'mock-console',
-    prefix: 'mockdemo',
+    prefix: 'mock',
     created_at: new Date(Date.now() - 3600_000).toISOString(),
     last_used_at: new Date().toISOString(),
     revoked_at: null,
@@ -1012,7 +1022,14 @@ function createInitialState(): MockState {
 
   const state: MockState = {
     apiKeys: [defaultKeyRecord],
-    apiKeyByToken: new Map([[defaultMockToken, defaultKeyId]]),
+    apiKeyByToken: new Map([[MOCK_DEFAULT_API_KEY, defaultKeyId]]),
+    rateLimit: {
+      limit: 100,
+      remaining: 100,
+      force429Count: 0,
+      retryAfterSecs: 1,
+      enforceExhaustion: false,
+    },
     endpoints,
     events,
     deliveries,
@@ -2680,26 +2697,10 @@ export const mockApi = {
   },
 
   async getMe(apiKey?: string): Promise<MeResponse> {
-    if (apiKey !== undefined) {
-      const trimmed = apiKey.trim();
-      const matchedId = store.apiKeyByToken.get(trimmed);
-      const matched = matchedId
-        ? store.apiKeys.find((k) => k.id === matchedId && k.revoked_at === null)
-        : store.apiKeys.find((k) => k.revoked_at === null);
-      if (!trimmed.startsWith('hrk_') || !matched) {
-        throw new ApiHttpError(401, 'unauthorized', 'Invalid or missing API key');
-      }
-      matched.last_used_at = new Date().toISOString();
-      return {
-        tenant: { id: '00000000-0000-0000-0000-000000000001', name: 'default (mock)' },
-        api_key: { id: matched.id, name: matched.name, prefix: matched.prefix },
-      };
-    }
-
-    const active = store.apiKeys.find((k) => k.revoked_at === null) ?? store.apiKeys[0];
+    const { key } = assertMockAuthAndRateLimit(apiKey ?? MOCK_DEFAULT_API_KEY);
     return {
       tenant: { id: '00000000-0000-0000-0000-000000000001', name: 'default (mock)' },
-      api_key: { id: active.id, name: active.name, prefix: active.prefix },
+      api_key: { id: key.id, name: key.name, prefix: key.prefix },
     };
   },
 
@@ -2723,7 +2724,8 @@ export const mockApi = {
       ]);
     }
     const id = makeUuid();
-    const prefix = Math.random().toString(36).slice(2, 10).padEnd(8, '0').slice(0, 8);
+    const suffix = Math.random().toString(36).slice(2, 6).padEnd(4, '0').slice(0, 4);
+    const prefix = `mock_${suffix}`;
     const secret = generateSecret().replace('whsec_', '').replace(/[^A-Za-z0-9_-]/g, 'a');
     const fullKey = `hrk_${prefix}_${secret.slice(0, 43).padEnd(43, 'A')}`;
     const created_at = new Date().toISOString();
@@ -2764,6 +2766,96 @@ export const mockApi = {
     }
   },
 };
+
+export function setMockRateLimitConfig(opts: {
+  limit?: number;
+  remaining?: number;
+  force429Count?: number;
+  retryAfterSecs?: number;
+  enforceExhaustion?: boolean;
+}): void {
+  if (opts.limit !== undefined) {
+    store.rateLimit.limit = Math.max(1, Math.floor(opts.limit));
+  }
+  if (opts.remaining !== undefined) {
+    store.rateLimit.remaining = Math.max(0, Math.floor(opts.remaining));
+  }
+  if (opts.force429Count !== undefined) {
+    store.rateLimit.force429Count = Math.max(0, Math.floor(opts.force429Count));
+  }
+  if (opts.retryAfterSecs !== undefined) {
+    store.rateLimit.retryAfterSecs = Math.max(1, Math.floor(opts.retryAfterSecs));
+  }
+  if (opts.enforceExhaustion !== undefined) {
+    store.rateLimit.enforceExhaustion = opts.enforceExhaustion;
+  }
+}
+
+export function getMockRateLimitInfo(): RateLimitInfo {
+  return {
+    limit: store.rateLimit.limit,
+    remaining: store.rateLimit.remaining,
+  };
+}
+
+export function assertMockAuthAndRateLimit(apiKey: string | null | undefined): {
+  key: ApiKeyRecord;
+  rateLimit: RateLimitInfo;
+} {
+  const trimmed = (apiKey ?? '').trim();
+  if (!trimmed.startsWith('hrk_mock_')) {
+    throw new ApiHttpError(401, 'unauthorized', 'Invalid or missing API key');
+  }
+
+  const matchedId = store.apiKeyByToken.get(trimmed);
+  let matched: ApiKeyRecord | undefined;
+  if (matchedId) {
+    matched = store.apiKeys.find((k) => k.id === matchedId && k.revoked_at === null);
+  } else {
+    matched = store.apiKeys.find((k) => k.revoked_at === null);
+  }
+
+  if (!matched) {
+    throw new ApiHttpError(401, 'unauthorized', 'Invalid or missing API key');
+  }
+
+  if (
+    store.rateLimit.force429Count > 0 ||
+    (store.rateLimit.enforceExhaustion && store.rateLimit.remaining <= 0)
+  ) {
+    if (store.rateLimit.force429Count > 0) {
+      store.rateLimit.force429Count -= 1;
+    }
+    const rateLimit: RateLimitInfo = {
+      limit: store.rateLimit.limit,
+      remaining: 0,
+    };
+    store.rateLimit.remaining = 0;
+    throw new ApiHttpError(
+      429,
+      'rate_limit_exceeded',
+      'Rate limit exceeded',
+      [],
+      store.rateLimit.retryAfterSecs,
+      rateLimit,
+    );
+  }
+
+  matched.last_used_at = new Date().toISOString();
+  if (store.rateLimit.enforceExhaustion) {
+    store.rateLimit.remaining = Math.max(0, store.rateLimit.remaining - 1);
+  } else {
+    store.rateLimit.remaining = Math.max(1, store.rateLimit.remaining - 1);
+  }
+
+  return {
+    key: matched,
+    rateLimit: {
+      limit: store.rateLimit.limit,
+      remaining: store.rateLimit.remaining,
+    },
+  };
+}
 
 function validateMockWhsec(secret: string): string | null {
   const trimmed = secret.trim();

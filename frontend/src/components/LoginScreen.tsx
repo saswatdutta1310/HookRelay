@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Eye, EyeOff, KeyRound, Radio, ShieldCheck, Terminal } from 'lucide-react';
+import { MOCK_DEFAULT_API_KEY } from '../api/authStorage';
 
 interface LoginScreenProps {
   onLogin: (apiKey: string) => Promise<void>;
@@ -114,9 +115,7 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
             <button
               type="button"
               disabled={submitting}
-              onClick={() =>
-                void onLogin('hrk_mockdemo_bW9ja19kZWZhdWx0X2tleV8zMl9ieXRlc19sb25nMDA')
-              }
+              onClick={() => void onLogin(MOCK_DEFAULT_API_KEY)}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs font-medium text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel)]"
             >
               Use Mock Demo Key

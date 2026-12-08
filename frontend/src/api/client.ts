@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { getStoredApiKey } from './authStorage';
-import { createMockEventSource, mockApi } from './mock';
+import {
+  assertMockAuthAndRateLimit,
+  createMockEventSource,
+  mockApi,
+} from './mock';
 import {
   ApiErrorBodySchema,
   ApiHttpError,
@@ -19,6 +23,7 @@ import {
   EventSchema,
   HealthzResponseSchema,
   MeResponseSchema,
+  RateLimitInfoSchema,
   RotateSecretResponseSchema,
   SseAttemptCreatedSchema,
   SseDeliveryUpdatedSchema,
@@ -47,6 +52,7 @@ import {
   type HealthzResponse,
   type MeResponse,
   type PaginationParams,
+  type RateLimitInfo,
   type RotateSecretResponse,
   type SsrfCheckResponse,
   type StatsResponse,
@@ -57,12 +63,71 @@ export const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
 interface ClientAuthHooks {
   onUnauthorized?: () => void;
   onRateLimited?: (retryAfterSecs: number) => void;
+  onRateLimitUpdate?: (info: RateLimitInfo) => void;
 }
 
 let authHooks: ClientAuthHooks = {};
+let lastRateLimit: RateLimitInfo | null = null;
 
 export function setClientAuthHooks(hooks: ClientAuthHooks): void {
   authHooks = hooks;
+}
+
+export function parseRetryAfterHeader(headers: Headers): number | undefined {
+  const raw = headers.get('retry-after')?.trim();
+  if (!raw) return undefined;
+  if (/^\d+$/.test(raw)) {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) ? Math.max(1, parsed) : 1;
+  }
+  const timestampMs = Date.parse(raw);
+  if (Number.isFinite(timestampMs)) {
+    return Math.max(1, Math.ceil((timestampMs - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
+export function parseRateLimitHeaders(headers: Headers): RateLimitInfo | undefined {
+  const limitRaw = headers.get('ratelimit-limit')?.trim();
+  const remainingRaw = headers.get('ratelimit-remaining')?.trim();
+  if (!limitRaw || !remainingRaw) return undefined;
+  if (!/^\d+$/.test(limitRaw) || !/^\d+$/.test(remainingRaw)) return undefined;
+  const parsed = RateLimitInfoSchema.safeParse({
+    limit: Number.parseInt(limitRaw, 10),
+    remaining: Number.parseInt(remainingRaw, 10),
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+function recordRateLimit(info: RateLimitInfo | undefined): void {
+  if (!info) return;
+  lastRateLimit = info;
+  authHooks.onRateLimitUpdate?.(info);
+}
+
+async function runMockRequest<T>(
+  fn: () => Promise<T>,
+  options?: { apiKeyOverride?: string; skipUnauthorizedHook?: boolean },
+): Promise<T> {
+  const token = options?.apiKeyOverride ?? getStoredApiKey(USE_MOCK);
+  try {
+    const { rateLimit } = assertMockAuthAndRateLimit(token);
+    recordRateLimit(rateLimit);
+    return await fn();
+  } catch (err: unknown) {
+    if (err instanceof ApiHttpError) {
+      if (err.rateLimit) {
+        recordRateLimit(err.rateLimit);
+      }
+      if (err.status === 401 && !options?.skipUnauthorizedHook) {
+        authHooks.onUnauthorized?.();
+      }
+      if (err.status === 429) {
+        authHooks.onRateLimited?.(err.retryAfterSecs ?? 1);
+      }
+    }
+    throw err;
+  }
 }
 
 function validateResponse<T>(
@@ -111,6 +176,9 @@ async function executeApiRequest(
     headers,
   });
 
+  const parsedRateLimit = parseRateLimitHeaders(response.headers);
+  recordRateLimit(parsedRateLimit);
+
   const text = await response.text();
   if (!response.ok) {
     let json: unknown = null;
@@ -122,20 +190,31 @@ async function executeApiRequest(
       }
     }
 
-    const retryAfterRaw = response.headers.get('retry-after');
-    const retryAfterSecs = retryAfterRaw ? Math.max(1, Number.parseInt(retryAfterRaw, 10) || 1) : undefined;
+    const retryAfterSecs = parseRetryAfterHeader(response.headers);
 
     if (response.status === 401 && !init?.skipUnauthorizedHook) {
       authHooks.onUnauthorized?.();
     }
     if (response.status === 429) {
+      const effectiveRateLimit: RateLimitInfo = parsedRateLimit ?? {
+        limit: lastRateLimit?.limit ?? 100,
+        remaining: 0,
+      };
+      recordRateLimit(effectiveRateLimit);
       authHooks.onRateLimited?.(retryAfterSecs ?? 1);
     }
 
     const parsedErr = ApiErrorBodySchema.safeParse(json);
     if (parsedErr.success) {
       const { code, message, details } = parsedErr.data.error;
-      throw new ApiHttpError(response.status, code, message, details ?? [], retryAfterSecs);
+      throw new ApiHttpError(
+        response.status,
+        code,
+        message,
+        details ?? [],
+        retryAfterSecs,
+        parsedRateLimit,
+      );
     }
     if (json === null && text.length > 0) {
       throw new ApiHttpError(
@@ -144,6 +223,7 @@ async function executeApiRequest(
         `Expected JSON response from ${path} (HTTP ${response.status}).`,
         [],
         retryAfterSecs,
+        parsedRateLimit,
       );
     }
     if (import.meta.env.DEV) {
@@ -156,6 +236,7 @@ async function executeApiRequest(
       `Request to ${path} failed with HTTP ${response.status}.`,
       [],
       retryAfterSecs,
+      parsedRateLimit,
     );
   }
 
@@ -367,7 +448,11 @@ export function connectStreamWithBackoff(
 export function createFetchEventSource(
   url: string,
   apiKey: string,
-  options?: { onUnauthorized?: () => void },
+  options?: {
+    onUnauthorized?: () => void;
+    onRateLimited?: (retryAfterSecs: number) => void;
+    onRateLimitUpdate?: (info: RateLimitInfo) => void;
+  },
 ): StreamEventSourceLike {
   const controller = new AbortController();
   const listeners = new Map<string, Set<(ev: MessageEvent<string>) => void>>();
@@ -421,12 +506,27 @@ export function createFetchEventSource(
           authorization: `Bearer ${apiKey}`,
           accept: 'text/event-stream',
         },
+        cache: 'no-store',
         signal: controller.signal,
       });
+
+      const rateLimit = parseRateLimitHeaders(response.headers);
+      if (rateLimit) {
+        options?.onRateLimitUpdate?.(rateLimit);
+      }
 
       if (response.status === 401) {
         closed = true;
         options?.onUnauthorized?.();
+        return;
+      }
+
+      if (response.status === 429) {
+        const retryAfterSecs = parseRetryAfterHeader(response.headers) ?? 1;
+        options?.onRateLimited?.(retryAfterSecs);
+        if (!closed) {
+          source.onerror?.(new globalThis.Event('error'));
+        }
         return;
       }
 
@@ -456,6 +556,11 @@ export function createFetchEventSource(
         }
       }
 
+      buffer += decoder.decode().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (buffer.trim().length > 0) {
+        dispatchFrame(buffer);
+      }
+
       if (!closed) {
         source.onerror?.(new globalThis.Event('error'));
       }
@@ -470,6 +575,10 @@ export function createFetchEventSource(
 }
 
 export const apiClient = {
+  getLastRateLimit(): RateLimitInfo | null {
+    return lastRateLimit;
+  },
+
   async getHealthz(): Promise<HealthzResponse> {
     const data = USE_MOCK
       ? await mockApi.getHealthz()
@@ -478,11 +587,15 @@ export const apiClient = {
   },
 
   async getMe(apiKeyOverride?: string): Promise<MeResponse> {
+    const skipUnauthorizedHook = apiKeyOverride !== undefined;
     const data = USE_MOCK
-      ? await mockApi.getMe(apiKeyOverride)
+      ? await runMockRequest(() => mockApi.getMe(apiKeyOverride), {
+          apiKeyOverride,
+          skipUnauthorizedHook,
+        })
       : await requestJson('/v1/me', MeResponseSchema, {
           apiKeyOverride,
-          skipUnauthorizedHook: apiKeyOverride !== undefined,
+          skipUnauthorizedHook,
         });
     return validateResponse(MeResponseSchema, data, 'GET /v1/me');
   },
@@ -490,14 +603,14 @@ export const apiClient = {
   async listApiKeys(params?: PaginationParams): Promise<ApiKeyListResponse> {
     const query = buildQueryString({ limit: params?.limit, cursor: params?.cursor });
     const data = USE_MOCK
-      ? await mockApi.listApiKeys(params)
+      ? await runMockRequest(() => mockApi.listApiKeys(params))
       : await requestJson(`/v1/api-keys${query}`, ApiKeyListResponseSchema);
     return validateResponse(ApiKeyListResponseSchema, data, 'GET /v1/api-keys');
   },
 
   async createApiKey(name: string): Promise<CreateApiKeyResponse> {
     const data = USE_MOCK
-      ? await mockApi.createApiKey({ name })
+      ? await runMockRequest(() => mockApi.createApiKey({ name }))
       : await requestJson('/v1/api-keys', CreateApiKeyResponseSchema, {
           method: 'POST',
           body: JSON.stringify({ name }),
@@ -507,7 +620,7 @@ export const apiClient = {
 
   async revokeApiKey(keyId: string): Promise<void> {
     if (USE_MOCK) {
-      await mockApi.revokeApiKey(keyId);
+      await runMockRequest(() => mockApi.revokeApiKey(keyId));
       return;
     }
     await requestNoContent(`/v1/api-keys/${encodeURIComponent(keyId)}`, {
@@ -518,21 +631,21 @@ export const apiClient = {
   async listEndpoints(params?: PaginationParams): Promise<EndpointListResponse> {
     const query = buildQueryString({ limit: params?.limit, cursor: params?.cursor });
     const data = USE_MOCK
-      ? await mockApi.listEndpoints(params)
+      ? await runMockRequest(() => mockApi.listEndpoints(params))
       : await requestJson(`/v1/endpoints${query}`, EndpointListResponseSchema);
     return validateResponse(EndpointListResponseSchema, data, 'GET /v1/endpoints');
   },
 
   async getEndpoint(id: string): Promise<Endpoint> {
     const data = USE_MOCK
-      ? await mockApi.getEndpoint(id)
+      ? await runMockRequest(() => mockApi.getEndpoint(id))
       : await requestJson(`/v1/endpoints/${encodeURIComponent(id)}`, EndpointSchema);
     return validateResponse(EndpointSchema, data, `GET /v1/endpoints/${id}`);
   },
 
   async createEndpoint(input: CreateEndpointRequest): Promise<CreateEndpointResponse> {
     const data = USE_MOCK
-      ? await mockApi.createEndpoint(input)
+      ? await runMockRequest(() => mockApi.createEndpoint(input))
       : await requestJson('/v1/endpoints', CreateEndpointResponseSchema, {
           method: 'POST',
           body: JSON.stringify(input),
@@ -543,14 +656,14 @@ export const apiClient = {
   async listEvents(params?: PaginationParams): Promise<EventListResponse> {
     const query = buildQueryString({ limit: params?.limit, cursor: params?.cursor });
     const data = USE_MOCK
-      ? await mockApi.listEvents(params)
+      ? await runMockRequest(() => mockApi.listEvents(params))
       : await requestJson(`/v1/events${query}`, EventListResponseSchema);
     return validateResponse(EventListResponseSchema, data, 'GET /v1/events');
   },
 
   async getEvent(id: string): Promise<Event> {
     const data = USE_MOCK
-      ? await mockApi.getEvent(id)
+      ? await runMockRequest(() => mockApi.getEvent(id))
       : await requestJson(`/v1/events/${encodeURIComponent(id)}`, EventSchema);
     return validateResponse(EventSchema, data, `GET /v1/events/${id}`);
   },
@@ -560,7 +673,7 @@ export const apiClient = {
     options?: { idempotencyKey?: string },
   ): Promise<CreateEventResult> {
     if (USE_MOCK) {
-      const res = await mockApi.createEvent(input, options);
+      const res = await runMockRequest(() => mockApi.createEvent(input, options));
       return {
         response: validateResponse(CreateEventResponseSchema, res.response, 'POST /v1/events'),
         replayed: res.replayed,
@@ -612,21 +725,21 @@ export const apiClient = {
       cursor: params?.cursor,
     });
     const data = USE_MOCK
-      ? await mockApi.listDeliveries(params)
+      ? await runMockRequest(() => mockApi.listDeliveries(params))
       : await requestJson(`/v1/deliveries${query}`, DeliveryListResponseSchema);
     return validateResponse(DeliveryListResponseSchema, data, 'GET /v1/deliveries');
   },
 
   async getDelivery(id: string): Promise<Delivery> {
     const data = USE_MOCK
-      ? await mockApi.getDelivery(id)
+      ? await runMockRequest(() => mockApi.getDelivery(id))
       : await requestJson(`/v1/deliveries/${encodeURIComponent(id)}`, DeliverySchema);
     return validateResponse(DeliverySchema, data, `GET /v1/deliveries/${id}`);
   },
 
   async listDeliveryAttempts(deliveryId: string): Promise<AttemptListResponse> {
     const data = USE_MOCK
-      ? await mockApi.listDeliveryAttempts(deliveryId)
+      ? await runMockRequest(() => mockApi.listDeliveryAttempts(deliveryId))
       : await requestJson(
           `/v1/deliveries/${encodeURIComponent(deliveryId)}/attempts`,
           AttemptListResponseSchema,
@@ -640,7 +753,7 @@ export const apiClient = {
 
   async replayDelivery(deliveryId: string): Promise<Delivery> {
     const data = USE_MOCK
-      ? await mockApi.replayDelivery(deliveryId)
+      ? await runMockRequest(() => mockApi.replayDelivery(deliveryId))
       : await requestJson(
           `/v1/deliveries/${encodeURIComponent(deliveryId)}/replay`,
           DeliverySchema,
@@ -651,7 +764,7 @@ export const apiClient = {
 
   async bulkReplayDeliveries(filter: BulkReplayRequest): Promise<BulkReplayResponse> {
     const data = USE_MOCK
-      ? await mockApi.bulkReplayDeliveries(filter)
+      ? await runMockRequest(() => mockApi.bulkReplayDeliveries(filter))
       : await requestJson('/v1/deliveries/replay', BulkReplayResponseSchema, {
           method: 'POST',
           body: JSON.stringify(filter),
@@ -661,7 +774,7 @@ export const apiClient = {
 
   async getStats(): Promise<StatsResponse> {
     const data = USE_MOCK
-      ? await mockApi.getStats()
+      ? await runMockRequest(() => mockApi.getStats())
       : await requestJson('/v1/stats', StatsResponseSchema);
     return validateResponse(StatsResponseSchema, data, 'GET /v1/stats');
   },
@@ -672,7 +785,7 @@ export const apiClient = {
   ): Promise<RotateSecretResponse> {
     const body = overlapSecs === undefined ? {} : { overlap_secs: overlapSecs };
     const data = USE_MOCK
-      ? await mockApi.rotateEndpointSecret(endpointId, overlapSecs)
+      ? await runMockRequest(() => mockApi.rotateEndpointSecret(endpointId, overlapSecs))
       : await requestJson(
           `/v1/endpoints/${encodeURIComponent(endpointId)}/rotate-secret`,
           RotateSecretResponseSchema,
@@ -690,7 +803,7 @@ export const apiClient = {
 
   async resetEndpointCircuit(endpointId: string): Promise<Endpoint> {
     const data = USE_MOCK
-      ? await mockApi.resetEndpointCircuit(endpointId)
+      ? await runMockRequest(() => mockApi.resetEndpointCircuit(endpointId))
       : await requestJson(
           `/v1/endpoints/${encodeURIComponent(endpointId)}/circuit/reset`,
           EndpointSchema,
@@ -705,7 +818,7 @@ export const apiClient = {
 
   async checkSsrf(url: string): Promise<SsrfCheckResponse> {
     const data = USE_MOCK
-      ? await mockApi.checkSsrf(url)
+      ? await runMockRequest(() => mockApi.checkSsrf(url))
       : await requestJson('/v1/ssrf/check', SsrfCheckResponseSchema, {
           method: 'POST',
           body: JSON.stringify({ url }),
@@ -715,9 +828,26 @@ export const apiClient = {
 
   subscribeStream(handlers: StreamHandlers, endpointId?: string): () => void {
     const apiKey = getStoredApiKey(USE_MOCK);
-    if (!USE_MOCK && (!apiKey || typeof fetch === 'undefined')) {
+    if (!apiKey || (!USE_MOCK && typeof fetch === 'undefined')) {
       handlers.onStatusChange?.('reconnecting');
       return () => {};
+    }
+
+    if (USE_MOCK) {
+      try {
+        const { rateLimit } = assertMockAuthAndRateLimit(apiKey);
+        recordRateLimit(rateLimit);
+      } catch (err: unknown) {
+        if (err instanceof ApiHttpError) {
+          if (err.status === 401) {
+            authHooks.onUnauthorized?.();
+          } else if (err.status === 429) {
+            authHooks.onRateLimited?.(err.retryAfterSecs ?? 1);
+          }
+        }
+        handlers.onStatusChange?.('reconnecting');
+        return () => {};
+      }
     }
 
     const query = buildQueryString({ endpoint_id: endpointId });
@@ -725,8 +855,10 @@ export const apiClient = {
       () =>
         USE_MOCK
           ? createMockEventSource(endpointId)
-          : createFetchEventSource(`/v1/stream${query}`, apiKey ?? '', {
+          : createFetchEventSource(`/v1/stream${query}`, apiKey, {
               onUnauthorized: () => authHooks.onUnauthorized?.(),
+              onRateLimited: (retryAfterSecs) => authHooks.onRateLimited?.(retryAfterSecs),
+              onRateLimitUpdate: (info) => recordRateLimit(info),
             }),
       handlers,
       { initialConnected: USE_MOCK },
