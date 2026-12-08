@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
-use futures_util::stream::Stream;
+use futures_util::stream::{Stream, StreamExt as _};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -157,7 +157,10 @@ async fn stream_events(
         active_clients = state.sse.active_clients(),
         "SSE client subscribed"
     );
-    let stream = futures_util::stream::unfold(guard, move |mut guard| async move {
+    let initial = futures_util::stream::once(std::future::ready(Ok(
+        Event::default().comment("connected")
+    )));
+    let updates = futures_util::stream::unfold(guard, move |mut guard| async move {
         loop {
             match guard.rx.recv().await {
                 Ok(item) => {
@@ -179,6 +182,7 @@ async fn stream_events(
             }
         }
     });
+    let stream = initial.chain(updates);
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()

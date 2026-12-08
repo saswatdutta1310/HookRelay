@@ -750,6 +750,20 @@
   - Live headless Firefox walkthrough (`VITE_USE_MOCK=false`) -> exit 0 (`[walkthrough] PASS: Full Milestone 3 Definition of Done walkthrough succeeded cleanly!`)
 - **Next task**: Milestone 3 complete on backend & infra; awaiting human review or Milestone 4 instructions.
 
+---
+
+## M3 Verifier Fix: Immediate `: connected` SSE Comment (`CONTRACT REQUEST` Resolution)
+
+- **Status**: Complete
+- **Skills used**: `surgical-patch`, `lint-and-validate`, `verification-before-completion`
+- **Summary**:
+  - Resolved `CONTRACT REQUEST (Backend M3 SSE)` from `docs/progress/agy2.md:462`: updated `stream_events` in `backend/src/routes.rs` to prepend an immediate `Event::default().comment("connected")` frame before the broadcast `unfold` stream so direct `EventSource` clients fire `onopen` immediately without waiting 15s for the first keepalive.
+  - Added immediate `: connected` chunk assertion (`< 500ms`) in `sse_stream_delivers_live_events_and_emits_resync_on_lag` (`backend/tests/milestone3.rs`).
+- **Verification**:
+  - `cargo fmt --check` -> exit 0
+  - `cargo clippy --all-targets -- -D warnings` -> exit 0
+  - `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test` -> 54 unit + 37 integration = 91 passed, 0 failed.
+
 
 
 
