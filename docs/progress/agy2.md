@@ -559,3 +559,23 @@
   - `npm --prefix frontend test -- --run` -> passed (11 test files, 48/48 tests)
   - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
 - **Next task**: Ready for Task J2 when sent.
+
+## Task J2: Login Screen, Header Tenant/Logout/Docs, Global 401/429 Handling, and Keyboard-Accessible API Keys Panel
+- **Status**: Completed
+- **Skills used**: `api-security-best-practices`, `design-ux`, `accessibility`, `vitest-skill`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [frontend/src/components/LoginScreen.tsx](file:///home/dutta/hookrelay/frontend/src/components/LoginScreen.tsx): added `/docs/` header link, accessible `:focus-visible` outlines (removed `focus:outline-none`), `aria-invalid`/`aria-describedby` wiring, `aria-pressed` on the show/hide key button, and unified `runLogin` loading/error handling for both form submission and the `Use Mock Demo Key` button.
+  - Updated [frontend/src/components/ConfirmDialog.tsx](file:///home/dutta/hookrelay/frontend/src/components/ConfirmDialog.tsx): added `Tab`/`Shift+Tab` focus trapping, capture-phase `Escape` handling, and focus restoration to the triggering control on close.
+  - Updated [frontend/src/components/ApiKeysPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/ApiKeysPanel.tsx): added explicit `Revoked` timestamp column (`<time>` / `—`) alongside `Prefix`, `Created`, `Last Used`, and `Status`; added inline `role="alert"` validation on blank key names, readonly select-on-focus one-time secret display + `Copy` button with `aria-live="polite"` feedback, unique `Revoke {name}` labels, and an inline dismissible plain-language `409 last_key` alert alongside the warning toast.
+  - Updated [frontend/src/components/LeftNavPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/LeftNavPanel.tsx) & [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx): ensured `>= 24px` target sizes on header `Docs` (`/docs/`) and `Logout` controls and surfaced `"Session expired or API key was revoked."` when a stored `sessionStorage` key fails initial `/v1/me` validation with `401`.
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md): documented `sessionStorage`-only auth key storage and its XSS tradeoff alongside nginx CSP and safe rendering mitigations (matching the code comment in [frontend/src/api/authStorage.ts](file:///home/dutta/hookrelay/frontend/src/api/authStorage.ts)).
+  - Expanded [frontend/src/api/m4AuthAndStream.test.tsx](file:///home/dutta/hookrelay/frontend/src/api/m4AuthAndStream.test.tsx): added 3 UI integration tests covering Login validation & `sessionStorage`-only persistence, `/docs/` link, global `401` redirect, `429` toast with retry countdown, and keyboard-accessible API key creation/copy/`Escape`-revoke/`409 last_key` behavior.
+- **Assumptions**:
+  - Kept one `Logout` button and one tenant name badge in `LeftNavPanel` (while exposing `/docs/` on both `LoginScreen` and `LeftNavPanel`) so role/text queries remain unambiguous across desktop and mobile layouts.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed (0 errors, 0 warnings)
+  - `npm --prefix frontend run typecheck` -> passed (`tsc --noEmit` exit 0)
+  - `npm --prefix frontend test -- --run` -> passed (11 test files, 51/51 tests)
+  - `npm --prefix frontend run build` -> passed (`vite build` exit 0)
+- **Next task**: Ready for Task J3 when sent.

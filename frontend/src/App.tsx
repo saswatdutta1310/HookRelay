@@ -692,10 +692,15 @@ export function App() {
           setAuthChecking(false);
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!cancelled) {
           clearStoredApiKey(USE_MOCK);
           setMe(null);
+          setAuthError(
+            err instanceof ApiHttpError && err.status === 401
+              ? 'Session expired or API key was revoked.'
+              : null,
+          );
           setAuthChecking(false);
         }
       });

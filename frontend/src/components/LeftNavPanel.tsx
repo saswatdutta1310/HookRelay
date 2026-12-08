@@ -115,7 +115,7 @@ export function LeftNavPanel({
             target="_blank"
             rel="noopener noreferrer"
             title="OpenAPI Swagger UI"
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:text-[var(--hr-text)]"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:text-[var(--hr-text)]"
           >
             <BookOpen className="h-3 w-3" aria-hidden="true" />
             Docs
@@ -125,7 +125,7 @@ export function LeftNavPanel({
             onClick={onLogout}
             aria-label="Logout"
             title="Sign out"
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300"
+            className="inline-flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300"
           >
             <LogOut className="h-3 w-3" aria-hidden="true" />
           </button>
