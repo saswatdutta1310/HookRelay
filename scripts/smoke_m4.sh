@@ -75,9 +75,11 @@ if [[ "${CHECK_FRONTEND}" == "true" ]]; then
 fi
 curl -sf "${BASE_URL}/metrics" | grep -q 'hookrelay_http_requests_total'
 
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
+
 echo "==> 3. Confirming unauthenticated /v1/me returns 401 with WWW-Authenticate: Bearer"
-unauth_headers="$(mktemp)"
-trap 'rm -f "${unauth_headers}"' EXIT
+unauth_headers="${TMP_DIR}/unauth_headers.txt"
 status_unauth="$(curl -s -D "${unauth_headers}" -o /dev/null -w '%{http_code}' "${BASE_URL}/v1/me")"
 if [[ "${status_unauth}" != "401" ]]; then
   echo "Expected HTTP 401 from unauthenticated /v1/me, got ${status_unauth}" >&2
@@ -105,12 +107,11 @@ if [[ -z "${key_a}" || -z "${key_b}" ]]; then
 fi
 
 echo "==> 5. Verifying /v1/me, RateLimit headers, and /v1/api-keys lifecycle"
-me_hdr="$(mktemp)"
+me_hdr="${TMP_DIR}/me_headers.txt"
 me_body="$(curl -sf -D "${me_hdr}" -H "Authorization: Bearer ${key_a}" "${BASE_URL}/v1/me")"
 grep -iq '^ratelimit-limit:' "${me_hdr}"
 grep -iq '^ratelimit-remaining:' "${me_hdr}"
 rate_limit="$(awk -F': ' 'tolower($1)=="ratelimit-limit"{gsub(/\r/,"",$2); print $2}' "${me_hdr}")"
-rm -f "${me_hdr}"
 
 python3 - "${me_body}" "${tenant_a}" <<'PY'
 import json, sys
@@ -146,14 +147,12 @@ if [[ "${revoked_status}" != "401" ]]; then
 fi
 
 primary_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"]["id"])' <<<"${me_body}")"
-last_key_body="$(mktemp)"
+last_key_body="${TMP_DIR}/last_key_body.json"
 last_key_status="$(curl -s -o "${last_key_body}" -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${key_a}" "${BASE_URL}/v1/api-keys/${primary_id}")"
 if [[ "${last_key_status}" != "409" ]] || ! grep -q '"last_key"' "${last_key_body}"; then
   echo "Expected 409 last_key revoking last active key, got ${last_key_status}: $(cat "${last_key_body}")" >&2
-  rm -f "${last_key_body}"
   exit 1
 fi
-rm -f "${last_key_body}"
 
 echo "==> 6. Verifying SSRF_ALLOW_HOSTS allows receiver and still blocks metadata"
 ssrf_ok="$(curl -sf -X POST -H "Authorization: Bearer ${key_a}" -H 'Content-Type: application/json' \

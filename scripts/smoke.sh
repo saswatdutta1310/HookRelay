@@ -3,15 +3,16 @@ set -euo pipefail
 
 # HookRelay Milestone 2 end-to-end smoke test.
 # Usage:
-#   ./scripts/smoke.sh
+#   ./scripts/smoke.sh [--spawn-backend]
 #   HOOKRELAY_URL=http://localhost:8080 ./scripts/smoke.sh
 
 BASE_URL="${HOOKRELAY_URL:-http://127.0.0.1:8080}"
 BASE_URL="${BASE_URL%/}"
+SPAWN_BACKEND="${SMOKE_SPAWN_BACKEND:-false}"
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+usage() {
   cat <<'EOF'
-Usage: ./scripts/smoke.sh
+Usage: ./scripts/smoke.sh [--spawn-backend]
 
 Exercises the HookRelay Milestone 2 HTTP flow against a running backend:
   1. GET /healthz (verifies status=ok and redis=up|down)
@@ -22,13 +23,37 @@ Exercises the HookRelay Milestone 2 HTTP flow against a running backend:
   6. Poll GET /v1/deliveries/{id} until async worker delivers (succeeded)
   7. Verify mock receiver headers, GET /v1/events, GET /v1/deliveries, attempts, and GET /v1/stats
 
+Options:
+  --spawn-backend     Build/run backend/target/debug/hookrelay on a free local port with
+                      ALLOW_PRIVATE_TARGETS=true and WORKER_POLL_MS=100 (requires Postgres & Redis)
+  -h, --help          Show this help text
+
 Environment variables:
   HOOKRELAY_URL       Base URL of the running backend (default: http://127.0.0.1:8080)
   HOOKRELAY_API_KEY   Optional Bearer API key (auto-provisioned via admin CLI if unset)
-  DATABASE_URL        Used only when auto-provisioning an API key via admin CLI
+  SMOKE_SPAWN_BACKEND Set to true to behave like --spawn-backend
+  DATABASE_URL        Used for --spawn-backend or when auto-provisioning an API key
+  REDIS_URL           Used for --spawn-backend
 EOF
-  exit 0
-fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --spawn-backend)
+      SPAWN_BACKEND="true"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
 
 for cmd in curl python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -41,11 +66,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 MOCK_PID=""
+BACKEND_PID=""
 API_KEY="${HOOKRELAY_API_KEY:-}"
 SKIP_AUTH=0
 
 cleanup() {
   local exit_code=$?
+  if [[ -n "$BACKEND_PID" ]] && kill -0 "$BACKEND_PID" >/dev/null 2>&1; then
+    kill -TERM "$BACKEND_PID" >/dev/null 2>&1 || true
+    wait "$BACKEND_PID" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$MOCK_PID" ]] && kill -0 "$MOCK_PID" >/dev/null 2>&1; then
     kill "$MOCK_PID" >/dev/null 2>&1 || true
     wait "$MOCK_PID" >/dev/null 2>&1 || true
@@ -116,6 +146,48 @@ assert_status() {
     fail "$context: expected HTTP $expected, got HTTP $HTTP_STATUS. Body: $HTTP_BODY"
   fi
 }
+
+if [[ "$SPAWN_BACKEND" == "true" ]]; then
+  command -v cargo >/dev/null 2>&1 || fail "cargo is required for --spawn-backend"
+  BACKEND_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  BACKEND_BIN="$REPO_ROOT/backend/target/debug/hookrelay"
+  if [[ ! -x "$BACKEND_BIN" ]]; then
+    log "Building backend binary for --spawn-backend..."
+    (cd "$REPO_ROOT/backend" && cargo build)
+  fi
+  DATABASE_URL="${DATABASE_URL:-postgres://hookrelay:hookrelay@localhost:5432/hookrelay}"
+  REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
+  BIND_ADDR="127.0.0.1:${BACKEND_PORT}"
+  BASE_URL="http://${BIND_ADDR}"
+  BACKEND_LOG="$TMP_DIR/backend.log"
+  log "Starting ephemeral backend at $BASE_URL (ALLOW_PRIVATE_TARGETS=true)"
+  DATABASE_URL="$DATABASE_URL" \
+  REDIS_URL="$REDIS_URL" \
+  BIND_ADDR="$BIND_ADDR" \
+  RUST_LOG="${RUST_LOG:-info,hookrelay=debug}" \
+  ALLOW_PRIVATE_TARGETS=true \
+  WORKER_ENABLED=true \
+  WORKER_POLL_MS=100 \
+    "$BACKEND_BIN" >"$BACKEND_LOG" 2>&1 &
+  BACKEND_PID=$!
+
+  READY=0
+  for _ in $(seq 1 100); do
+    if curl -fsS "$BASE_URL/healthz" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    if ! kill -0 "$BACKEND_PID" >/dev/null 2>&1; then
+      cat "$BACKEND_LOG" >&2 || true
+      fail "spawned backend exited early"
+    fi
+    sleep 0.1
+  done
+  [[ "$READY" -eq 1 ]] || {
+    cat "$BACKEND_LOG" >&2 || true
+    fail "spawned backend did not become ready at $BASE_URL/healthz"
+  }
+fi
 
 # Start an ephemeral local mock webhook receiver.
 MOCK_PORT_FILE="$TMP_DIR/mock.port"
