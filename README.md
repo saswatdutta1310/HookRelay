@@ -1,252 +1,170 @@
 # HookRelay
 
-HookRelay is a self-hosted webhook delivery gateway and observability console.
-Producers `POST` JSON events to HookRelay; the gateway delivers them asynchronously to registered HTTP/HTTPS endpoints (at-least-once delivery), signs every attempt with Standard Webhooks (`whsec_` HMAC-SHA256 + secret rotation overlap), guards outbound connections against SSRF with DNS pinning, protects unhealthy destinations with durable per-endpoint circuit breakers, retries failures with exponential backoff and full jitter, routes exhausted deliveries to a dead-letter state (`dead`) with one-click or bulk replay, and streams live updates via SSE into a React console.
+HookRelay is a self-hosted webhook delivery gateway and observability console built in Rust, PostgreSQL 16, Redis 7, and React/TypeScript. Producers `POST` JSON events to HookRelay; the gateway persists events and fan-out deliveries atomically, dispatches signed webhook attempts asynchronously with retries, circuit breakers, and SSRF protection, and streams live status updates to a multi-tenant console.
 
-> **Milestone 4 (Multi-Tenancy, Operability & Full Deployment)**: API-key multi-tenancy (`hrk_` SHA-256 bearer keys with `admin` CLI bootstrap and strict `tenant_id` 404 isolation), per-key Redis fixed-window rate limiting (`RATE_LIMIT_PER_SEC`), Prometheus metrics (`GET /metrics`), live OpenAPI 3.1 + Swagger UI (`/openapi.json`, `/docs`), non-root multi-stage Docker Compose deployment (`--profile app`, `--profile observability` Prometheus + Grafana), and reproducible Rust benchmark harness (`tools/bench`).
+- **Interactive API Docs**: `http://localhost:8080/docs/` (or `http://localhost:3000/docs/` via nginx) · OpenAPI 3.1 JSON: `/openapi.json`
+- **Benchmarks**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · Runner docs: [tools/bench/README.md](tools/bench/README.md)
+- **Live Demo Script (M4)**: [docs/DEMO_M4.md](docs/DEMO_M4.md)
 
-## Prerequisites
+## Five Promises
+
+1. **No silent loss** — Events and fan-out delivery rows are committed in a single PostgreSQL transaction before `POST /v1/events` returns `202 Accepted`. Every delivery settles in a visible terminal state (`succeeded`, `dead`, or `blocked`) with full attempt history and one-click/bulk dead-letter replay.
+2. **Explainable failures** — Every failed attempt records its `error_class` (`dns`, `connect`, `tls`, `timeout`, `http_4xx`, `http_5xx`, `blocked`, `other`), optional `error_detail`, HTTP status, duration, and up to 2 KB of response body, surfaced in plain language in the console timeline waterfall.
+3. **Safe egress (SSRF guard)** — All endpoint URLs are validated at registration, dry-run (`/v1/ssrf/check`), and send-time via single-resolve DNS pinning. Loopback, RFC1918 private ranges, CGNAT, link-local, cloud metadata (`169.254.0.0/16`, `fe80::/10`), and disallowed ports are blocked by default (`ALLOW_PRIVATE_TARGETS=false`), with explicit exact-hostname overrides (`SSRF_ALLOW_HOSTS`).
+4. **One-command run** — `docker compose --profile app up -d --build --wait` starts PostgreSQL, Redis, the Rust API + worker, the nginx-served console, and a local test receiver; add `--profile observability` for Prometheus and Grafana.
+5. **Standard Webhooks signing** — Outbound requests are signed with HMAC-SHA256 (`whsec_` secrets, `webhook-id`, `webhook-timestamp`, `webhook-signature`), supporting zero-downtime secret rotation overlap (`POST /v1/endpoints/{id}/rotate-secret`) and verified in the console Verify Playground and `tools/receiver`.
+
+## What Is and Is Not Guaranteed
+
+| Property | Guarantee | Details |
+| --- | --- | --- |
+| **Delivery semantics** | **At-least-once** | Every accepted delivery for an active/degraded/paused endpoint is persisted in Postgres and retried with exponential backoff + full jitter until `2xx`, exhaustion (`dead`), or SSRF rejection (`blocked`). |
+| **Exactly-once delivery** | **Not guaranteed** | Network timeouts or worker lease expirations after a receiver commits can cause duplicate webhook deliveries. **Receivers must be idempotent** using the stable `webhook-id` (`evt_<uuid>`) header. |
+| **FIFO ordering** | **Not guaranteed** | Deliveries are claimed concurrently across worker tasks (`WORKER_CONCURRENCY`) and retried independently. Events for the same endpoint can arrive out of order. |
+| **Ingest deduplication** | **Best-effort via `Idempotency-Key`** | Sending the same `Idempotency-Key` with the identical payload within a tenant returns `200` with `Idempotent-Replayed: true`; reusing the key with a different payload returns `409 idempotency_conflict`. |
+| **Rate-limiter availability** | **Fail-open on Redis outage** | Per-key Redis rate limiting enforces `RATE_LIMIT_PER_SEC` when Redis is reachable and fails open with a warning log + `hookrelay_redis_errors_total` increment if Redis is down. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Producer["Producer App"] -->|"POST /v1/events\nAuthorization: Bearer hrk_..."| Nginx["Nginx Console Proxy :3000\nSPA + CSP + SSE"]
+    Producer -->|"Direct API :8080"| API["HookRelay API (Axum) :8080\nAuth · RateLimit · OpenAPI"]
+    Nginx -->|"/v1, /v1/stream, /docs, /healthz"| API
+    API -->|"Events + Deliveries Tx"| PG[("PostgreSQL 16\nDurable Queue & History")]
+    API -->|"Wakeup PUB + Fixed-Window RL"| Redis[("Redis 7")]
+    API -->|"SSE /v1/stream"| Browser["React Console\n(sessionStorage auth)"]
+    Worker["Async Worker Pool\n(Lease · Retry · Circuit Breaker)"] -->|"Claim & Record Attempts"| PG
+    Worker -->|"SUB Wakeup"| Redis
+    Worker -->|"SSRF DNS Pinning + HMAC Sign"| Receiver["Webhook Receivers\n(or tools/receiver :9000)"]
+    Prom["Prometheus :9090"] -->|"Scrape /metrics"| API
+    Grafana["Grafana :3001\nHookRelay Operations"] -->|"PromQL"| Prom
+```
+
+## Quickstart (Docker Compose)
+
+### Prerequisites
 
 - Docker & Docker Compose (`docker compose`)
-- Rust stable toolchain (`cargo`, `rustc`, `rustfmt`, `clippy`)
-- Node.js 22+ & `npm`
-- `curl` and `python3` (for `./scripts/smoke.sh`)
+- `curl` and `python3` (for smoke scripts)
+- Optional for local development without containers: Rust stable toolchain (`cargo`, `rustfmt`, `clippy`) and Node.js 22+ (`npm`)
 
-## Quickstart
-
-### 1. Start PostgreSQL 16 and Redis 7
-
-```bash
-docker compose up -d --wait
-```
-
-This starts `hookrelay-postgres` (`postgres:16-alpine` on `:5432`) and `hookrelay-redis` (`redis:7` on `:6379`).
-
-### 2. Configure environment variables
-
-```bash
-cp .env.example .env
-```
-
-Defaults in `.env.example`:
-
-- `DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay`
-- `BIND_ADDR=0.0.0.0:8080`
-- `RUST_LOG=info,hookrelay=debug`
-- `REDIS_URL=redis://localhost:6379`
-- `WORKER_ENABLED=true`
-- `WORKER_CONCURRENCY=16`
-- `WORKER_POLL_MS=1000`
-- `LEASE_SECS=60`
-- `RETRY_SCHEDULE_SECS=10,60,300,1800,7200,21600,43200`
-- `RETRY_AFTER_CAP_SECS=21600`
-- `ALLOW_PRIVATE_TARGETS=false` (code & `.env.example` default `false`; set `true` only if you want all loopback/private targets allowed; link-local and cloud metadata `169.254.0.0/16`, `fe80::/10` are **always** blocked and DNS pinning remains active)
-- `SSRF_ALLOW_HOSTS=receiver` (comma-separated exact hostnames permitted to resolve to loopback/private IPs; used by the Docker Compose `receiver` service)
-- `SSRF_ALLOWED_PORTS=80,443`
-- `SSRF_REQUIRE_HTTPS=false`
-- `CB_FAILURE_THRESHOLD=5`
-- `CB_OPEN_SECS=60`
-- `CB_MAX_OPEN_SECS=900`
-- `SSE_MAX_CLIENTS=100`
-- `RATE_LIMIT_PER_SEC=100` (per-API-key fixed-window limit across `/v1/*`, failing open with a warning & metric if Redis is unreachable)
-- `METRICS_TOKEN=` (optional bearer token protecting `GET /metrics`; restrict `/metrics` at the network layer in production)
-
-### 3. Full Containerized Stack (Recommended for M4)
-
-Start PostgreSQL, Redis, backend, test receiver, and nginx-served frontend (`http://localhost:3000`):
+### 1. Start the application stack (`--profile app`)
 
 ```bash
 docker compose --profile app up -d --build --wait
 ```
 
-Bootstrap a tenant + initial API key via the CLI (`admin` prints the plaintext key once; there is no unauthenticated admin HTTP surface):
-
-```bash
-docker compose exec backend /app/hookrelay admin create-tenant --name demo
-```
-
-Add `--profile observability` to also start Prometheus (`:9090`) and Grafana (`:3001`) with a pre-provisioned **HookRelay Operations** dashboard.
-
-### 4. Local Development: Start the Rust backend + worker (`:8080`)
-
-SQLx migrations (`backend/migrations/0001..0007`) run automatically at startup:
-
-```bash
-cd backend
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo run
-```
-
-Provision a local tenant + key with:
-
-```bash
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay cargo run -- admin create-tenant --name demo
-```
-
-For fast local circuit-breaker and dead-letter demos (`CB_OPEN_SECS=10`, ~15s `open -> half_open` recovery, ~8–30s exhaustion into `dead`):
-
-```bash
-cd backend
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
-REDIS_URL=redis://localhost:6379 \
-ALLOW_PRIVATE_TARGETS=true \
-CB_FAILURE_THRESHOLD=5 \
-CB_OPEN_SECS=10 \
-RETRY_SCHEDULE_SECS=2,2,2,2,2,2,2 \
-cargo run
-```
+Services started:
+- **Console UI**: `http://localhost:3000` (nginx reverse proxy)
+- **HookRelay API & Swagger UI**: `http://localhost:8080` (`http://localhost:8080/docs/`)
+- **Test Receiver**: `http://localhost:9000` (allowlisted via `SSRF_ALLOW_HOSTS=receiver`)
+- **PostgreSQL 16** (`:5432`) and **Redis 7** (`:6379`)
 
 Verify health:
 
 ```bash
-curl -i http://localhost:8080/healthz
-# -> 200 OK {"status":"ok","redis":"up"}
+curl -sf http://localhost:8080/healthz
+# -> {"status":"ok","redis":"up"}
 ```
 
-### 4. Start the local test receiver (`:9000`)
+### 2. Create a tenant via the backend CLI
+
+There is no unauthenticated HTTP signup endpoint. Bootstrap your first tenant and API key through the `admin` CLI inside the backend container (the plaintext `hrk_...` key is printed once):
 
 ```bash
-cd tools/receiver
+docker compose --profile app exec backend /app/hookrelay admin create-tenant --name demo
+```
+
+### 3. Log in to the console
+
+1. Open `http://localhost:3000`.
+2. Paste the printed `hrk_...` key into **Tenant API Key** and click **Sign in with API Key** (validated via `GET /v1/me`).
+3. Register an endpoint such as `http://receiver:9000/r/demo`, wire the one-time `whsec_` secret in **Lab**, and send an event to watch live SSE delivery and signature verification.
+4. Click **Docs** in the header (or visit `http://localhost:8080/docs/`) to explore the OpenAPI 3.1 endpoints interactively.
+
+## Observability Profile (Prometheus & Grafana)
+
+Add `--profile observability` to launch Prometheus (`:9090`) and Grafana (`:3001`) alongside the app stack:
+
+```bash
+docker compose --profile app --profile observability up -d --build --wait
+```
+
+- **Prometheus (`http://localhost:9090`)**: Scrapes `backend:8080/metrics` every `5s` ([deploy/prometheus.yml](deploy/prometheus.yml)).
+- **Grafana (`http://localhost:3001`)**: Pre-provisioned datasource and **HookRelay Operations** dashboard ([deploy/grafana/dashboards/hookrelay.json](deploy/grafana/dashboards/hookrelay.json)) tracking HTTP request rate & p95 latency, delivery states, attempt outcomes & p95 duration, oldest pending age, open circuits, worker in-flight count, SSE clients, rate-limited count, and Redis errors. Anonymous viewer access is enabled for local demos (`GF_ADMIN_PASSWORD` sets the admin password, default `hookrelay-demo`).
+- **`/metrics` endpoint**: Exposes Prometheus metrics on `:8080/metrics`. Set `METRICS_TOKEN` in `.env` to require `Authorization: Bearer <token>` on `/metrics` and restrict access at the network layer in production.
+
+## Auth Model & Browser Storage Security
+
+- **Bearer API keys (`hrk_<8-char-prefix>_<base64url-32B>`)**: Every `/v1/*` route (including `GET /v1/stream`) requires `Authorization: Bearer <key>`. The backend computes SHA-256 over the full token and performs constant-time comparison (`subtle::ConstantTimeEq`, with a dummy compare for unknown/malformed prefixes). Unauthenticated or revoked keys receive `401 unauthorized` + `WWW-Authenticate: Bearer`.
+- **Tenant isolation**: All endpoints, events, deliveries, attempts, stats, API keys, and SSE streams are strictly scoped to `tenant_id`. Cross-tenant resource lookups always return `404 not_found` (never `403`).
+- **Key lifecycle**: Manage keys via `GET /v1/api-keys`, `POST /v1/api-keys` (plaintext key returned once), and `DELETE /v1/api-keys/{id}`. Revoking a tenant's last active key is rejected with `409 last_key`.
+- **Rate limiting**: Redis fixed-window counter per key (`RATE_LIMIT_PER_SEC=100` default) returns `RateLimit-Limit` / `RateLimit-Remaining` headers and `429 rate_limit_exceeded` with `Retry-After`.
+- **Console storage & XSS tradeoff**: The React console validates the API key via `GET /v1/me` and stores it **only in `window.sessionStorage`** (never `localStorage`, cookies, or URLs) so credentials clear when the tab closes; SSE uses `fetch()` (`Authorization: Bearer`) rather than browser `EventSource`. **XSS tradeoff:** any browser storage (`sessionStorage` or `localStorage`) is readable by same-origin JavaScript if XSS occurs. To mitigate XSS exposure, [frontend/nginx.conf](frontend/nginx.conf) enforces a strict `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`) and the console renders untrusted payloads/headers strictly as text without `dangerouslySetInnerHTML`.
+
+## Local Development (Without Containers for App Services)
+
+Start only Postgres 16 and Redis 7, then run the backend, receiver, and Vite dev server locally:
+
+```bash
+cp .env.example .env
+docker compose up -d --wait
+
+# Terminal 1 — Rust backend + worker (:8080)
+cd backend
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+REDIS_URL=redis://localhost:6379 \
+SSRF_ALLOW_HOSTS=localhost \
 cargo run
+
+# Provision a local key:
+DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay \
+cargo run --manifest-path backend/Cargo.toml -- admin create-tenant --name demo
+
+# Terminal 2 — Test receiver (:9000)
+cargo run --manifest-path tools/receiver/Cargo.toml
+
+# Terminal 3 — React console (:5173) against live backend (or omit VITE_USE_MOCK=false for mock mode)
+cd frontend && npm ci && VITE_USE_MOCK=false npm run dev
 ```
 
-M1 routes:
+For fast local circuit-breaker and dead-letter demos, add `CB_FAILURE_THRESHOLD=5 CB_OPEN_SECS=10 RETRY_SCHEDULE_SECS=2,2,2,2,2,2,2` when starting `backend`.
 
-- `/ok`, `/status/{code}`, `/slow/{ms}`, `/flaky?p=0.5`, `GET /received`
-
-M2/M3 chaos & signature-verifying receiver routes (CORS enabled):
-
-- `ANY /r/{name}` — behaves per `/r/{name}/config` and records the last 50 requests (including `signature_valid`)
-- `GET /r/{name}/config` / `PUT /r/{name}/config` — `{"failure_rate":0.0,"fail_status":500,"latency_ms":0,"signing_secret":null,"reject_invalid":false}`
-- `GET /r/{name}/received` / `DELETE /r/{name}/received`
-
-### 5. Start the React console (`:5173`)
-
-Against the live Rust backend on `:8080`:
+## End-to-End Smoke & Verification Scripts
 
 ```bash
-cd frontend
-npm install
-VITE_USE_MOCK=false npm run dev
-```
-
-Or run standalone against the built-in in-memory mock (`VITE_USE_MOCK` defaults to enabled when unset):
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open `http://localhost:5173`. See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the Milestone 3 walkthrough (signing, secret rotation, circuit breaker trip/recovery, Attack Lab, and DNS rebinding) or [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 async retry & dead-letter demo.
-
-## Milestone 4 Operability & Multi-Tenancy Capabilities
-
-- **API-Key Multi-Tenancy**: Every `/v1/*` route requires `Authorization: Bearer hrk_<prefix>_<secret>` (constant-time SHA-256 verification). Cross-tenant resource access always returns `404 not_found`. Manage additional keys via `GET/POST /v1/api-keys`, `DELETE /v1/api-keys/{id}` (`409 last_key` prevents revoking the last active key), and `GET /v1/me`.
-- **Console Auth & Browser Storage Tradeoff (XSS Note)**: The React console validates your key against `GET /v1/me` and keeps it in `window.sessionStorage` only (never `localStorage`, cookies, or URL query parameters) so credentials clear automatically when the browser tab closes. **Security tradeoff:** any browser storage (`sessionStorage` or `localStorage`) is readable by same-origin JavaScript if an XSS vulnerability occurs. To mitigate XSS exposure, the nginx frontend container enforces a strict `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`) in `frontend/nginx.conf`, and the UI renders untrusted webhook payloads/headers strictly as text without `dangerouslySetInnerHTML`.
-- **Rate Limiting**: Per-key fixed-window Redis counter (`RATE_LIMIT_PER_SEC=100`) returning `RateLimit-Limit` / `RateLimit-Remaining` and `429 rate_limit_exceeded` with `Retry-After` (fails open when Redis is unreachable).
-- **Prometheus Metrics**: `GET /metrics` exposes `hookrelay_http_requests_total`, `hookrelay_http_request_duration_seconds`, `hookrelay_deliveries`, `hookrelay_delivery_attempts_total`, `hookrelay_delivery_attempt_duration_seconds`, `hookrelay_oldest_pending_age_seconds`, `hookrelay_circuits_open`, `hookrelay_worker_in_flight`, `hookrelay_sse_clients`, `hookrelay_rate_limited_total`, and `hookrelay_redis_errors_total`. Restrict `/metrics` at the network layer or set `METRICS_TOKEN`.
-- **OpenAPI 3.1 & Swagger UI**: Live specification generated in Rust at `GET /openapi.json` and interactive UI at `GET /docs/`.
-- **Benchmarks**: Run `cargo run --manifest-path tools/bench/Cargo.toml --release -- --api-key <hrk_...>` and inspect [docs/BENCHMARKS.md](docs/BENCHMARKS.md). See [docs/DEMO_M4.md](docs/DEMO_M4.md) for the full M4 Compose walkthrough.
-
-## Milestone 3 Endpoints & Console Capabilities
-
-- **Signing & Secret Rotation**: `POST /v1/endpoints/{id}/rotate-secret` (`{"overlap_secs": 86400}`) generates a new `whsec_` secret, sets `expires_at` on prior secrets, and signs every attempt with all non-expired secrets. Cross-check HookRelay's Rust signing and verification bidirectionally against the official `standardwebhooks` library:
-  ```bash
-  npm --prefix /tmp/sw-check install --no-save standardwebhooks
-  node scripts/verify_with_official_lib.mjs
-  ```
-  (Offline spec-vector fallback without installing `standardwebhooks`: `node scripts/verify_standard_webhooks.mjs`.)
-- **SSRF Guard & Attack Lab**: `POST /v1/ssrf/check` (`{"url": "..."}`) performs DNS resolution without connecting and returns per-IP verdicts and categories. Blocked attempts settle in terminal `blocked` state (non-replayable `409 invalid_state`).
-- **Circuit Breaker**: Durable per-endpoint circuit state (`closed` / `open` / `half_open`, `POST /v1/endpoints/{id}/circuit/reset`). Held deliveries stay queued without consuming `attempt_count` until a single half-open probe succeeds.
-- **Live SSE Stream & Verify Playground**: `GET /v1/stream` (`?endpoint_id=...`) streams `delivery.updated`, `attempt.created`, `endpoint.circuit`, `event.created`, and `resync` events; the UI includes a client-side Web Crypto signature Verify Playground, copy-verify snippets (Node, Python, Go), Attack Lab presets, and live `EventSource` updates with polling fallback.
-
-## Demo Outline
-
-- **Milestone 3 (Secure & Resilient Delivery)**: See [docs/DEMO_M3.md](docs/DEMO_M3.md) for the full live walkthrough (`Postgres 16` + `Redis 7`, `backend` `:8080`, `tools/receiver` `:9000`, and `VITE_USE_MOCK=false` frontend `:5173`):
-  1. **Signing & Secret Rotation** — register `/r/demo`, wire `"Use this endpoint's secret"` in **Lab**, verify `signature_valid=true`, rotate the secret with overlap, verify multi-signature headers during overlap, and test in the **Verify Playground** + Node/Python/Go snippets.
-  2. **Circuit Breaker Trip & Recovery** — inject `100%` HTTP `503` failures to trip the circuit (`paused` / `open` with live countdown + toast), send events while open (`held: circuit open until ...` with 0 attempts consumed), recover via **Healthy (0%)** half-open probe (`active` / `closed` + toast), and test manual **Reset Circuit**.
-  3. **Attack Lab & HTTP 422 Enforcement** — verify all 10 SSRF presets (`localhost`, `127.0.0.1`, `169.254.169.254`, `http://2130706433`, `[::1]`, `[::ffff:127.0.0.1]`, `10.0.0.1`, `100.64.0.1`, `user:pass@host`, `port 22`), inspect `allow_private_targets` and per-IP categories, and trigger HTTP `422` with `"Try to register anyway"`.
-  4. **DNS Rebinding Protection** — how single-resolve DNS pinning blocks send-time rebinding to loopback/metadata IPs with terminal `blocked` state (`not retried`, `409 invalid_state` on replay, zero circuit-breaker impact).
-
-- **Milestone 2 (Async Queue, Idempotency & Dead-Letter Replay)**: See [docs/DEMO.md](docs/DEMO.md) for the Milestone 2 walkthrough (`API Healthy` / `Redis up`, `"Send twice"` & `409`, jittered retry countdowns, Delivery Timeline Waterfall, and bulk dead-letter replay).
-
-## End-to-End Smoke Tests
-
-Full Milestone 4 containerized smoke test (multi-tenant isolation, `admin` CLI, `/metrics`, `/openapi.json`, `/docs`, `SSRF_ALLOW_HOSTS=receiver`, signed delivery):
-
-```bash
-./scripts/smoke_m4.sh
-```
-
-Basic async flow against Postgres, Redis, and a running backend on `:8080`:
-
-```bash
-./scripts/smoke.sh
-# Optional custom URL: HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke.sh
-```
-
-Full Milestone 3 smoke suite (signing, overlap & 0s rotation, SSRF presets & 422 rejection, circuit trip/hold/recovery):
-
-```bash
-./scripts/smoke_m3.sh --spawn-backend
-# Or against an already running backend:
-HOOKRELAY_URL=http://127.0.0.1:8080 SMOKE_CB_THRESHOLD=5 ./scripts/smoke_m3.sh
-```
-
-Full Milestone 2 demo flow (100% `503` -> 8 attempts -> `dead` -> `404`/`409` -> single & bulk replay -> `200 OK`):
-
-```bash
-./scripts/smoke_m2.sh --spawn-backend
-# Or against an already running backend started with fast RETRY_SCHEDULE_SECS:
-HOOKRELAY_URL=http://127.0.0.1:8080 ./scripts/smoke_m2.sh
+./scripts/smoke_m4.sh                   # Full Compose M4 smoke (multi-tenant isolation, CLI, /metrics, /openapi.json, /docs, signed delivery)
+./scripts/smoke_m3.sh --spawn-backend   # M3 signing, secret rotation, SSRF presets, circuit breaker
+./scripts/smoke_m2.sh --spawn-backend   # M2 retries, dead letters, single & bulk replay
+./scripts/smoke.sh                      # M1 baseline flow
+node scripts/verify_standard_webhooks.mjs
 ```
 
 ## Quality Gates
 
-### Backend (`backend/`)
-
 ```bash
-cd backend
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test
+# Backend
+cd backend && cargo fmt --check && cargo clippy --all-targets -- -D warnings && \
+  DATABASE_URL=postgres://hookrelay:hookrelay@localhost:5432/hookrelay REDIS_URL=redis://localhost:6379 cargo test
+
+# Frontend
+cd frontend && npm run lint && npm run typecheck && npm test && npm run build
+
+# Test Receiver
+cd tools/receiver && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+
+# Benchmark CLI
+cd tools/bench && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-### Frontend (`frontend/`)
+## Stopping Services
 
 ```bash
-cd frontend
-npm run lint
-npm run typecheck
-npm test
-npm run build
-```
-
-### Test Receiver (`tools/receiver/`)
-
-```bash
-cd tools/receiver
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-### Benchmark CLI (`tools/bench/`)
-
-```bash
-cd tools/bench
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+docker compose --profile app --profile observability down     # stop containers, keep Postgres/Prom/Grafana volumes
+docker compose --profile app --profile observability down -v  # stop containers and wipe volumes
 ```
 
 ## License
 
 [MIT](LICENSE)
-
-## Stopping Services
-
-```bash
-docker compose down     # stop containers, preserve hookrelay_pgdata volume
-docker compose down -v  # stop containers and wipe database volume
-```

@@ -101,7 +101,8 @@ export function EventsListView({
               const isSelected = selectedEventId === event.id;
               const counts = event.delivery_counts;
               const inFlight = counts.pending + counts.delivering + counts.retrying;
-              const totalDeliveries = inFlight + counts.succeeded + counts.dead;
+              const totalDeliveries =
+                inFlight + counts.succeeded + counts.dead + counts.blocked;
 
               return (
                 <tr

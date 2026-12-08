@@ -637,4 +637,27 @@
   - None of the 5 CI jobs set `ALLOW_PRIVATE_TARGETS=true` because `backend` unit/integration tests manage SSRF config explicitly in test cases and `docker` validates production-default `ALLOW_PRIVATE_TARGETS=false` + `SSRF_ALLOW_HOSTS=receiver`.
 - **Quality gates**:
   - `.github/workflows/ci.yml` YAML validation -> passed (`['backend', 'frontend', 'receiver', 'bench', 'docker']`)
-  - Local gates (`frontend`, `tools/receiver`, `tools/bench`) -> passed prior to push; GitHub Actions CI run verified green on `main` (see Task J5 final report).
+  - Local gates (`frontend`, `tools/receiver`, `tools/bench`) -> passed prior to push; GitHub Actions CI run verified green on `main` (run `48062180102`).
+
+## Task J6: Compose Browser Walkthrough, Real Benchmark Report, README & `docs/DEMO_M4.md`, and Backlog Polish
+- **Status**: Completed
+- **Skills used**: `documentation`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Ran the full Docker Compose `--profile app --profile observability` stack (`postgres:16-alpine`, `redis:7`, `backend`, `receiver`, `frontend`, `prometheus`, `grafana`) and walked the Definition of Done end-to-end in headless Chromium (`http://localhost:3000`):
+    - Verified Prometheus (`hookrelay` target UP), Grafana (**HookRelay Operations** dashboard loaded), nginx `/docs/` + OpenAPI `3.1.0`, invalid-key `401` login error, `acme` login via `GET /v1/me` (`sessionStorage` only, `localStorage` empty), `Live` `fetch()` SSE connection, endpoint registration + one-time `whsec_` secret reveal, `Send twice` idempotency (`202` -> `200` + live delivery `succeeded` + `signature_valid=true`), API Keys create/revoke/`409 last_key`, Attack Lab `BLOCKED` verdict, `390x844` mobile zero-overflow across all 8 tabs, and `Logout` -> `beta` tenant isolation (`0` `acme` resources visible, clean empty states) with `0` console/page/5xx errors.
+  - Backlog fixes:
+    - Updated [frontend/src/components/StatsBar.tsx](file:///home/dutta/hookrelay/frontend/src/components/StatsBar.tsx): spanned `Oldest pending` across 2 columns on mobile/tablet (`col-span-2 sm:col-span-2 lg:col-span-1`) so the 7-card grid has no orphan slot.
+    - Updated [frontend/src/components/EventsListView.tsx](file:///home/dutta/hookrelay/frontend/src/components/EventsListView.tsx): included `counts.blocked` in `totalDeliveries`.
+  - Ran `tools/bench` (`--ingest-requests 1000 --e2e-events 300 --chaos-events 100 --concurrency 16 --runs 3`) against the Compose stack (`bench-runner` on `hookrelay_default` with `ALLOW_PRIVATE_TARGETS="false"`, `SSRF_ALLOW_HOSTS=receiver,bench-runner`) and recorded the real verbatim output, hardware/software versions, reproduction command, and limitations in [docs/BENCHMARKS.md](file:///home/dutta/hookrelay/docs/BENCHMARKS.md) (Ingest median `7849.6 req/s`, p50/p95/p99 `1.52 / 4.16 / 5.27 ms`; E2E in-process receiver median `1160.9 deliveries/s` with `300/300` hits; Chaos 30% fail `0` lost across all 3 runs).
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md) with product summary, the five promises + honest "What Is and Is Not Guaranteed" table (`at-least-once`, no FIFO, no exactly-once), Mermaid architecture diagram, Compose `--profile app` quickstart + CLI tenant creation + login, `--profile observability`, Auth model + `sessionStorage`/XSS tradeoff, and links to `/docs`, [docs/BENCHMARKS.md](file:///home/dutta/hookrelay/docs/BENCHMARKS.md), and [docs/DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md).
+  - Updated [docs/DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md) with the complete step-by-step Milestone 4 demo script including cross-tenant `404` isolation, UI walkthrough, and `./scripts/smoke_m4.sh`.
+- **Assumptions**:
+  - Ran `tools/bench` inside a `rust:1-bookworm` container (`bench-runner`) attached to the Compose `hookrelay_default` network so `backend` could reach the Phase 2 in-process counting receiver via `SSRF_ALLOW_HOSTS=receiver,bench-runner` while keeping `ALLOW_PRIVATE_TARGETS="false"`.
+- **Quality gates**:
+  - `frontend`: `npm run lint` -> passed; `npm run typecheck` -> passed; `npm test -- --run` -> passed (11 files, 51/51 tests); `npm run build` -> passed
+  - `node scripts/verify_standard_webhooks.mjs` -> passed
+  - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (10/10 tests)
+  - `tools/bench`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (5/5 tests)
+  - Real Chromium headless Compose browser walkthrough -> passed (`0` console/page/5xx errors).
+- **Next task**: Milestone 4 frontend & tooling complete; monitoring final CI run on `main`.
