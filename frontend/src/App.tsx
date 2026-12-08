@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import { apiClient, USE_MOCK } from './api/client';
+import {
+  clearStoredApiKey,
+  getStoredApiKey,
+  setStoredApiKey,
+} from './api/authStorage';
+import { apiClient, setClientAuthHooks, USE_MOCK } from './api/client';
 import { INITIAL_STREAM_STATE, streamReducer } from './api/streamReducer';
 import {
   ApiHttpError,
+  type ApiKeyRecord,
+  type CreateApiKeyResponse,
   type CreateEndpointResponse,
   type CreateEventResult,
   type Delivery,
@@ -10,6 +17,7 @@ import {
   type DeliveryState,
   type Endpoint,
   type EventListItem,
+  type MeResponse,
   type StatsResponse,
 } from './api/types';
 import {
@@ -18,6 +26,7 @@ import {
 } from './components/CenterStreamPanel';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { LeftNavPanel, type NavSection } from './components/LeftNavPanel';
+import { LoginScreen } from './components/LoginScreen';
 import {
   RightInspectorPanel,
   type EphemeralSecret,
@@ -58,6 +67,14 @@ function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[])
 }
 
 export function App() {
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(
+    () => getStoredApiKey(USE_MOCK) !== null,
+  );
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
+  const [apiKeysLoading, setApiKeysLoading] = useState<boolean>(false);
+
   const [section, setSection] = useState<NavSection>('deliveries');
   const [healthStatus, setHealthStatus] = useState<'loading' | 'ok' | 'error'>('loading');
   const [redisStatus, setRedisStatus] = useState<'up' | 'down' | null>(null);
@@ -348,7 +365,7 @@ export function App() {
   }, []);
 
   const fetchConsolePayload = useCallback(async () => {
-    const [healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes] = await Promise.all([
+    const [healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes, keysRes] = await Promise.all([
       apiClient.getHealthz(),
       apiClient.getStats(),
       apiClient.listEndpoints({ limit: PAGE_LIMIT }),
@@ -359,8 +376,9 @@ export function App() {
         event_id: selectedEventFilter ?? undefined,
         state: effectiveDeliveryState,
       }),
+      apiClient.listApiKeys({ limit: 50 }),
     ]);
-    return { healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes };
+    return { healthRes, statsRes, endpointsRes, eventsRes, deliveriesRes, keysRes };
   }, [effectiveDeliveryState, selectedEndpointFilter, selectedEventFilter]);
 
   const applyConsolePayload = useCallback(
@@ -370,10 +388,12 @@ export function App() {
       endpointsRes,
       eventsRes,
       deliveriesRes,
+      keysRes,
     }: Awaited<ReturnType<typeof fetchConsolePayload>>) => {
       setHealthStatus(healthRes.status === 'ok' ? 'ok' : 'error');
       setRedisStatus(healthRes.redis);
       setStats(statsRes);
+      setApiKeys(keysRes.data);
       setEndpointsCursor(endpointsRes.next_cursor);
       setEventsCursor(eventsRes.next_cursor);
       setDeliveriesCursor(deliveriesRes.next_cursor);
@@ -390,7 +410,7 @@ export function App() {
 
   const runRefresh = useCallback(
     async (background: boolean) => {
-      if (refreshInFlightRef.current) return;
+      if (!me || refreshInFlightRef.current) return;
       refreshInFlightRef.current = true;
       if (background) {
         setRefreshing(true);
@@ -410,7 +430,7 @@ export function App() {
         setRefreshing(false);
       }
     },
-    [applyConsolePayload, fetchConsolePayload],
+    [applyConsolePayload, fetchConsolePayload, me],
   );
 
   const handleReplayDelivery = useCallback(
@@ -583,7 +603,112 @@ export function App() {
     }
   }, [bulkReplayPrompt, bulkReplaying, pushToast, runRefresh]);
 
+  const handleLogout = useCallback(
+    (reason?: string) => {
+      clearStoredApiKey(USE_MOCK);
+      setMe(null);
+      setApiKeys([]);
+      setStats(null);
+      setSelectedTarget(null);
+      setOneTimeSecret(null);
+      setError(null);
+      setAuthError(reason ?? null);
+    },
+    [setSelectedTarget],
+  );
+
+  const handleLogin = useCallback(async (apiKey: string) => {
+    const profile = await apiClient.getMe(apiKey);
+    setStoredApiKey(apiKey);
+    setAuthError(null);
+    setLoading(true);
+    setMe(profile);
+  }, []);
+
+  const handleCreateApiKey = useCallback(
+    async (name: string): Promise<CreateApiKeyResponse> => {
+      const created = await apiClient.createApiKey(name);
+      setApiKeysLoading(true);
+      try {
+        const list = await apiClient.listApiKeys({ limit: 50 });
+        setApiKeys(list.data);
+      } finally {
+        setApiKeysLoading(false);
+      }
+      return created;
+    },
+    [],
+  );
+
+  const handleRevokeApiKey = useCallback(
+    async (keyId: string): Promise<void> => {
+      await apiClient.revokeApiKey(keyId);
+      if (me && keyId === me.api_key.id) {
+        handleLogout('Current API key was revoked. Sign in with an active key.');
+        return;
+      }
+      setApiKeysLoading(true);
+      try {
+        const list = await apiClient.listApiKeys({ limit: 50 });
+        setApiKeys(list.data);
+      } finally {
+        setApiKeysLoading(false);
+      }
+    },
+    [handleLogout, me],
+  );
+
   useEffect(() => {
+    setClientAuthHooks({
+      onUnauthorized: () => {
+        handleLogout('Session expired or API key was revoked.');
+      },
+      onRateLimited: (retryAfterSecs) => {
+        pushToast(
+          'warning',
+          'Rate limit exceeded (HTTP 429)',
+          `Too many requests for this API key — retry in ${retryAfterSecs}s.`,
+        );
+      },
+    });
+    return () => {
+      setClientAuthHooks({});
+    };
+  }, [handleLogout, pushToast]);
+
+  useEffect(() => {
+    const stored = getStoredApiKey(USE_MOCK);
+    if (!stored) {
+      return;
+    }
+    let cancelled = false;
+
+    apiClient
+      .getMe(stored)
+      .then((profile) => {
+        if (!cancelled) {
+          setMe(profile);
+          setAuthError(null);
+          setAuthChecking(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          clearStoredApiKey(USE_MOCK);
+          setMe(null);
+          setAuthChecking(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!me) {
+      return;
+    }
     let cancelled = false;
     fetchConsolePayload()
       .then((payload) => {
@@ -606,7 +731,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [applyConsolePayload, fetchConsolePayload]);
+  }, [applyConsolePayload, fetchConsolePayload, me]);
 
   useEffect(() => {
     if (!lastCircuitToast || lastCircuitToast.seq === lastCircuitToastSeqRef.current) return;
@@ -652,7 +777,7 @@ export function App() {
   }, [deliveries, blockedErrorDetails]);
 
   useEffect(() => {
-    if (!autoRefreshEnabled) {
+    if (!me || !autoRefreshEnabled) {
       return;
     }
 
@@ -712,13 +837,14 @@ export function App() {
   }, [
     autoRefreshEnabled,
     effectiveDeliveryState,
+    me,
     selectedEndpointFilter,
     selectedEventFilter,
   ]);
 
   // Polling fallback whenever SSE is not connected.
   useEffect(() => {
-    if (!autoRefreshEnabled || sseStatus === 'connected') return;
+    if (!me || !autoRefreshEnabled || sseStatus === 'connected') return;
     const pollMs = hasWorkInFlight
       ? IN_FLIGHT_POLL_INTERVAL_MS
       : IDLE_FALLBACK_POLL_INTERVAL_MS;
@@ -729,7 +855,7 @@ export function App() {
     return () => {
       window.clearInterval(timerId);
     };
-  }, [autoRefreshEnabled, hasWorkInFlight, runRefresh, sseStatus]);
+  }, [autoRefreshEnabled, hasWorkInFlight, me, runRefresh, sseStatus]);
 
   const handleLoadMoreDeliveries = async () => {
     if (!deliveriesCursor || loadingMore) return;
@@ -782,6 +908,27 @@ export function App() {
     }
   };
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--hr-bg)] text-xs text-[var(--hr-text-subtle)]">
+        Verifying HookRelay session...
+      </div>
+    );
+  }
+
+  if (!me) {
+    return (
+      <>
+        <LoginScreen
+          onLogin={handleLogin}
+          errorMessage={authError}
+          useMock={USE_MOCK}
+        />
+        <ToastRegion toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-dvh lg:flex-row lg:overflow-hidden">
       <LeftNavPanel
@@ -793,6 +940,8 @@ export function App() {
         redisStatus={redisStatus}
         stats={stats}
         useMock={USE_MOCK}
+        me={me}
+        onLogout={() => handleLogout()}
         endpoints={endpoints}
         counts={{
           deliveries: deliveries.length,
@@ -801,6 +950,7 @@ export function App() {
             deliveries.filter((d) => d.state === 'dead').length,
           events: events.length,
           endpoints: endpoints.length,
+          'api-keys': apiKeys.filter((k) => k.revoked_at === null).length,
         }}
         selectedEndpointFilter={selectedEndpointFilter}
         onSelectEndpointFilter={handleChangeEndpointFilter}
@@ -845,6 +995,11 @@ export function App() {
         endpoints={endpoints}
         endpointsCursor={endpointsCursor}
         onLoadMoreEndpoints={() => void handleLoadMoreEndpoints()}
+        apiKeys={apiKeys}
+        activeApiKeyId={me.api_key.id}
+        apiKeysLoading={apiKeysLoading}
+        onCreateApiKey={handleCreateApiKey}
+        onRevokeApiKey={handleRevokeApiKey}
         onLabEndpointCreated={handleLabEndpointCreated}
         onNotify={pushToast}
         selectedTarget={selectedTarget}

@@ -1,16 +1,19 @@
 import {
   Activity,
+  BookOpen,
   Database,
   FlaskConical,
   KeyRound,
+  LogOut,
   Plus,
   Radio,
   Send,
   Shield,
+  ShieldCheck,
   Skull,
   Webhook,
 } from 'lucide-react';
-import type { Endpoint, StatsResponse } from '../api/types';
+import type { Endpoint, MeResponse, StatsResponse } from '../api/types';
 import { CircuitStateBadge } from './EndpointDetailSection';
 import { EndpointStatusBadge } from './StatusBadge';
 
@@ -19,6 +22,7 @@ export type NavSection =
   | 'dead-letters'
   | 'events'
   | 'endpoints'
+  | 'api-keys'
   | 'lab'
   | 'verify'
   | 'attack-lab';
@@ -32,12 +36,15 @@ interface LeftNavPanelProps {
   redisStatus: 'up' | 'down' | null;
   stats: StatsResponse | null;
   useMock: boolean;
+  me: MeResponse | null;
+  onLogout: () => void;
   endpoints: Endpoint[];
   counts: {
     deliveries: number;
     'dead-letters': number;
     events: number;
     endpoints: number;
+    'api-keys'?: number;
     lab?: number;
     verify?: number;
     'attack-lab'?: number;
@@ -56,6 +63,7 @@ const NAV_ITEMS: Array<{
   { id: 'dead-letters', label: 'Dead letters', icon: Skull },
   { id: 'events', label: 'Events', icon: Send },
   { id: 'endpoints', label: 'Endpoints', icon: Webhook },
+  { id: 'api-keys', label: 'API Keys', icon: ShieldCheck },
   { id: 'lab', label: 'Lab', icon: FlaskConical, badgeText: 'Chaos' },
   { id: 'verify', label: 'Verify', icon: KeyRound, badgeText: 'HMAC' },
   { id: 'attack-lab', label: 'Attack Lab', icon: Shield, badgeText: 'SSRF' },
@@ -70,6 +78,8 @@ export function LeftNavPanel({
   redisStatus,
   stats,
   useMock,
+  me,
+  onLogout,
   endpoints,
   counts,
   selectedEndpointFilter,
@@ -91,7 +101,7 @@ export function LeftNavPanel({
                 HookRelay
               </span>
               <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
-                M3
+                M4
               </span>
             </div>
             <p className="text-[11px] text-[var(--hr-text-subtle)]">
@@ -99,7 +109,39 @@ export function LeftNavPanel({
             </p>
           </div>
         </div>
+        <div className="flex items-center gap-1.5">
+          <a
+            href="/docs/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="OpenAPI Swagger UI"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:text-[var(--hr-text)]"
+          >
+            <BookOpen className="h-3 w-3" aria-hidden="true" />
+            Docs
+          </a>
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="Logout"
+            title="Sign out"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300"
+          >
+            <LogOut className="h-3 w-3" aria-hidden="true" />
+          </button>
+        </div>
       </div>
+
+      {me && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--hr-border)] bg-[var(--hr-panel)] px-4 py-2 text-[11px]">
+          <span className="truncate font-medium text-[var(--hr-text)]" title={me.tenant.name}>
+            Tenant: <span className="font-mono">{me.tenant.name}</span>
+          </span>
+          <span className="shrink-0 rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--hr-text-subtle)]">
+            {me.api_key.prefix}
+          </span>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs">
         <span className="inline-flex items-center gap-1.5 font-medium text-[var(--hr-text-muted)]">

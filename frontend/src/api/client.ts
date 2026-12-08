@@ -1,11 +1,14 @@
 import { z } from 'zod';
+import { getStoredApiKey } from './authStorage';
 import { createMockEventSource, mockApi } from './mock';
 import {
   ApiErrorBodySchema,
   ApiHttpError,
+  ApiKeyListResponseSchema,
   AttemptListResponseSchema,
   BulkReplayResponseSchema,
   ContractDriftError,
+  CreateApiKeyResponseSchema,
   CreateEndpointResponseSchema,
   CreateEventResponseSchema,
   DeliveryListResponseSchema,
@@ -15,6 +18,7 @@ import {
   EventListResponseSchema,
   EventSchema,
   HealthzResponseSchema,
+  MeResponseSchema,
   RotateSecretResponseSchema,
   SseAttemptCreatedSchema,
   SseDeliveryUpdatedSchema,
@@ -22,10 +26,12 @@ import {
   SseEventCreatedSchema,
   SsrfCheckResponseSchema,
   StatsResponseSchema,
+  type ApiKeyListResponse,
   type Attempt,
   type AttemptListResponse,
   type BulkReplayRequest,
   type BulkReplayResponse,
+  type CreateApiKeyResponse,
   type CreateEndpointRequest,
   type CreateEndpointResponse,
   type CreateEventRequest,
@@ -39,6 +45,7 @@ import {
   type Event,
   type EventListResponse,
   type HealthzResponse,
+  type MeResponse,
   type PaginationParams,
   type RotateSecretResponse,
   type SsrfCheckResponse,
@@ -46,6 +53,17 @@ import {
 } from './types';
 
 export const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
+
+interface ClientAuthHooks {
+  onUnauthorized?: () => void;
+  onRateLimited?: (retryAfterSecs: number) => void;
+}
+
+let authHooks: ClientAuthHooks = {};
+
+export function setClientAuthHooks(hooks: ClientAuthHooks): void {
+  authHooks = hooks;
+}
 
 function validateResponse<T>(
   schema: z.ZodType<T>,
@@ -76,20 +94,80 @@ function buildQueryString(params?: Record<string, string | number | undefined>):
   return encoded ? `?${encoded}` : '';
 }
 
-async function requestJsonWithHeaders<T>(
+async function executeApiRequest(
   path: string,
-  schema: z.ZodType<T>,
-  init?: RequestInit,
-): Promise<{ data: T; headers: Headers; status: number }> {
+  init?: RequestInit & { apiKeyOverride?: string; skipUnauthorizedHook?: boolean },
+): Promise<{ response: Response; text: string }> {
+  const token = init?.apiKeyOverride ?? getStoredApiKey(USE_MOCK);
+  const needsAuth = path.startsWith('/v1');
+  const headers: Record<string, string> = {
+    ...(init?.body ? { 'content-type': 'application/json' } : {}),
+    ...(needsAuth && token ? { authorization: `Bearer ${token}` } : {}),
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+
   const response = await fetch(path, {
     ...init,
-    headers: {
-      ...(init?.body ? { 'content-type': 'application/json' } : {}),
-      ...init?.headers,
-    },
+    headers,
   });
 
   const text = await response.text();
+  if (!response.ok) {
+    let json: unknown = null;
+    if (text.length > 0) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        // Fall through to status handling below.
+      }
+    }
+
+    const retryAfterRaw = response.headers.get('retry-after');
+    const retryAfterSecs = retryAfterRaw ? Math.max(1, Number.parseInt(retryAfterRaw, 10) || 1) : undefined;
+
+    if (response.status === 401 && !init?.skipUnauthorizedHook) {
+      authHooks.onUnauthorized?.();
+    }
+    if (response.status === 429) {
+      authHooks.onRateLimited?.(retryAfterSecs ?? 1);
+    }
+
+    const parsedErr = ApiErrorBodySchema.safeParse(json);
+    if (parsedErr.success) {
+      const { code, message, details } = parsedErr.data.error;
+      throw new ApiHttpError(response.status, code, message, details ?? [], retryAfterSecs);
+    }
+    if (json === null && text.length > 0) {
+      throw new ApiHttpError(
+        response.status,
+        'bad_request',
+        `Expected JSON response from ${path} (HTTP ${response.status}).`,
+        [],
+        retryAfterSecs,
+      );
+    }
+    if (import.meta.env.DEV) {
+      console.error(`[HookRelay Error Contract Drift] ${path}`, json);
+      throw new ContractDriftError(`${path} (HTTP ${response.status} error body)`, parsedErr.error.issues);
+    }
+    throw new ApiHttpError(
+      response.status,
+      'internal',
+      `Request to ${path} failed with HTTP ${response.status}.`,
+      [],
+      retryAfterSecs,
+    );
+  }
+
+  return { response, text };
+}
+
+async function requestJsonWithHeaders<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init?: RequestInit & { apiKeyOverride?: string; skipUnauthorizedHook?: boolean },
+): Promise<{ data: T; headers: Headers; status: number }> {
+  const { response, text } = await executeApiRequest(path, init);
   let json: unknown = null;
   if (text.length > 0) {
     try {
@@ -103,23 +181,6 @@ async function requestJsonWithHeaders<T>(
     }
   }
 
-  if (!response.ok) {
-    const parsedErr = ApiErrorBodySchema.safeParse(json);
-    if (parsedErr.success) {
-      const { code, message, details } = parsedErr.data.error;
-      throw new ApiHttpError(response.status, code, message, details ?? []);
-    }
-    if (import.meta.env.DEV) {
-      console.error(`[HookRelay Error Contract Drift] ${path}`, json);
-      throw new ContractDriftError(`${path} (HTTP ${response.status} error body)`, parsedErr.error.issues);
-    }
-    throw new ApiHttpError(
-      response.status,
-      'internal',
-      `Request to ${path} failed with HTTP ${response.status}.`,
-    );
-  }
-
   return {
     data: validateResponse(schema, json, path),
     headers: response.headers,
@@ -127,10 +188,17 @@ async function requestJsonWithHeaders<T>(
   };
 }
 
+async function requestNoContent(
+  path: string,
+  init?: RequestInit,
+): Promise<void> {
+  await executeApiRequest(path, init);
+}
+
 async function requestJson<T>(
   path: string,
   schema: z.ZodType<T>,
-  init?: RequestInit,
+  init?: RequestInit & { apiKeyOverride?: string; skipUnauthorizedHook?: boolean },
 ): Promise<T> {
   const { data } = await requestJsonWithHeaders(path, schema, init);
   return data;
@@ -296,12 +364,155 @@ export function connectStreamWithBackoff(
   };
 }
 
+export function createFetchEventSource(
+  url: string,
+  apiKey: string,
+  options?: { onUnauthorized?: () => void },
+): StreamEventSourceLike {
+  const controller = new AbortController();
+  const listeners = new Map<string, Set<(ev: MessageEvent<string>) => void>>();
+  let closed = false;
+
+  const source: StreamEventSourceLike = {
+    onopen: null,
+    onerror: null,
+    addEventListener(type, listener) {
+      const existing = listeners.get(type) ?? new Set();
+      existing.add(listener);
+      listeners.set(type, existing);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      controller.abort();
+    },
+  };
+
+  const dispatchFrame = (rawFrame: string) => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of rawFrame.split('\n')) {
+      if (rawLine.length === 0 || rawLine.startsWith(':')) {
+        continue;
+      }
+      const colonIdx = rawLine.indexOf(':');
+      const field = colonIdx === -1 ? rawLine : rawLine.slice(0, colonIdx);
+      let value = colonIdx === -1 ? '' : rawLine.slice(colonIdx + 1);
+      if (value.startsWith(' ')) {
+        value = value.slice(1);
+      }
+      if (field === 'event') {
+        eventName = value || 'message';
+      } else if (field === 'data') {
+        dataLines.push(value);
+      }
+    }
+    if (dataLines.length === 0) return;
+    const msg = new MessageEvent<string>(eventName, { data: dataLines.join('\n') });
+    for (const listener of listeners.get(eventName) ?? []) {
+      listener(msg);
+    }
+  };
+
+  void (async () => {
+    try {
+      const response = await fetch(url, {
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          accept: 'text/event-stream',
+        },
+        signal: controller.signal,
+      });
+
+      if (response.status === 401) {
+        closed = true;
+        options?.onUnauthorized?.();
+        return;
+      }
+
+      if (!response.ok || !response.body) {
+        if (!closed) {
+          source.onerror?.(new globalThis.Event('error'));
+        }
+        return;
+      }
+
+      source.onopen?.(new globalThis.Event('open'));
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        let sepIndex = buffer.indexOf('\n\n');
+        while (sepIndex !== -1) {
+          const frame = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+          dispatchFrame(frame);
+          sepIndex = buffer.indexOf('\n\n');
+        }
+      }
+
+      if (!closed) {
+        source.onerror?.(new globalThis.Event('error'));
+      }
+    } catch {
+      if (!closed) {
+        source.onerror?.(new globalThis.Event('error'));
+      }
+    }
+  })();
+
+  return source;
+}
+
 export const apiClient = {
   async getHealthz(): Promise<HealthzResponse> {
     const data = USE_MOCK
       ? await mockApi.getHealthz()
       : await requestJson('/healthz', HealthzResponseSchema);
     return validateResponse(HealthzResponseSchema, data, 'GET /healthz');
+  },
+
+  async getMe(apiKeyOverride?: string): Promise<MeResponse> {
+    const data = USE_MOCK
+      ? await mockApi.getMe(apiKeyOverride)
+      : await requestJson('/v1/me', MeResponseSchema, {
+          apiKeyOverride,
+          skipUnauthorizedHook: apiKeyOverride !== undefined,
+        });
+    return validateResponse(MeResponseSchema, data, 'GET /v1/me');
+  },
+
+  async listApiKeys(params?: PaginationParams): Promise<ApiKeyListResponse> {
+    const query = buildQueryString({ limit: params?.limit, cursor: params?.cursor });
+    const data = USE_MOCK
+      ? await mockApi.listApiKeys(params)
+      : await requestJson(`/v1/api-keys${query}`, ApiKeyListResponseSchema);
+    return validateResponse(ApiKeyListResponseSchema, data, 'GET /v1/api-keys');
+  },
+
+  async createApiKey(name: string): Promise<CreateApiKeyResponse> {
+    const data = USE_MOCK
+      ? await mockApi.createApiKey({ name })
+      : await requestJson('/v1/api-keys', CreateApiKeyResponseSchema, {
+          method: 'POST',
+          body: JSON.stringify({ name }),
+        });
+    return validateResponse(CreateApiKeyResponseSchema, data, 'POST /v1/api-keys');
+  },
+
+  async revokeApiKey(keyId: string): Promise<void> {
+    if (USE_MOCK) {
+      await mockApi.revokeApiKey(keyId);
+      return;
+    }
+    await requestNoContent(`/v1/api-keys/${encodeURIComponent(keyId)}`, {
+      method: 'DELETE',
+    });
   },
 
   async listEndpoints(params?: PaginationParams): Promise<EndpointListResponse> {
@@ -503,7 +714,8 @@ export const apiClient = {
   },
 
   subscribeStream(handlers: StreamHandlers, endpointId?: string): () => void {
-    if (!USE_MOCK && typeof EventSource === 'undefined') {
+    const apiKey = getStoredApiKey(USE_MOCK);
+    if (!USE_MOCK && (!apiKey || typeof fetch === 'undefined')) {
       handlers.onStatusChange?.('reconnecting');
       return () => {};
     }
@@ -513,7 +725,9 @@ export const apiClient = {
       () =>
         USE_MOCK
           ? createMockEventSource(endpointId)
-          : (new EventSource(`/v1/stream${query}`) as StreamEventSourceLike),
+          : createFetchEventSource(`/v1/stream${query}`, apiKey ?? '', {
+              onUnauthorized: () => authHooks.onUnauthorized?.(),
+            }),
       handlers,
       { initialConnected: USE_MOCK },
     );

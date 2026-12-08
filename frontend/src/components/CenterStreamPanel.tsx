@@ -1,5 +1,7 @@
 import { AlertCircle, ChevronRight, Inbox, Plus, RefreshCw, Send } from 'lucide-react';
 import type {
+  ApiKeyRecord,
+  CreateApiKeyResponse,
   CreateEndpointResponse,
   Delivery,
   DeliveryState,
@@ -8,6 +10,7 @@ import type {
   StatsResponse,
 } from '../api/types';
 import { formatTimestamp } from '../utils/format';
+import { ApiKeysPanel } from './ApiKeysPanel';
 import { AttackLabPanel } from './AttackLabPanel';
 import { DeliveriesTableView } from './DeliveriesTableView';
 import { CircuitStateBadge } from './EndpointDetailSection';
@@ -66,6 +69,11 @@ interface CenterStreamPanelProps {
   endpoints: Endpoint[];
   endpointsCursor: string | null;
   onLoadMoreEndpoints: () => void;
+  apiKeys: ApiKeyRecord[];
+  activeApiKeyId: string;
+  apiKeysLoading: boolean;
+  onCreateApiKey: (name: string) => Promise<CreateApiKeyResponse>;
+  onRevokeApiKey: (keyId: string) => Promise<void>;
   onLabEndpointCreated: (created: CreateEndpointResponse) => void;
   onNotify: (variant: ToastVariant, title: string, message?: string) => void;
   selectedTarget: InspectorTarget;
@@ -111,6 +119,11 @@ export function CenterStreamPanel({
   endpoints,
   endpointsCursor,
   onLoadMoreEndpoints,
+  apiKeys,
+  activeApiKeyId,
+  apiKeysLoading,
+  onCreateApiKey,
+  onRevokeApiKey,
   onLabEndpointCreated,
   onNotify,
   selectedTarget,
@@ -125,11 +138,13 @@ export function CenterStreamPanel({
           ? 'Events'
           : section === 'endpoints'
             ? 'Registered Endpoints'
-            : section === 'lab'
-              ? 'Chaos Receiver Lab'
-              : section === 'verify'
-                ? 'Verify Playground'
-                : 'SSRF Attack Lab';
+            : section === 'api-keys'
+              ? 'API Keys'
+              : section === 'lab'
+                ? 'Chaos Receiver Lab'
+                : section === 'verify'
+                  ? 'Verify Playground'
+                  : 'SSRF Attack Lab';
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)]">
@@ -147,6 +162,8 @@ export function CenterStreamPanel({
               'Ingested JSON events ordered newest first with delivery state counts.'}
             {section === 'endpoints' &&
               'Webhook destinations, circuit breaker states, and secret rotation controls.'}
+            {section === 'api-keys' &&
+              'Issue, inspect, and revoke tenant bearer keys. Plaintext keys are displayed once at creation.'}
             {section === 'lab' &&
               'Configure named test receivers (/r/{name}), test signing secrets, and watch incoming webhook requests live.'}
             {section === 'verify' &&
@@ -427,6 +444,19 @@ export function CenterStreamPanel({
               </div>
             )}
           </>
+        )}
+
+        {section === 'api-keys' && (
+          <div className="p-4">
+            <ApiKeysPanel
+              keys={apiKeys}
+              activeKeyId={activeApiKeyId}
+              loading={apiKeysLoading}
+              onCreateKey={onCreateApiKey}
+              onRevokeKey={onRevokeApiKey}
+              onNotify={onNotify}
+            />
+          </div>
         )}
 
         {section === 'lab' && (

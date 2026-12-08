@@ -499,3 +499,29 @@
   - `npm --prefix frontend run typecheck` -> passed
   - `npm --prefix frontend test -- --run` -> passed (10 test files, 40/40 tests)
   - `npm --prefix frontend run build` -> passed.
+
+
+---
+
+## Milestone 4: Console Auth, Fetch SSE, Containers, Observability, Benchmarks & CI (Frontend & Tooling)
+
+- **Status**: Complete
+- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used**: `kinetic-editorial-frontend`, `docker-expert`, `rust-pro`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added (`tools/bench`)**:
+  - `chrono@0.4.45`: RFC3339 timestamps for benchmark JSON/Markdown reports.
+  - `reqwest@0.13.5` (`rustls,json`): concurrent HTTP benchmark driver against `/v1/events`, `/v1/deliveries`, and `/r/*`.
+  - `serde@1.0.229`, `serde_json@1.0.157`: JSON/Markdown report serialization and API response parsing.
+  - `tokio@1.54.1` (`full`): async multi-run semaphore load generator.
+  - `uuid@1.29.3` (`v4`): unique event types and receiver names per benchmark run.
+- **Assumptions**:
+  - API keys are kept in `window.sessionStorage` (documented in `frontend/src/api/authStorage.ts`) rather than `localStorage` so credentials expire when the browser tab/session closes; nginx applies strict CSP and security headers.
+  - Vite dev/Vitest mock mode auto-populates a mock session unless explicitly signed out via Logout so standalone UI development and M1–M3 regression tests run smoothly while still verifying `GET /v1/me`, Login, Logout, and API Keys management.
+- **Summary**:
+  - Replaced `EventSource` in live mode with `createFetchEventSource()` in `frontend/src/api/client.ts` streaming `/v1/stream` with `Authorization: Bearer` headers and exponential backoff reconnect.
+  - Added `LoginScreen`, tenant header badge, `/docs/` link, Logout action, `ApiKeysPanel` (one-time key creation banner + `409 last_key` handling), `401` session redirect, and `429` toast notifications.
+  - Built non-root `frontend/Dockerfile` (`nginx:1.27-alpine` + `nginx.conf`), `tools/receiver/Dockerfile`, Prometheus + Grafana provisioning under `deploy/`, `tools/bench/` CLI, `docs/BENCHMARKS.md` (with verbatim measured outputs: 4,434.0 req/s ingest median, 694.6 del/s E2E median, 0 lost deliveries across 3 chaos runs), `docs/DEMO_M4.md`, `LICENSE`, updated `README.md`, and expanded `.github/workflows/ci.yml` (`bench`, `docker`, `cargo audit`, `npm audit`).
+- **Verification**:
+  - `frontend`: `npm run lint`, `npm run typecheck`, `npm test -- --run` (11 files, 43/43 tests), `npm run build` -> all passed.
+  - `tools/receiver`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (10/10 passed) -> all passed.
+  - `tools/bench`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (1/1 passed), real 3-run execution -> passed.
