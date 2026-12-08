@@ -147,8 +147,8 @@ export function CenterStreamPanel({
                   : 'SSRF Attack Lab';
 
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)]">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--hr-border)] bg-[var(--hr-panel)] px-5 py-3.5">
+    <main id="main-content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--hr-bg)] focus:outline-none">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--hr-border)] bg-[var(--hr-panel)] px-4 py-3 sm:px-5 sm:py-3.5">
         <div className="min-w-0">
           <h1 className="text-base font-semibold tracking-tight text-[var(--hr-text)]">
             {sectionTitle}
@@ -319,6 +319,7 @@ export function CenterStreamPanel({
             }
             onReplayDelivery={onReplayDelivery}
             onRequestBulkReplayDead={onRequestBulkReplayDead}
+            onOpenSendEvent={onOpenSendEvent}
             onLoadMore={onLoadMoreDeliveries}
           />
         )}

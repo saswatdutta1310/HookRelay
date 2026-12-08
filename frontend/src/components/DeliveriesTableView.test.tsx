@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Delivery, Endpoint } from '../api/types';
 import { DeliveriesTableView } from './DeliveriesTableView';
@@ -173,5 +173,87 @@ describe('DeliveriesTableView live countdowns', () => {
       vi.advanceTimersByTime(5000);
     });
     expect(screen.getByText(/\(in 10s\)/)).toBeInTheDocument();
+  });
+
+  it('renders actionable empty states and keeps row keyboard selection separate from child Replay button', () => {
+    const onOpenSendEvent = vi.fn();
+    const { rerender } = render(
+      <DeliveriesTableView
+        deliveries={[]}
+        endpoints={[]}
+        events={[]}
+        stats={null}
+        nextCursor={null}
+        loading={false}
+        loadingMore={false}
+        replayingId={null}
+        bulkReplaying={false}
+        stateFilter="all"
+        endpointFilter={null}
+        eventFilter={null}
+        selectedDeliveryId={null}
+        onChangeStateFilter={vi.fn()}
+        onChangeEndpointFilter={vi.fn()}
+        onChangeEventFilter={vi.fn()}
+        onClearAllFilters={vi.fn()}
+        onSelectDelivery={vi.fn()}
+        onReplayDelivery={vi.fn()}
+        onRequestBulkReplayDead={vi.fn()}
+        onOpenSendEvent={onOpenSendEvent}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('No deliveries found')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Send Event' }));
+    expect(onOpenSendEvent).toHaveBeenCalledTimes(1);
+
+    const deadDelivery = makeDelivery({
+      id: '00000000-0000-4000-8000-000000000099',
+      state: 'dead',
+      attempt_count: 8,
+      next_attempt_at: null,
+    });
+    const onSelectDelivery = vi.fn();
+    const onReplayDelivery = vi.fn();
+
+    rerender(
+      <DeliveriesTableView
+        deliveries={[deadDelivery]}
+        endpoints={[]}
+        events={[]}
+        stats={null}
+        nextCursor={null}
+        loading={false}
+        loadingMore={false}
+        replayingId={null}
+        bulkReplaying={false}
+        deadLettersMode={true}
+        stateFilter="dead"
+        endpointFilter={null}
+        eventFilter={null}
+        selectedDeliveryId={null}
+        onChangeStateFilter={vi.fn()}
+        onChangeEndpointFilter={vi.fn()}
+        onChangeEventFilter={vi.fn()}
+        onClearAllFilters={vi.fn()}
+        onSelectDelivery={onSelectDelivery}
+        onReplayDelivery={onReplayDelivery}
+        onRequestBulkReplayDead={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    const row = screen.getByRole('row', { name: /localhost:9000\/r\/demo/i });
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(onSelectDelivery).toHaveBeenCalledWith(deadDelivery);
+
+    const replayBtn = screen.getByRole('button', {
+      name: `Replay delivery ${deadDelivery.id}`,
+    });
+    fireEvent.keyDown(replayBtn, { key: 'Enter' });
+    expect(onSelectDelivery).toHaveBeenCalledTimes(1);
+    fireEvent.click(replayBtn);
+    expect(onReplayDelivery).toHaveBeenCalledWith(deadDelivery.id);
   });
 });

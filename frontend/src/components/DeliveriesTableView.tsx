@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, FilterX, Inbox, Loader2, RotateCcw, Skull } from 'lucide-react';
+import { ChevronRight, FilterX, Inbox, Loader2, RotateCcw, Send, Skull } from 'lucide-react';
 import type {
   Delivery,
   DeliveryState,
@@ -44,6 +44,7 @@ interface DeliveriesTableViewProps {
   onSelectDelivery: (delivery: Delivery) => void;
   onReplayDelivery: (deliveryId: string) => void;
   onRequestBulkReplayDead: () => void;
+  onOpenSendEvent?: () => void;
   onLoadMore: () => void;
 }
 
@@ -76,6 +77,7 @@ export function DeliveriesTableView({
   onSelectDelivery,
   onReplayDelivery,
   onRequestBulkReplayDead,
+  onOpenSendEvent,
   onLoadMore,
 }: DeliveriesTableViewProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -122,7 +124,7 @@ export function DeliveriesTableView({
 
   return (
     <div className="flex flex-col">
-      <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-5 py-2.5">
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2.5 sm:px-5">
         {deadLettersMode ? (
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 dark:text-rose-300">
             <Skull className="h-3.5 w-3.5" aria-hidden="true" />
@@ -280,7 +282,7 @@ export function DeliveriesTableView({
                   ? 'Deliveries only enter dead letters after exhausting all retry attempts.'
                   : 'Send an event to active endpoints to queue asynchronous deliveries.'}
           </p>
-          {hasActiveFilters && (
+          {hasActiveFilters ? (
             <button
               type="button"
               onClick={onClearAllFilters}
@@ -288,6 +290,19 @@ export function DeliveriesTableView({
             >
               Clear all filters
             </button>
+          ) : (
+            !deadLettersMode &&
+            stateFilter === 'all' &&
+            onOpenSendEvent && (
+              <button
+                type="button"
+                onClick={onOpenSendEvent}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--hr-accent)] px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 dark:text-slate-950"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                Send Event
+              </button>
+            )
           )}
         </div>
       ) : (
@@ -346,6 +361,7 @@ export function DeliveriesTableView({
                       key={delivery.id}
                       onClick={() => onSelectDelivery(delivery)}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           onSelectDelivery(delivery);

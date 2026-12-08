@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Clock, Info, Layers, Loader2, RotateCcw, Terminal, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import {
@@ -84,6 +84,9 @@ export function RightInspectorPanel({
   }>({ eventId: null, data: [] });
 
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const hadTargetRef = useRef<boolean>(false);
 
   const deliveryId = target?.kind === 'delivery' ? target.item.id : null;
   const deliveryAttemptCount = target?.kind === 'delivery' ? target.item.attempt_count : null;
@@ -143,6 +146,29 @@ export function RightInspectorPanel({
       cancelled = true;
     };
   }, [eventId]);
+
+  useEffect(() => {
+    const hasTarget = target !== null;
+    if (hasTarget && !hadTargetRef.current) {
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (
+        typeof window !== 'undefined' &&
+        window.innerWidth < 1024 &&
+        target.kind !== 'register-endpoint' &&
+        target.kind !== 'send-event'
+      ) {
+        closeButtonRef.current?.focus();
+      }
+    } else if (!hasTarget && hadTargetRef.current) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev?.isConnected) {
+        prev.focus();
+      }
+    }
+    hadTargetRef.current = hasTarget;
+  }, [target]);
 
   useEffect(() => {
     if (!target) return;
@@ -225,6 +251,7 @@ export function RightInspectorPanel({
 
           {target && (
             <button
+              ref={closeButtonRef}
               type="button"
               onClick={onCloseDrawer}
               aria-label="Close detail drawer"

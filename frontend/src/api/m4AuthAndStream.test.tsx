@@ -538,5 +538,19 @@ describe('M4 auth, session storage, API keys panel, and fetch SSE streaming', ()
       );
       expect(screen.getByText('Cannot revoke last active key')).toBeInTheDocument();
     });
+
+    // Skip link exists for keyboard navigation, and Logout resets active section/filters cleanly.
+    expect(screen.getByRole('link', { name: 'Skip to main content' })).toHaveAttribute(
+      'href',
+      '#main-content',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
+    await waitFor(() => {
+      expect(screen.getByText('HookRelay Console')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Use Mock Demo Key' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Deliveries' })).toBeInTheDocument();
+    });
   });
 });

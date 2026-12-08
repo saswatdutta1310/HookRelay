@@ -661,3 +661,24 @@
   - `tools/bench`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (5/5 tests)
   - Real Chromium headless Compose browser walkthrough -> passed (`0` console/page/5xx errors).
 - **Next task**: Milestone 4 frontend & tooling complete; monitoring final CI run on `main`.
+
+
+### Task J6 Addendum: Re-Verification Against Latest Backend, Keyboard/Empty-State/Tenant-Reset Polish, and Vitest Expansion
+- **Status**: Completed
+- **Skills used**: `concise-planning`, `lint-and-validate`, `verification-before-completion`
+- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Dependencies added**: None
+- **Summary**:
+  - Rebuilt and walked the full Docker Compose `--profile app --profile observability` stack against the updated backend (`H2`–`H6`) in headless Chromium (`http://localhost:3000`, `:8080/docs/`, `:9000`, `:9090`, `:3001`): verified all DoD steps, `390x844` mobile zero-overflow across all 8 tabs, and tenant isolation (`0` console/page/5xx errors).
+  - Fixed backlog/UX issues uncovered during verification:
+    - [frontend/src/App.tsx](file:///home/dutta/hookrelay/frontend/src/App.tsx) & [frontend/src/components/CenterStreamPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/CenterStreamPanel.tsx): added `"Skip to main content"` link (`#main-content`) and updated `handleLogout` to reset `section`, delivery/endpoint/event filters, `blockedErrorDetails`, and stream lists on logout/tenant switch.
+    - [frontend/src/components/DeliveriesTableView.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.tsx) & [frontend/src/components/EventsListView.tsx](file:///home/dutta/hookrelay/frontend/src/components/EventsListView.tsx): guarded `<tr>` `onKeyDown` (`e.target === e.currentTarget`) so keyboard `Enter`/`Space` on child `Replay` / `Filter` buttons activates the button rather than hijacking row selection; added `"Send Event"` CTA to unfiltered empty deliveries and rendered `blocked` count badges in Events.
+    - [frontend/src/components/RightInspectorPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/RightInspectorPanel.tsx) & [frontend/src/components/ApiKeysPanel.tsx](file:///home/dutta/hookrelay/frontend/src/components/ApiKeysPanel.tsx): added focus movement on mobile drawer open and focus restoration on close, plus centered empty state & narrower mobile input flex basis (`basis-52`).
+  - Expanded Vitest coverage (`16` test files, `61` tests): added [frontend/src/api/validation.test.ts](file:///home/dutta/hookrelay/frontend/src/api/validation.test.ts), [frontend/src/components/StatsBar.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/StatsBar.test.tsx), [frontend/src/components/EventsListView.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/EventsListView.test.tsx), [frontend/src/components/RegisterEndpointForm.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/RegisterEndpointForm.test.tsx), [frontend/src/components/SendEventForm.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/SendEventForm.test.tsx), and keyboard/empty-state/logout tests in [DeliveriesTableView.test.tsx](file:///home/dutta/hookrelay/frontend/src/components/DeliveriesTableView.test.tsx) and [m4AuthAndStream.test.tsx](file:///home/dutta/hookrelay/frontend/src/api/m4AuthAndStream.test.tsx).
+  - Re-ran `tools/bench` (`--ingest-requests 1000 --e2e-events 300 --chaos-events 100 --concurrency 16 --runs 3`) against the Compose stack and updated [docs/BENCHMARKS.md](file:///home/dutta/hookrelay/docs/BENCHMARKS.md) with verbatim output (`8281.5 req/s` ingest median, `p50/p95/p99` `1.57 / 4.26 / 5.92 ms`, `834.8 deliveries/s` E2E median, `5.54 s` chaos 30% fail with `0` lost across all 3 runs).
+- **Quality gates**:
+  - `frontend`: `npm run lint` -> passed; `npm run typecheck` -> passed; `npm test -- --run` -> passed (`16` files, `61/61` tests); `npm run build` -> passed
+  - `node scripts/verify_standard_webhooks.mjs` -> passed
+  - `tools/receiver`: `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (`10/10`) -> passed
+  - `tools/bench`: `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (`5/5`) -> passed
+  - Live Compose `./scripts/smoke_m4.sh` & headless Chromium DoD walkthrough -> passed

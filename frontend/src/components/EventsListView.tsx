@@ -5,6 +5,7 @@ import {
   Clock,
   Inbox,
   Send,
+  ShieldBan,
   Skull,
 } from 'lucide-react';
 import type { EventListItem } from '../api/types';
@@ -109,6 +110,7 @@ export function EventsListView({
                   key={event.id}
                   onClick={() => onSelectEvent(event)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelectEvent(event);
@@ -160,6 +162,12 @@ export function EventsListView({
                           <Skull className="h-3 w-3" aria-hidden="true" />
                           {counts.dead} dead
                         </span>
+                        {counts.blocked > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-fuchsia-500/25 bg-fuchsia-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                            <ShieldBan className="h-3 w-3" aria-hidden="true" />
+                            {counts.blocked} blocked
+                          </span>
+                        )}
                       </div>
                     )}
                   </td>

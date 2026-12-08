@@ -609,6 +609,19 @@ export function App() {
       setMe(null);
       setApiKeys([]);
       setStats(null);
+      setSection('deliveries');
+      setDeliveryStateFilter('all');
+      setSelectedEndpointFilter(null);
+      setSelectedEventFilter(null);
+      setBlockedErrorDetails({});
+      blockedDetailsRequestedRef.current.clear();
+      dispatchStream({
+        type: 'console/applySnapshot',
+        endpoints: [],
+        events: [],
+        deliveries: [],
+        lastUpdatedAt: '',
+      });
       setSelectedTarget(null);
       setOneTimeSecret(null);
       setError(null);
@@ -936,6 +949,12 @@ export function App() {
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--hr-bg)] text-[var(--hr-text)] lg:h-dvh lg:flex-row lg:overflow-hidden">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-[var(--hr-accent)] focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white dark:focus:text-slate-950"
+      >
+        Skip to main content
+      </a>
       <LeftNavPanel
         activeSection={section}
         onSelectSection={handleSelectSection}
