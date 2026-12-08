@@ -485,3 +485,17 @@
   - `./scripts/smoke_m3.sh --spawn-backend` -> passed (`[smoke_m3] PASS: All Milestone 3 smoke checks succeeded!`)
   - `frontend`: `npm run lint` -> passed (0 errors, 0 warnings); `npm run typecheck` -> passed; `npm test -- --run` -> passed (10 test files, 40/40 tests); `npm run build` -> passed
   - GitHub Actions CI (`20c8af4`) -> `completed` (`success`, run ID `47707975382`).
+
+---
+
+## M3 Verifier Fix: Propagate Upstream SSE Close in Vite Dev Proxy
+
+- **Status**: Completed
+- **Skills used**: `surgical-patch`, `lint-and-validate`, `verification-before-completion`
+- **Summary**:
+  - Updated [frontend/vite.config.ts](file:///home/dutta/hookrelay/frontend/vite.config.ts) to attach `proxyRes.on('close', ...)` on `text/event-stream` responses so abrupt backend restarts/crashes close the proxied SSE response immediately, firing `EventSource.onerror` and activating `Reconnecting` / polling fallback.
+- **Quality gates**:
+  - `npm --prefix frontend run lint` -> passed
+  - `npm --prefix frontend run typecheck` -> passed
+  - `npm --prefix frontend test -- --run` -> passed (10 test files, 40/40 tests)
+  - `npm --prefix frontend run build` -> passed.

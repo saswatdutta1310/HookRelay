@@ -4,11 +4,13 @@ import tailwindcss from '@tailwindcss/vite';
 
 interface ProxyResponseLike {
   headers: Record<string, string | string[] | undefined>;
+  on?: (event: string, listener: () => void) => void;
 }
 
 interface ServerResponseLike {
   writableEnded: boolean;
   write: (chunk: string) => void;
+  end?: () => void;
 }
 
 export default defineConfig({
@@ -38,6 +40,12 @@ export default defineConfig({
                   res.write(': connected\n\n');
                 }
               }, 0);
+              // Propagate upstream SSE socket close/abort so EventSource reconnects and triggers polling fallback.
+              proxyRes.on?.('close', () => {
+                if (!res.writableEnded) {
+                  res.end?.();
+                }
+              });
             }
           });
         },
