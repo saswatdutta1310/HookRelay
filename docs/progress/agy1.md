@@ -891,6 +891,19 @@
 
 ---
 
+## Cleanup & Fixes Pass
+
+- **Status**: Complete
+- **Skills used**: `kaizen`, `lint-and-validate`, `verification-before-completion`
+- **Changes**:
+  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](file:///home/dutta/hookrelay/backend/Cargo.toml) and [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock) (SSE uses `futures_util::stream::unfold`).
+  - Consolidated temp files in [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
+  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
+- **Verification**:
+  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (62 unit + 44 integration = 106 passed), `./scripts/smoke.sh --spawn-backend`, and `docker compose --profile app` + `./scripts/smoke_m4.sh` -> all passed.
+
+---
+
 ## Task H5: Prometheus `/metrics`, 5s DB Gauge Refresher, OpenAPI `/openapi.json` & `/docs`
 
 - **Status**: Complete
@@ -927,3 +940,16 @@
   - `docker compose --profile app --profile observability config -q` -> exit 0.
   - `./scripts/smoke_m2.sh --spawn-backend && ./scripts/smoke_m3.sh --spawn-backend` -> both passed.
   - `./scripts/smoke.sh` (ephemeral backend with `ALLOW_PRIVATE_TARGETS=true`), `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` -> see final checks.
+
+---
+
+## Cleanup & Fixes Pass
+
+- **Status**: Complete
+- **Skills used**: `kaizen`, `lint-and-validate`, `verification-before-completion`
+- **Changes**:
+  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](file:///home/dutta/hookrelay/backend/Cargo.toml) and [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock) (SSE uses `futures_util::stream::unfold`).
+  - Consolidated temp files in [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
+  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
+- **Verification**:
+  - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (62 unit + 44 integration = 106 passed), `./scripts/smoke.sh --spawn-backend`, and `docker compose --profile app` + `./scripts/smoke_m4.sh` -> all passed.
