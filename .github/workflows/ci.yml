@@ -141,6 +141,13 @@ jobs:
       - name: Build
         run: cargo build
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (cargo audit)
+        run: cargo audit
+        continue-on-error: true
+
   bench:
     name: Benchmark CLI (tools/bench)
     runs-on: ubuntu-latest
@@ -173,6 +180,13 @@ jobs:
       - name: Build
         run: cargo build
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Security audit (cargo audit)
+        run: cargo audit
+        continue-on-error: true
+
   docker:
     name: Docker Compose + Smoke M4
     runs-on: ubuntu-latest
@@ -180,15 +194,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build and start Compose app stack
-        run: docker compose --profile app up -d --build --wait
+      - name: Build all Compose images
+        run: docker compose --profile app build
+
+      - name: Start Compose app stack
+        run: docker compose --profile app up -d --wait
+
+      - name: Create tenant via backend CLI
+        run: docker compose exec -T backend /app/hookrelay admin create-tenant --name ci-smoke | grep -q '^api_key=hrk_'
 
       - name: Run M4 end-to-end smoke script
         run: ./scripts/smoke_m4.sh
 
-      - name: Dump Compose logs on failure
+      - name: Collect Compose logs on failure
         if: failure()
-        run: docker compose --profile app logs --no-color
+        run: docker compose --profile app logs --no-color > compose-logs.txt 2>&1 || true
+
+      - name: Upload Compose logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-compose-logs
+          path: compose-logs.txt
+          if-no-files-found: ignore
 
       - name: Tear down Compose stack
         if: always()

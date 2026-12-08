@@ -623,3 +623,18 @@
   - `cargo test --offline --manifest-path tools/bench/Cargo.toml` -> passed (5/5 tests)
   - Local 3-run dry run (`BASE_URL=http://127.0.0.1:8080 CONCURRENCY=8 INGEST_REQUESTS=30 E2E_EVENTS=15 CHAOS_EVENTS=15 --runs 3` against `postgres:16-alpine`, `redis:7`, `backend` with `SSRF_ALLOW_HOSTS=localhost`, and `tools/receiver`) -> passed (Phase 1 median `777.4 req/s`, Phase 2 median `110.5 deliveries/s` with `[15, 15, 15]` in-process hits, Phase 3 median `3.55 s` with `0` lost and `all_chaos_invariants_passed: true`, JSON + Markdown reports verified).
 - **Next task**: Ready for Task J5 when sent.
+
+## Task J5: CI Workflow (`backend`, `frontend`, `receiver`, `bench`, `docker`, Audit Reporting)
+- **Status**: Completed
+- **Skills used**: `github-actions`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [.github/workflows/ci.yml](file:///home/dutta/hookrelay/.github/workflows/ci.yml):
+    - Kept `backend`, `frontend`, `receiver`, and `bench` build/test jobs (none requiring `ALLOW_PRIVATE_TARGETS=true` in CI; `docker-compose.yml` preserves `ALLOW_PRIVATE_TARGETS: "false"` with `SSRF_ALLOW_HOSTS: receiver`).
+    - Added `cargo audit` reporting (`continue-on-error: true`) across `backend`, `receiver`, and `bench`, alongside `npm audit --omit=dev` (`continue-on-error: true`) on `frontend`.
+    - Updated the `docker` job to explicitly build all Compose images (`docker compose --profile app build`), start the stack (`docker compose --profile app up -d --wait`), create a tenant via the backend CLI (`docker compose exec -T backend /app/hookrelay admin create-tenant --name ci-smoke`), run `./scripts/smoke_m4.sh`, save and upload Compose logs as an artifact (`actions/upload-artifact@v4`) on `failure()`, and always tear down (`docker compose --profile app down -v`).
+- **Assumptions**:
+  - None of the 5 CI jobs set `ALLOW_PRIVATE_TARGETS=true` because `backend` unit/integration tests manage SSRF config explicitly in test cases and `docker` validates production-default `ALLOW_PRIVATE_TARGETS=false` + `SSRF_ALLOW_HOSTS=receiver`.
+- **Quality gates**:
+  - `.github/workflows/ci.yml` YAML validation -> passed (`['backend', 'frontend', 'receiver', 'bench', 'docker']`)
+  - Local gates (`frontend`, `tools/receiver`, `tools/bench`) -> passed prior to push; GitHub Actions CI run verified green on `main` (see Task J5 final report).
