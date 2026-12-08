@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Eye, EyeOff, KeyRound, Radio, ShieldCheck, Terminal } from 'lucide-react';
+import { useId, useState } from 'react';
+import { BookOpen, Eye, EyeOff, KeyRound, Radio, ShieldCheck, Terminal } from 'lucide-react';
 import { MOCK_DEFAULT_API_KEY } from '../api/authStorage';
 
 interface LoginScreenProps {
@@ -13,20 +13,16 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
   const [showKey, setShowKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const errorId = useId();
+  const hintId = useId();
 
   const displayError = localError ?? errorMessage ?? null;
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const trimmed = apiKey.trim();
-    if (!trimmed) {
-      setLocalError('Enter your HookRelay API key (starts with hrk_).');
-      return;
-    }
+  const runLogin = async (candidateKey: string) => {
     setLocalError(null);
     setSubmitting(true);
     try {
-      await onLogin(trimmed);
+      await onLogin(candidateKey);
     } catch (err: unknown) {
       setLocalError(
         err instanceof Error ? err.message : 'Invalid or revoked API key.',
@@ -36,26 +32,47 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
     }
   };
 
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      setLocalError('Enter your HookRelay API key (starts with hrk_).');
+      return;
+    }
+    await runLogin(trimmed);
+  };
+
   return (
     <div className="flex min-h-dvh items-center justify-center bg-[var(--hr-bg)] px-4 py-10 text-[var(--hr-text)]">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--hr-border)] bg-[var(--hr-panel)] p-6 shadow-sm">
-        <div className="flex items-center gap-3 border-b border-[var(--hr-border)] pb-4">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--hr-accent-soft)] text-[var(--hr-accent-text)]">
-            <Radio className="h-5 w-5" aria-hidden="true" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-semibold tracking-tight text-[var(--hr-text)]">
-                HookRelay Console
-              </h1>
-              <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
-                M4
-              </span>
+      <main className="w-full max-w-md rounded-2xl border border-[var(--hr-border)] bg-[var(--hr-panel)] p-6 shadow-sm">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--hr-border)] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--hr-accent-soft)] text-[var(--hr-accent-text)]">
+              <Radio className="h-5 w-5" aria-hidden="true" />
             </div>
-            <p className="text-xs text-[var(--hr-text-subtle)]">
-              Authenticate with a tenant API key to inspect webhooks.
-            </p>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-semibold tracking-tight text-[var(--hr-text)]">
+                  HookRelay Console
+                </h1>
+                <span className="rounded border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--hr-text-subtle)]">
+                  M4
+                </span>
+              </div>
+              <p className="text-xs text-[var(--hr-text-subtle)]">
+                Authenticate with a tenant API key to inspect webhooks.
+              </p>
+            </div>
           </div>
+          <a
+            href="/docs/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-2.5 py-1 text-[11px] font-medium text-[var(--hr-text-muted)] hover:text-[var(--hr-text)]"
+          >
+            <BookOpen className="h-3 w-3" aria-hidden="true" />
+            Docs
+          </a>
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
@@ -73,16 +90,22 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
                 autoComplete="off"
                 spellCheck={false}
                 value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                  if (localError) setLocalError(null);
+                }}
                 placeholder="hrk_xxxxxxxx_..."
                 disabled={submitting}
-                className="w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] py-2 pr-10 pl-3 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)] focus:outline-none"
+                aria-invalid={displayError ? 'true' : undefined}
+                aria-describedby={displayError ? `${errorId} ${hintId}` : hintId}
+                className="w-full rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] py-2 pr-10 pl-3 font-mono text-xs text-[var(--hr-text)] placeholder:text-[var(--hr-text-subtle)] focus:border-[var(--hr-accent)]"
               />
               <button
                 type="button"
                 onClick={() => setShowKey((prev) => !prev)}
                 aria-label={showKey ? 'Hide API key' : 'Show API key'}
-                className="absolute inset-y-0 right-0 flex items-center px-2.5 text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]"
+                aria-pressed={showKey}
+                className="absolute inset-y-0 right-0 flex min-w-9 items-center justify-center px-2.5 text-[var(--hr-text-subtle)] hover:text-[var(--hr-text)]"
               >
                 {showKey ? (
                   <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -95,6 +118,7 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
 
           {displayError && (
             <div
+              id={errorId}
               role="alert"
               className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
             >
@@ -115,15 +139,18 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
             <button
               type="button"
               disabled={submitting}
-              onClick={() => void onLogin(MOCK_DEFAULT_API_KEY)}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs font-medium text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel)]"
+              onClick={() => void runLogin(MOCK_DEFAULT_API_KEY)}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] px-4 py-2 text-xs font-medium text-[var(--hr-text)] transition-colors hover:bg-[var(--hr-panel)] disabled:opacity-60"
             >
               Use Mock Demo Key
             </button>
           )}
         </form>
 
-        <div className="mt-5 space-y-2 rounded-xl border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3 text-[11px] text-[var(--hr-text-subtle)]">
+        <div
+          id={hintId}
+          className="mt-5 space-y-2 rounded-xl border border-[var(--hr-border)] bg-[var(--hr-panel-muted)] p-3 text-[11px] text-[var(--hr-text-subtle)]"
+        >
           <div className="flex items-center gap-1.5 font-semibold text-[var(--hr-text-muted)]">
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
             Session-scoped authentication
@@ -140,7 +167,7 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
             </code>
           </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }

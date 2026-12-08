@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
   clearStoredApiKey,
+  getStoredApiKey,
   MOCK_DEFAULT_API_KEY,
   setStoredApiKey,
 } from './authStorage';
@@ -390,5 +391,152 @@ describe('M4 auth, session storage, API keys panel, and fetch SSE streaming', ()
     });
 
     clearStoredApiKey(true);
+  });
+
+  it('validates login form, stores key only in sessionStorage, renders /docs link, and redirects globally on 401', async () => {
+    clearStoredApiKey(true);
+    window.localStorage.clear();
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Sign in with API Key' })).toBeInTheDocument();
+    });
+
+    // Link to /docs is available on login screen too.
+    expect(screen.getByRole('link', { name: /Docs/i })).toHaveAttribute('href', '/docs/');
+
+    // Empty submit shows inline validation error.
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with API Key' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/Enter your HookRelay API key/i);
+
+    // Show/hide key toggle updates input type and aria-pressed.
+    const keyInput = screen.getByLabelText('Tenant API Key') as HTMLInputElement;
+    const toggleBtn = screen.getByRole('button', { name: 'Show API key' });
+    expect(keyInput.type).toBe('password');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(toggleBtn);
+    expect(keyInput.type).toBe('text');
+    expect(screen.getByRole('button', { name: 'Hide API key' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Valid hrk_mock_ key authenticates via /v1/me and stores only in sessionStorage.
+    fireEvent.change(keyInput, { target: { value: 'hrk_mock_session_check_key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with API Key' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('default (mock)')).toBeInTheDocument();
+    });
+    expect(getStoredApiKey(true)).toBe('hrk_mock_session_check_key');
+    expect(window.localStorage.length).toBe(0);
+    expect(screen.getByRole('link', { name: /Docs/i })).toHaveAttribute('href', '/docs/');
+
+    // Global 401 redirect: invalidate stored key and trigger an API refresh.
+    window.sessionStorage.setItem('hookrelay.api_key', 'hrk_revoked_elsewhere');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Sign in with API Key' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Session expired or API key was revoked/i);
+    expect(window.sessionStorage.getItem('hookrelay.api_key')).toBeNull();
+  });
+
+  it('shows a 429 toast with retry time when rate-limited inside the Console', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('default (mock)')).toBeInTheDocument();
+    });
+
+    setMockRateLimitConfig({ force429Count: 1, retryAfterSecs: 9 });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Rate limit exceeded (HTTP 429)')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/retry in 9s/i)).toBeInTheDocument();
+  });
+
+  it('supports keyboard-accessible API key creation, one-time copy, Escape-cancel & confirm revoke, and plain-language 409 last_key', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('default (mock)')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /API Keys/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('table', { name: 'Tenant API keys' })).toBeInTheDocument();
+    });
+
+    // Table headers include Prefix, Created, Last Used, Revoked.
+    const table = screen.getByRole('table', { name: 'Tenant API keys' });
+    expect(within(table).getByText('Prefix')).toBeInTheDocument();
+    expect(within(table).getByText('Created')).toBeInTheDocument();
+    expect(within(table).getByText('Last Used')).toBeInTheDocument();
+    expect(within(table).getByText('Revoked')).toBeInTheDocument();
+
+    // Blank key name triggers inline alert without submitting.
+    fireEvent.click(screen.getByRole('button', { name: 'Create API Key' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/Enter a descriptive API key name/i);
+
+    // Create a second key, verify one-time secret input and Copy button.
+    const nameInput = screen.getByLabelText('New API key name');
+    fireEvent.change(nameInput, { target: { value: 'ci-runner' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create API Key' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Newly created API key')).toBeInTheDocument();
+    });
+    const secretField = screen.getByLabelText('Newly created API key') as HTMLInputElement;
+    expect(secretField.value.startsWith('hrk_mock_')).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(secretField.value);
+      expect(screen.getByText('API key copied to clipboard.')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByLabelText('Newly created API key')).not.toBeInTheDocument();
+
+    // Revoke ci-runner: Escape cancels and restores focus to the Revoke trigger button.
+    const revokeCiBtn = screen.getByRole('button', { name: 'Revoke ci-runner' });
+    revokeCiBtn.focus();
+    fireEvent.click(revokeCiBtn);
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByText(/Revoke API key\?/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(revokeCiBtn);
+
+    // Confirm revoke -> key transitions to revoked with timestamp.
+    fireEvent.click(revokeCiBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke Key' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Revoke ci-runner' })).not.toBeInTheDocument();
+      expect(within(table).getByText('revoked')).toBeInTheDocument();
+    });
+
+    // Revoking the remaining last active key surfaces the plain-language 409 last_key explanation.
+    const revokeLastBtn = screen.getByRole('button', { name: 'Revoke mock-console' });
+    fireEvent.click(revokeLastBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke Key' }));
+
+    await waitFor(() => {
+      const mainAlerts = within(screen.getByRole('main')).getAllByRole('alert');
+      expect(mainAlerts[0]).toHaveTextContent(
+        /Cannot revoke your last active API key\. Create another API key first/i,
+      );
+      expect(screen.getByText('Cannot revoke last active key')).toBeInTheDocument();
+    });
   });
 });
