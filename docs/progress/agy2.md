@@ -603,3 +603,23 @@
   - `frontend`: `npm run lint` -> passed; `npm run typecheck` -> passed; `npm test -- --run` -> passed (11 files, 51/51 tests); `npm run build` -> passed
   - `tools/receiver`: `cargo fmt --check` -> passed; `cargo clippy --offline --all-targets -- -D warnings` -> passed; `cargo test --offline` -> passed (10/10 tests)
 - **Next task**: Ready for Task J4 when sent.
+
+## Task J4: `tools/bench` Crate (In-Process Phase 2 Receiver, Env/Flag Config, Unit Tests, README, and Local Dry Run)
+- **Status**: Completed
+- **Skills used**: `rust-pro`, `test-driven-development`, `lint-and-validate`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Updated [tools/bench/src/main.rs](file:///home/dutta/hookrelay/tools/bench/src/main.rs):
+    - Added `start_in_process_counting_receiver` (HTTP/1.1 keep-alive + `Content-Length` + chunked transfer encoding over `tokio::net::TcpListener`) so **Phase 2 (End-to-End Delivery)** registers an endpoint against the in-process counting receiver (`BENCH_INPROCESS_BIND` default `127.0.0.1:0`, `BENCH_INPROCESS_HOST` default `localhost`) and verifies both in-process hit counts and `GET /v1/deliveries` terminal counts.
+    - Kept **Phase 1 (Ingest)** (`p50`/`p95`/`p99` ms + `req/s`) and **Phase 3 (Chaos 30% fail)** via `tools/receiver` with extracted `evaluate_chaos_invariant` zero-loss checking (`succeeded + dead + blocked == expected_events && in_flight == 0`), 3-run median aggregation, hardware/OS/CPU/RAM/rustc/git commit capture, and JSON + Markdown outputs.
+    - Added full environment + CLI flag configuration (`parse_args_from`) supporting `BASE_URL` (`--base-url`), `BENCH_API_KEY` (`--api-key`), `RECEIVER_URL`, `TARGET_URL`, `BENCH_INPROCESS_BIND`, `BENCH_INPROCESS_HOST`, `CONCURRENCY` (`--concurrency`), `INGEST_REQUESTS` (`--ingest-requests`), `E2E_EVENTS` (`--e2e-events`), `CHAOS_EVENTS` (`--chaos-events`), `BENCH_RUNS` (`--runs`), `BENCH_JSON_OUT` (`--json-out`), and `BENCH_MD_OUT` (`--md-out`).
+    - Added 5 unit tests covering empty/single/odd/even statistics (`median_of`, `percentile_ms`), `evaluate_chaos_invariant` (pass, lost, in-flight, overflow), env/CLI parsing & override precedence, concurrent keep-alive in-process counting receiver verification, and Markdown report rendering.
+  - Created [tools/bench/README.md](file:///home/dutta/hookrelay/tools/bench/README.md) documenting the 3 phases, zero-loss invariant, env/flag configuration, quality gates, and the SSRF requirement (`SSRF_ALLOW_HOSTS=localhost` or `ALLOW_PRIVATE_TARGETS=true` locally).
+- **Assumptions**:
+  - Defaulted the Phase 2 in-process target URL host to `localhost` (`http://localhost:<port>/hook`) so local backend runs work with either `SSRF_ALLOW_HOSTS=localhost` or `ALLOW_PRIVATE_TARGETS=true` (while remaining overridable via `BENCH_INPROCESS_HOST`).
+- **Quality gates & dry run**:
+  - `cargo fmt --check --manifest-path tools/bench/Cargo.toml` -> passed (exit 0)
+  - `cargo clippy --offline --manifest-path tools/bench/Cargo.toml --all-targets -- -D warnings` -> passed (0 warnings)
+  - `cargo test --offline --manifest-path tools/bench/Cargo.toml` -> passed (5/5 tests)
+  - Local 3-run dry run (`BASE_URL=http://127.0.0.1:8080 CONCURRENCY=8 INGEST_REQUESTS=30 E2E_EVENTS=15 CHAOS_EVENTS=15 --runs 3` against `postgres:16-alpine`, `redis:7`, `backend` with `SSRF_ALLOW_HOSTS=localhost`, and `tools/receiver`) -> passed (Phase 1 median `777.4 req/s`, Phase 2 median `110.5 deliveries/s` with `[15, 15, 15]` in-process hits, Phase 3 median `3.55 s` with `0` lost and `all_chaos_invariants_passed: true`, JSON + Markdown reports verified).
+- **Next task**: Ready for Task J5 when sent.
