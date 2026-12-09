@@ -16,3 +16,15 @@
 - **Verification:**
   - `grep -n '<<' docs/MILESTONE_5.md` -> no matches (exit 1)
   - `grep -c Spoolhook docs/MILESTONE_5.md` -> `3`
+
+---
+
+## Task Z2: Naming Decision Record (`docs/NAMING.md`) & Historical Banners
+
+- **Skills used:** `architecture-decision-records`, `verification-before-completion`, `commit` (adapted to `AGENTS.md` main-only rule).
+- **Assumptions:** `docs/MILESTONE_1.md`, `docs/MILESTONE_2.md`, and `docs/MILESTONE_4.md` do not exist in `docs/`, so the historical banner was added only to `docs/PROJECT_SPEC.md` and `docs/MILESTONE_3.md`.
+- **Files touched:**
+  - `docs/NAMING.md` (created naming decision record for Spoolhook + rejected candidates table + UNVERIFIED / human to-do + non-legal-advice disclaimer)
+  - `docs/PROJECT_SPEC.md` (added historical banner on line 1)
+  - `docs/MILESTONE_3.md` (added historical banner on line 1)
+  - `docs/progress/agy0.md` (appended Task Z2 log)

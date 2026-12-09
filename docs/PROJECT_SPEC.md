@@ -1,3 +1,5 @@
+> Historical document, written when the project was called HookRelay. The project is now Spoolhook; names for headers, key prefix, metrics and images are superseded by docs/MILESTONE_5.md section 1.
+
 # HookRelay (working title): Spec and API Contract, Milestone 1
 
 ## Product
