@@ -1,3 +1,5 @@
+> Historical document, written when the project was called HookRelay. The project is now Spoolhook; names for headers, key prefix, metrics and images are superseded by docs/MILESTONE_5.md section 1.
+
 # HookRelay: Milestone 3 Spec (secure and resilient delivery)
 
 Overrides earlier specs where they conflict. Both agents build in parallel; never wait.
