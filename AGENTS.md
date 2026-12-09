@@ -1,7 +1,8 @@
 # HookRelay: Agent Rules (STRICT, override all other instructions unless the human
 # writes "RULE OVERRIDE:")
 
-Two agents work IN PARALLEL: AGY-1 (backend) and AGY-2 (frontend and tooling).
+Two build agents, AGY-1 (backend) and AGY-2 (frontend, tools, CI, deploy, docs), work in
+parallel. AGY-0 coordinates specs and verification and never writes product code.
 
 ## 1. Parallel protocol
 - Start immediately. NEVER wait for, or ask, the other agent. docs/PROJECT_SPEC.md is
@@ -25,12 +26,22 @@ Two agents work IN PARALLEL: AGY-1 (backend) and AGY-2 (frontend and tooling).
   commit builds. Push after every completed step.
 - If both agents share one working folder: still stage only your own paths, and retry
   if you hit .git/index.lock.
+- A task is NOT done until it is pushed. Before reporting, run git status -sb and
+  git log origin/main --oneline -3. Your report MUST include the pushed commit SHA(s) and a
+  clean tree in sync with origin/main. If a push fails, STOP and report the exact error.
 
 ## 3. Ownership (never edit files you do not own)
-- AGY-1: backend/, docker-compose.yml, .env.example, scripts/
-- AGY-2: frontend/, tools/, .github/, README.md
-- Logs (append-only, one each): docs/progress/agy1.md, docs/progress/agy2.md
-- AGENTS.md and docs/PROJECT_SPEC.md: human-owned. Changes need human approval.
+- AGY-0: AGENTS.md, docs/PROJECT_SPEC.md, docs/MILESTONE_*.md, docs/NAMING.md,
+  docs/progress/agy0.md. AGY-0 writes no product code.
+- AGY-1: backend/, docker-compose.yml, .env.example, scripts/ (including backup and
+  restore scripts)
+- AGY-2: frontend/, tools/, .github/, deploy/, docker-compose.prod.yml, README.md,
+  LICENSE, CHANGELOG.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md,
+  docs/ARCHITECTURE.md, docs/SECURITY_MODEL.md, docs/DESIGN_DECISIONS.md,
+  docs/COMPARISON.md, docs/BENCHMARKS.md, docs/DEMO*.md, docs/LAUNCH/, docs/images/
+- Logs (append-only, one each): docs/progress/agy0.md, agy1.md, agy2.md
+- AGENTS.md, PROJECT_SPEC.md and MILESTONE_*.md change only on the human's instruction,
+  and only AGY-0 edits them.
 
 ## 4. Skills (mandatory)
 - Source: https://github.com/saswatdutta1310/Anti-Skills.git
@@ -47,7 +58,11 @@ Two agents work IN PARALLEL: AGY-1 (backend) and AGY-2 (frontend and tooling).
 - Never claim a check passed unless you ran it.
 
 ## 6. Scope and hygiene
-- Build ONLY Milestone 1 tasks. Do not start Milestone 2.
+- Build ONLY the current milestone: Milestone 5, defined in docs/MILESTONE_5.md. Where it
+  conflicts with earlier specs, MILESTONE_5.md wins. Earlier docs/PROJECT_SPEC.md and
+  docs/MILESTONE_1..4.md are HISTORICAL and keep the old name HookRelay; do not rewrite them.
+- Agents NEVER create git tags, GitHub releases, or publish packages or images. Release
+  actions are human-only.
 - Add dependencies with cargo add / npm install (real versions). Log one line of
   reasoning per dependency in your progress log.
 - Ambiguity: choose the simplest option and log the assumption. Ask the human only
