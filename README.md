@@ -109,6 +109,26 @@ docker compose --profile app exec backend /app/hookrelay admin create-tenant --n
 3. Register an endpoint such as `http://receiver:9000/r/demo`, wire the one-time `whsec_` secret in **Lab**, and send an event to watch live SSE delivery and signature verification.
 4. Click **Docs** in the header (or visit `http://localhost:8080/docs/`) to explore the OpenAPI 3.1 endpoints interactively.
 
+## Seed demo data
+
+> **Warning — DEMOS ONLY:** `docker-compose.demo.yml` is for **DEMOS ONLY**. It sets one-second retry delays (`RETRY_SCHEDULE_SECS: "1,1,1"`) and a circuit-breaker threshold of `9` (`CB_FAILURE_THRESHOLD: "9"`), which are not sensible production settings. For normal use, run `docker compose --profile app up` without the demo override.
+
+1. Start the stack with the demo override:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait
+   ```
+
+2. Run `scripts/demo_seed.sh`:
+
+   ```bash
+   ./scripts/demo_seed.sh
+   ```
+
+   `scripts/demo_seed.sh` creates a `demo` tenant, registers four demo endpoints, and seeds healthy deliveries, a retried delivery (fails once with `503`, then succeeds), a dead-letter delivery (exhausts retries), and an open circuit breaker. It prints a throwaway `DEMO_API_KEY` (`hrk_...`) **once**—paste that key into the login screen at `http://localhost:3000` to inspect the seeded state.
+
+   If the backend is not running with the demo settings (for example, if started without `docker-compose.demo.yml`), `scripts/demo_seed.sh` fails fast with a clear message.
+
 ## Observability Profile (Prometheus & Grafana)
 
 Add `--profile observability` to launch Prometheus (`:9090`) and Grafana (`:3001`) alongside the app stack:

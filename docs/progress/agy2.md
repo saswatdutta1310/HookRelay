@@ -717,3 +717,20 @@
   - `node tools/screenshots/capture.mjs` -> exited `0`, captured 8 PNGs in `docs/images/`.
   - `README.md` relative link + image check (`20` links) -> `broken=0`.
 - **Next task**: Task FL-1 complete.
+
+---
+
+## Task FL-4: README "Seed demo data" Section (`docker-compose.demo.yml`)
+- **Status**: Completed
+- **Skills used**: `documentation`, `verification-before-completion`
+- **Dependencies added**: None
+- **Summary**:
+  - Added the **Seed demo data** section to `README.md` explaining:
+    1. Starting the stack with `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait`.
+    2. Running `./scripts/demo_seed.sh` (creates a `demo` tenant, 4 endpoints, healthy deliveries, a retried delivery, a dead-letter delivery, and an open circuit breaker, and prints the throwaway `DEMO_API_KEY` once for login).
+    3. Clear **DEMOS ONLY** warning (`RETRY_SCHEDULE_SECS: "1,1,1"`, `CB_FAILURE_THRESHOLD: "9"`; normal use is `docker compose --profile app up` without the override).
+    4. Fail-fast behavior of `scripts/demo_seed.sh` when the backend is not running with the demo settings.
+- **Verification**:
+  - Confirmed `docker-compose.demo.yml` on `origin/main` (`100644 blob 534d17d7a3bfeb33c0610cf2ea306514383c689f`).
+  - Verified from a fresh clone in `/tmp/hookrelay-demo-test` (`docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait && ./scripts/demo_seed.sh && down -v`) -> exited `0`, `DEMO SEED COMPLETE`.
+- **Next task**: Task FL-4 complete.
