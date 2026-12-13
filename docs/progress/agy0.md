@@ -58,3 +58,35 @@
 - **Missing historical spec:** `docs/MILESTONE_2.md` and `docs/MILESTONE_4.md` are absent from `docs/` (logged as `CONTRACT REQUEST` in `docs/progress/agy1.md`).
 
 **Verdict:** `M4 VERIFIED`
+
+
+---
+
+## Task Z4: Phase 4 Final Audit (Fresh `origin/main` @ `ac5c5b2`)
+
+- **Anti-Skills path:** `/tmp/Anti-Skills` (outside repo)
+- **Anti-Skills commit SHA:** `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used:** `verification-before-completion`, `code-review-checklist`
+
+### Final Audit Table
+
+| # | Check | Status | Evidence |
+| --- | --- | --- | --- |
+| 1 | X thread character counts (`docs/LAUNCH/x-thread.md`) | PASS | Post 1: 233, Post 2: 236, Post 3: 252, Post 4: 252, Post 5: 232, Post 6: 241, Post 7: 259, Post 8: 240. Max 259 chars; 0 over 280. |
+| 2 | Banned phrases & non-placeholder numbers (`README.md`, `docs/`, `docs/LAUNCH/`) | PASS | 0 matches for `production-grade`, `blazing`, `battle-tested`; `exactly-once` appears only in "not guaranteed / do not claim" disclaimers (`README.md:43`, `docs/LAUNCH/x-thread.md:20`, `docs/LAUNCH/linkedin-post.md:14`, `docs/LAUNCH/claims.md:10`, `docs/PROJECT_SPEC.md:11`, `docs/MILESTONE_5.md:138`). Benchmark metrics in `docs/LAUNCH/` use `{{PLACEHOLDER}}` tokens; remaining numbers are protocol/config constants (`Postgres 16`, `Redis 7`, `202`, `2 KB`, `169.254.169.254`, `5`, `404`, `OpenAPI 3.1`, `60s`, `30%`, `0 lost`, `75s`). |
+| 3 | Spot-check 10 claims from `docs/LAUNCH/claims.md` | PASS | 10/10 true (verified against `backend/tests/events.rs:438,1059`, `backend/tests/milestone2.rs:200,715,1231`, `backend/tests/milestone3.rs:205,786,1578,1861`, `backend/tests/milestone4.rs:172,1750`, `backend/src/config.rs:16`, `backend/src/services/endpoints.rs:258`). |
+| 4 | Follow ONLY `README.md` from fresh clone | PASS | `docker compose --profile app up -d --build --wait`, `/healthz` (`200`, `{"status":"ok","redis":"up","version":"0.1.0"}`), `admin create-tenant --name demo`, `:3000/` (`200`), and `:3000/v1/me` (`200`) succeeded with zero friction. |
+| 5 | Markdown link checker | PASS | Custom Python link checker (`os.walk` + regex on all `.md` files): 63 relative markdown links checked, 0 broken (note: `file:///home/dutta/hookrelay/...` IDE links in `docs/progress/*.md` excluded as local-only URIs). |
+| 6 | `scripts/demo_seed.sh` on fresh stack | PASS (with documented env vars) | With default Compose settings, `demo_seed.sh` failed (`Delivery ... did not reach state 'dead' (last: 'retrying')`). With its header-documented env vars (`RETRY_SCHEDULE_SECS=1,1,1 CB_FAILURE_THRESHOLD=9 CB_OPEN_SECS=120 WORKER_POLL_MS=200`), `demo_seed.sh` exited 0 (`DEMO SEED COMPLETE`: 4 endpoints, succeeded, retried->succeeded, dead, `circuit=open`). |
+| 7 | `git branch -a`, `git tag`, and Anti-Skills SHA in `docs/progress/*.md` | PASS | `git branch -a` shows only `main`; `git tag` shows only pre-existing `m2-complete`, `m3-complete`, `m4-complete` (no agent-created release tags); `agy0.md`, `agy1.md`, `agy2.md` all record `518d844842614ce6f033bceb02f78e29712a9b41`. |
+
+### Failures and Risks
+- `scripts/demo_seed.sh` requires its header-documented env overrides (`RETRY_SCHEDULE_SECS=1,1,1 CB_FAILURE_THRESHOLD=9 CB_OPEN_SECS=120 WORKER_POLL_MS=200`) on `docker compose up` and will fail on default Compose settings.
+- `circuit_breaker_transitions_holds_deliveries_probes_and_resets` (`backend/tests/milestone3.rs:1568`) showed a 1/6 timing flake (`Elapsed(())`) during Phase 1.
+
+### Manual Checks for the Human
+1. Replace `{{INGEST_THROUGHPUT}}`, `{{INGEST_P99_MS}}`, `{{E2E_THROUGHPUT}}`, and `{{CHAOS_ELAPSED_S}}` in `docs/LAUNCH/` from `docs/BENCHMARKS.md` before posting.
+2. Visually inspect the rendered Console UI (`http://localhost:3000`) and Grafana dashboard (`http://localhost:3001`) in a browser.
+3. Perform human-only release actions (tagging/GitHub Release/publishing) when ready.
+
+**Verdict:** `READY FOR HUMAN RELEASE STEPS`
