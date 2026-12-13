@@ -90,3 +90,17 @@
 3. Perform human-only release actions (tagging/GitHub Release/publishing) when ready.
 
 **Verdict:** `READY FOR HUMAN RELEASE STEPS`
+
+
+---
+
+## Task Z5: Phase 2 Release Verification (Fresh `origin/main` @ `6762382`)
+
+- **Anti-Skills path:** `/tmp/Anti-Skills` (outside repo)
+- **Anti-Skills commit SHA:** `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used:** `verification-before-completion`, `code-review-checklist`, `api-security-best-practices`
+- **Backend 10x Gate:** 10/10 consecutive runs passed (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: 100/100 each run; `circuit_breaker_transitions_holds_deliveries_probes_and_resets` passed all 10).
+- **Tools & Frontend Gates:** `tools/receiver` (10/10), `tools/bench` (5/5), `frontend` (`npm ci`, `lint`, `typecheck`, `vitest run` 16 files / 61 tests, `build`) all passed.
+- **Live C/D/E/F/G/H/I:** All passed (`401` parity + `WWW-Authenticate`, `409 last_key`, `RUST_LOG=debug` 0 secret leaks, 8/8 cross-tenant `404` both directions + SSE + idempotency + bulk replay isolation, `RATE_LIMIT_PER_SEC=5` `429` + Redis fail-open + `/metrics` 0 UUIDs/forbidden labels, OpenAPI + `/docs/`, SSRF 10/10 + `SSRF_ALLOW_HOSTS` + standalone rebinding test, `docker-compose.demo.yml` + `demo_seed.sh` `DEMO SEED COMPLETE` + default `demo_seed.sh` fail-fast exit 1 + `smoke_m4.sh` `SMOKE M4 PASS`, `tools/bench` chaos zero-lost `20/20` `PASS`).
+
+**Verdict:** `M4 VERIFIED`
