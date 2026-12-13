@@ -704,3 +704,16 @@
   - Banned-phrase grep (`production-grade|blazing|battle-tested|exactly-once`) -> 0 matches for banned superlatives; `exactly-once` appears only to state HookRelay does not guarantee it.
   - Relative markdown link check via Python (`54` links across `9` files) -> `broken=0`.
 - **Next task**: Wait for `"demo_seed.sh pushed"` to capture Step 4 screenshots into `docs/images/`.
+
+### Task FL-1 (Part 4): Playwright Screenshots & README Gallery
+- **Status**: Completed
+- **Skills used**: `playwright-skill`, `verification-before-completion`
+- **Dependencies added**: `playwright` (`^1.52.0`) in [tools/screenshots/package.json](file:///home/dutta/hookrelay/tools/screenshots/package.json) for headless Chromium UI screenshot capture against `demo_seed.sh` data.
+- **Summary**:
+  - Ran `RETRY_SCHEDULE_SECS=1,1,1 CB_FAILURE_THRESHOLD=9 CB_OPEN_SECS=120 WORKER_POLL_MS=200 docker compose --profile app up -d --wait` and `./scripts/demo_seed.sh` (`demo` tenant, `ep_orders`, `ep_fulfillment` retried->succeeded, `ep_legacy` dead, `ep_analytics` circuit=open).
+  - Created [tools/screenshots/capture.mjs](file:///home/dutta/hookrelay/tools/screenshots/capture.mjs) and captured all 8 required UI screenshots into `docs/images/` (`01-login.png` through `08-api-keys.png`).
+  - Added a **Screenshots** table in [README.md](file:///home/dutta/hookrelay/README.md) referencing the 8 verified PNGs.
+- **Verification**:
+  - `node tools/screenshots/capture.mjs` -> exited `0`, captured 8 PNGs in `docs/images/`.
+  - `README.md` relative link + image check (`20` links) -> `broken=0`.
+- **Next task**: Task FL-1 complete.

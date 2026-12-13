@@ -14,6 +14,19 @@ HookRelay is a self-hosted webhook delivery gateway and observability console bu
 - **Live Demo Script (M4)**: [docs/DEMO_M4.md](docs/DEMO_M4.md)
 - **Security & Changelog**: [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
+## Screenshots
+
+| View | Preview |
+| --- | --- |
+| **Tenant API Key Login** | ![Login](docs/images/01-login.png) |
+| **Registered Endpoints** | ![Endpoints](docs/images/02-endpoints.png) |
+| **Dead Letters & Replay** | ![Dead letter](docs/images/03-dead-letter.png) |
+| **Attempt Timeline Waterfall** | ![Attempt timeline](docs/images/04-attempt-timeline.png) |
+| **Open Circuit Breaker** | ![Open circuit](docs/images/05-open-circuit.png) |
+| **SSRF Attack Lab** | ![Attack lab](docs/images/06-attack-lab.png) |
+| **Verify Playground** | ![Verify playground](docs/images/07-verify-playground.png) |
+| **Tenant API Keys** | ![API keys](docs/images/08-api-keys.png) |
+
 ## Five Promises
 
 1. **No silent loss** — Events and fan-out delivery rows are committed in a single PostgreSQL transaction before `POST /v1/events` returns `202 Accepted`. Every delivery settles in a visible terminal state (`succeeded`, `dead`, or `blocked`) with full attempt history and one-click/bulk dead-letter replay.
