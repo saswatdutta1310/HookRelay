@@ -1,6 +1,6 @@
 # AGY-1 Progress Log (Backend & Infrastructure)
 
-- Anti-Skills path: `/home/dutta/agent-skills/Anti-Skills`
+- Anti-Skills path: `<local-path>/agent-skills/Anti-Skills`
 - Anti-Skills commit SHA: `518d844842614ce6f033bceb02f78e29712a9b41`
 
 ## RUN NOTES (How to start everything)
@@ -240,7 +240,7 @@
 
 ## Milestone 2 Alignment & Skills Check (AGY-1)
 
-- **Anti-Skills path**: `/home/dutta/agent-skills/Anti-Skills`
+- **Anti-Skills path**: `<local-path>/agent-skills/Anti-Skills`
 - **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
 - **Git state observed**:
   - `git fetch origin --tags` -> `origin/main` is at `9dfceb1`; local `main` is at `df30d7d` (`second milestone`, which already committed the M2 changes across the repo).
@@ -516,7 +516,7 @@
 ## Milestone 3 Kickoff / Pre-E1 Check (AGY-1)
 
 - **Git status**: Pulled `origin/main` (`Already up to date.`; local `HEAD` is `d36367a04d076774caa0d7ab7f227973d5ff9cab`, 1 commit ahead of `origin/main` `530b6d8`).
-- **Anti-Skills re-check** (`/home/dutta/agent-skills/Anti-Skills`, SHA `518d844842614ce6f033bceb02f78e29712a9b41`):
+- **Anti-Skills re-check** (`<local-path>/agent-skills/Anti-Skills`, SHA `518d844842614ce6f033bceb02f78e29712a9b41`):
   - **Security**: `essentials/api-security-best-practices`, `security-pentest/hunt-ssrf`, `security-pentest/threat-modeling-expert`, `security-pentest/api-security`, `databases-data/database-security`
   - **Networking & Async/DB**: `backend-apis/rust-async-patterns`, `security-pentest/hunt-tls-network`, `databases-data/postgres-best-practices`
   - **Testing & Verification**: `testing-qa/rust-testing`, `essentials/test-driven-development`, `essentials/systematic-debugging`, `essentials/verification-before-completion`
@@ -883,7 +883,7 @@
   - Expanded [scripts/smoke_m4.sh](<local-path>) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
   - Updated [scripts/smoke.sh](<local-path>), [scripts/smoke_m2.sh](<local-path>), and [scripts/smoke_m3.sh](<local-path>) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
 - **Verification**:
-  - `docker build -t hookrelay-backend:test /home/dutta/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
+  - `docker build -t hookrelay-backend:test <local-path>/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
   - `docker compose --profile app up -d --build --wait && docker compose exec -T backend id && ./scripts/smoke_m4.sh` -> `uid=10001(hookrelay)`, `SMOKE M4 PASS`.
   - `docker compose --profile app --profile observability config -q` -> exit 0.
   - `./scripts/smoke_m2.sh --spawn-backend && ./scripts/smoke_m3.sh --spawn-backend` -> both passed.
@@ -935,7 +935,7 @@
   - Expanded [scripts/smoke_m4.sh](<local-path>) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
   - Updated [scripts/smoke.sh](<local-path>), [scripts/smoke_m2.sh](<local-path>), and [scripts/smoke_m3.sh](<local-path>) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
 - **Verification**:
-  - `docker build -t hookrelay-backend:test /home/dutta/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
+  - `docker build -t hookrelay-backend:test <local-path>/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
   - `docker compose --profile app up -d --build --wait && docker compose exec -T backend id && ./scripts/smoke_m4.sh` -> `uid=10001(hookrelay)`, `SMOKE M4 PASS`.
   - `docker compose --profile app --profile observability config -q` -> exit 0.
   - `./scripts/smoke_m2.sh --spawn-backend && ./scripts/smoke_m3.sh --spawn-backend` -> both passed.
@@ -990,9 +990,9 @@
   - `docker-compose` — added `docker-compose.demo.yml` override with fast demo retry/circuit settings.
   - `verification-before-completion` — ran 10 consecutive backend gate runs (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`) and tested `docker-compose.demo.yml` + `scripts/demo_seed.sh` on a fresh stack.
 - **Changes**:
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs): replaced the fixed `sleep(200ms)` + unpolled endpoint fetch in `circuit_breaker_transitions_holds_deliveries_probes_and_resets` with a deadline poll waiting for `circuit.state == "open"` and `consecutive_failures == 4`, and gave the natural recovery poll a 10s deadline.
-  - [docker-compose.demo.yml](file:///home/dutta/hookrelay/docker-compose.demo.yml): added Compose override setting `RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, and `WORKER_POLL_MS=200` on `backend`.
-  - [scripts/demo_seed.sh](file:///home/dutta/hookrelay/scripts/demo_seed.sh): updated header example to use `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait`, and added fail-fast checks (`fail_fast_demo_env`, `check_retry_delay_fast`, and `demo-legacy` circuit-open detection) so the script aborts immediately with an actionable message if the backend is not running with demo-compatible settings.
+  - [backend/tests/milestone3.rs](<local-path>/hookrelay/backend/tests/milestone3.rs): replaced the fixed `sleep(200ms)` + unpolled endpoint fetch in `circuit_breaker_transitions_holds_deliveries_probes_and_resets` with a deadline poll waiting for `circuit.state == "open"` and `consecutive_failures == 4`, and gave the natural recovery poll a 10s deadline.
+  - [docker-compose.demo.yml](<local-path>/hookrelay/docker-compose.demo.yml): added Compose override setting `RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, and `WORKER_POLL_MS=200` on `backend`.
+  - [scripts/demo_seed.sh](<local-path>/hookrelay/scripts/demo_seed.sh): updated header example to use `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait`, and added fail-fast checks (`fail_fast_demo_env`, `check_retry_delay_fast`, and `demo-legacy` circuit-open detection) so the script aborts immediately with an actionable message if the backend is not running with demo-compatible settings.
 - **Verification**:
   - `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app down -v && docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait && ./scripts/demo_seed.sh` -> `DEMO SEED COMPLETE` (healthy, retried `attempts=2`, `dead`, and `circuit=open`).
   - 10 consecutive backend gate runs (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q`) -> `ALL 10 GATE RUNS PASSED` (106 tests passed, 0 failed in each of runs 1/10..10/10).

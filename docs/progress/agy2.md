@@ -2,13 +2,13 @@
 
 ## Anti-Skills Reference
 - Repo: `https://github.com/saswatdutta1310/Anti-Skills.git`
-- Local Clone (outside project): `/home/dutta/agent-skills/Anti-Skills`
+- Local Clone (outside project): `<local-path>/agent-skills/Anti-Skills`
 - Commit SHA: `518d844842614ce6f033bceb02f78e29712a9b41`
 
 ## Step 1 & Step 2: Bootstrap, Skills Alignment, and M1 Scope
 - **Status**: Completed
 - **Skills used**: `concise-planning`, `verification-before-completion`
-- **Summary**: Read `AGENTS.md`, `docs/PROJECT_SPEC.md`, `/home/dutta/agent-skills/Anti-Skills/README.md`, and `/home/dutta/agent-skills/Anti-Skills/data/skills_index.json`. Recorded Anti-Skills SHA and identified applicable frontend and tooling skills (`frontend-design`, `react-best-practices`, `react-ui-patterns`, `tailwind-patterns`, `tailwind-design-system`, `typescript-expert`, `github-actions`, `concise-planning`, `lint-and-validate`, `systematic-debugging`, `verification-before-completion`). Waiting for Task B1.
+- **Summary**: Read `AGENTS.md`, `docs/PROJECT_SPEC.md`, `<local-path>/agent-skills/Anti-Skills/README.md`, and `<local-path>/agent-skills/Anti-Skills/data/skills_index.json`. Recorded Anti-Skills SHA and identified applicable frontend and tooling skills (`frontend-design`, `react-best-practices`, `react-ui-patterns`, `tailwind-patterns`, `tailwind-design-system`, `typescript-expert`, `github-actions`, `concise-planning`, `lint-and-validate`, `systematic-debugging`, `verification-before-completion`). Waiting for Task B1.
 
 ## Task B1: Frontend Scaffold, API Contract + Zod Validation, In-Memory Mock, and Three-Panel App Shell
 - **Status**: Completed
@@ -127,7 +127,7 @@
 
 ## Milestone 2 Alignment & Skills Check (AGY-2)
 
-- **Anti-Skills path**: `/home/dutta/agent-skills/Anti-Skills`
+- **Anti-Skills path**: `<local-path>/agent-skills/Anti-Skills`
 - **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
 - **Git state observed**: `origin/main` is at `9dfceb1`; local `main` is ahead at `df30d7d` (`second milestone`). `m1-complete` tag, updated `AGENTS.md`, and `docs/MILESTONE_2.md` were not present on disk, so M2 API contract details were cross-checked directly against `backend/src/models.rs`, `backend/src/routes.rs`, `backend/src/error.rs`, and `backend/src/services/events.rs`.
 - **Applicable Anti-Skills for M2 (data-heavy UI, timelines, accessibility, tooling)**:
@@ -292,7 +292,7 @@
 
 ### M3 Anti-Skills Re-Check & Scope Alignment (AGY-2)
 - **Git state observed**: `git pull --rebase origin main` succeeded (`Current branch main is up to date`). Local `main` (`d36367a`) is ahead of `origin/main` (`530b6d8`) by 1 commit (`changes  for milestone 3`), which already contains an initial M3 implementation across backend, receiver, and frontend.
-- **Anti-Skills path check**: `/home/dutta/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills are installed under `/home/dutta/.gemini/config/plugins/skills-*/` (referenced against previously logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`) and `/home/dutta/.gemini/config/skills/kinetic-editorial-frontend/`.
+- **Anti-Skills path check**: `<local-path>/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills are installed under `<local-path>/.gemini/config/plugins/skills-*/` (referenced against previously logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`) and `<local-path>/.gemini/config/skills/kinetic-editorial-frontend/`.
 - **Applicable Anti-Skills for M3**:
   - **UI**: `kinetic-editorial-frontend` (Mode 2: Product/App/Dashboard UI — `oklch` base + 1 accent, hairlines, `dvh`/`svh`, `tabular-nums`, `<= 300ms` feedback), `baseline-ui` (tailwind defaults, `AlertDialog` for destructive/reset actions, skeletons, `<= 200ms` interaction feedback, empty state next actions), `uxui-principles` & `design-ux` (clear state hierarchy and recovery flows), `react-patterns`, `vitest-skill`.
   - **Security UX**: `api-security-best-practices` (safe secret/error handling), `frontend-mobile-security-xss-scan` (safe rendering of untrusted headers/bodies/SSRF URLs without XSS), `production-audit` (webhook signing & secret hygiene — one-time secret reveal, client-side Web Crypto verification).
@@ -530,7 +530,7 @@
 
 ### M4 Anti-Skills Re-Check & Scope Alignment (AGY-2)
 - **Git state observed**: `git pull --rebase origin main` succeeded (`Already up to date` at `0ad98da`). `docs/MILESTONE_4.md` is not present on disk; `origin/main` already contains initial M4 commits (`7b50f39` backend/infra, `0ad98da` frontend/tooling).
-- **Anti-Skills path check**: `/home/dutta/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills packs are installed under `/home/dutta/.gemini/config/plugins/skills-*/` and `/home/dutta/.gemini/config/skills/` (referenced against logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`).
+- **Anti-Skills path check**: `<local-path>/agent-skills/Anti-Skills` is not present on disk in this workspace; global Anti-Skills packs are installed under `<local-path>/.gemini/config/plugins/skills-*/` and `<local-path>/.gemini/config/skills/` (referenced against logged SHA `518d844842614ce6f033bceb02f78e29712a9b41`).
 - **Applicable Anti-Skills for M4**:
   - **Frontend Auth UX & Security**: `kinetic-editorial-frontend` (Mode 2 dashboard craft), `design-ux` (heuristics & error recovery), `api-security-best-practices` (`sessionStorage` token hygiene, `Authorization: Bearer` headers, `401`/`409`/`429` handling, strict CSP), `react-patterns`, `vitest-skill`.
   - **Docker & Containers**: `docker-expert`, `container-security-hardening` (multi-stage builds, non-root `nginx` user, healthchecks, `.dockerignore`, reverse proxy SSE flush + CSP headers).
@@ -688,7 +688,7 @@
 ## Task FL-1 (Parts 1–3, 5–6): Architecture, Design Decisions, README, Security, Changelog, and Launch Kit
 - **Status**: Completed (awaiting `demo_seed.sh pushed` for Step 4 screenshots)
 - **Skills used**: `documentation`, `architecture-decision-records`, `linkedin-post-writer`, `verification-before-completion`
-- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41` (`/home/dutta/agent-skills/Anti-Skills`)
+- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41` (`<local-path>/agent-skills/Anti-Skills`)
 - **Dependencies added**: None
 - **Summary**:
   - Created [docs/ARCHITECTURE.md](<local-path>) with Mermaid diagrams for system overview, event ingest, delivery state machine, claim & lease, circuit breaker, and SSE (`SseHub` limits & nginx proxy settings), grounded in `backend/src/` and `frontend/nginx.conf`.

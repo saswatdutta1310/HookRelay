@@ -1,6 +1,6 @@
 # AGY-0 Progress Log (Coordinator: Specs, Rules & Verification)
 
-- Anti-Skills path: `/home/dutta/agent-skills/Anti-Skills`
+- Anti-Skills path: `<local-path>/agent-skills/Anti-Skills`
 - Anti-Skills commit SHA: `518d844842614ce6f033bceb02f78e29712a9b41`
 
 ---
