@@ -85,6 +85,7 @@ async fn healthz_and_migrations_work() {
 
     let body: serde_json::Value = resp.json().await.expect("parse json");
     assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert!(
         matches!(body["redis"].as_str(), Some("up" | "down")),
         "unexpected redis field: {body}"
@@ -114,7 +115,11 @@ async fn healthz_and_migrations_work() {
     let down_body: serde_json::Value = down_resp.json().await.unwrap();
     assert_eq!(
         down_body,
-        serde_json::json!({ "status": "ok", "redis": "down" })
+        serde_json::json!({
+            "status": "ok",
+            "redis": "down",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
     );
     down_server.abort();
 }

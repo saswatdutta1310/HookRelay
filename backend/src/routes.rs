@@ -168,6 +168,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         redis: if redis_up { "up" } else { "down" },
+        version: env!("CARGO_PKG_VERSION"),
     })
 }
 

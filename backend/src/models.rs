@@ -17,6 +17,7 @@ pub const MAX_PAGE_LIMIT: i64 = 200;
 pub struct HealthResponse {
     pub status: &'static str,
     pub redis: &'static str,
+    pub version: &'static str,
 }
 
 /// Tenant summary embedded in `GET /v1/me`.

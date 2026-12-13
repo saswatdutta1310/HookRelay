@@ -1823,6 +1823,13 @@ async fn openapi_covers_all_routes_and_metrics_enforce_labels_and_optional_token
         spec["components"]["securitySchemes"]["bearer_auth"]["scheme"],
         "bearer"
     );
+    let health_props = spec["components"]["schemas"]["HealthResponse"]["properties"]
+        .as_object()
+        .expect("HealthResponse properties");
+    assert!(
+        health_props.contains_key("version"),
+        "expected version property on HealthResponse schema: {health_props:?}"
+    );
 
     let paths = spec["paths"].as_object().expect("paths object");
     let expected_routes: BTreeSet<(String, String)> = DOCUMENTED_API_ROUTES

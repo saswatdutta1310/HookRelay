@@ -753,7 +753,14 @@ async fn redis_down_and_flushed_loses_nothing() {
         .json()
         .await
         .unwrap();
-    assert_eq!(hz, json!({ "status": "ok", "redis": "down" }));
+    assert_eq!(
+        hz,
+        json!({
+            "status": "ok",
+            "redis": "down",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    );
 
     register_endpoint(&client, &base, &format!("http://{mock_addr}/ok")).await;
     let ev: Value = client
@@ -968,7 +975,14 @@ async fn redis_down_and_flushed_loses_nothing() {
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(hz_up, json!({ "status": "ok", "redis": "up" }));
+            assert_eq!(
+                hz_up,
+                json!({
+                    "status": "ok",
+                    "redis": "up",
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+            );
 
             // Deliver first event while Redis is healthy.
             let ev4a: Value = client
@@ -1005,7 +1019,14 @@ async fn redis_down_and_flushed_loses_nothing() {
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(hz_down, json!({ "status": "ok", "redis": "down" }));
+            assert_eq!(
+                hz_down,
+                json!({
+                    "status": "ok",
+                    "redis": "down",
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+            );
 
             let deadline4 = tokio::time::Instant::now() + Duration::from_secs(5);
             for did in [del4a, del4b] {

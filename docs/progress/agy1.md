@@ -953,3 +953,27 @@
   - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
 - **Verification**:
   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (62 unit + 44 integration = 106 passed), `./scripts/smoke.sh --spawn-backend`, and `docker compose --profile app` + `./scripts/smoke_m4.sh` -> all passed.
+
+
+---
+
+## Task FL-2: Demo Seed, Security Pass, and `/healthz` Version
+
+- **Status**: Complete
+- **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used**:
+  - `concise-planning` — sequenced `scripts/demo_seed.sh` first, followed by security pass, `/healthz` version addition, and 5x gate verification.
+  - `api-security-best-practices` — ran `cargo audit`, audited all non-test `unwrap()`/`expect()` calls, and re-verified zero secret leakage at `RUST_LOG=debug`.
+  - `lint-and-validate` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+  - `verification-before-completion` — tested `scripts/demo_seed.sh` on a fresh Docker Compose stack and ran full backend gates 5 times in a row.
+- **Changes**:
+  - [scripts/demo_seed.sh](file:///home/dutta/hookrelay/scripts/demo_seed.sh): added deterministic demo seed script (pushed first at `58551c2`) creating tenant `demo` (prints API key once), 4 endpoints (`demo-orders`, `demo-fulfillment`, `demo-legacy`, `demo-analytics`), succeeded events, one retried->succeeded delivery, one `dead` delivery, and one `open` circuit using `tools/receiver`. Documents required backend env vars (`RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, `WORKER_POLL_MS=200`, `SSRF_ALLOW_HOSTS=receiver`).
+  - [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock): updated `serde_json` (`1.0.154 -> 1.0.157`), `serde`/`serde_core`/`serde_derive` (`1.0.229 -> 1.0.230`), and `pin-project-lite` (`0.2.18 -> 0.2.19`) to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` plus yanked crate warnings.
+  - [backend/src/models.rs](file:///home/dutta/hookrelay/backend/src/models.rs), [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs), [backend/tests/healthz.rs](file:///home/dutta/hookrelay/backend/tests/healthz.rs), [backend/tests/milestone2.rs](file:///home/dutta/hookrelay/backend/tests/milestone2.rs), [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs): added `"version"` (`env!("CARGO_PKG_VERSION")`) to `HealthResponse` / `GET /healthz` and OpenAPI schema, and updated tests.
+- **Security Pass**:
+  - `cargo audit`: 0 vulnerabilities after lockfile update; 1 allowed warning (`chrono 0.4.45` `RUSTSEC-2026-0543` unmaintained, no fixed upgrade available).
+  - Non-test `unwrap()`/`expect()` inventory (0 reachable from external input):
+    1. `backend/src/services/metrics.rs:37` (`.expect("valid Prometheus histogram buckets")`) — static constant `DELIVERY_DURATION_BUCKETS` evaluated once at startup inside `OnceLock`.
+    2. `backend/src/services/metrics.rs:39` (`.expect("install Prometheus recorder")`) — process-wide `PrometheusBuilder::new().install_recorder()` initialized once inside `OnceLock`.
+    3. `backend/src/services/signing.rs:188` (`HmacSha256::new_from_slice(key).expect("HMAC accepts any key length")`) — HMAC-SHA256 accepts keys of arbitrary length; `new_from_slice` is infallible.
+  - `RUST_LOG=debug` secret redaction check: `docker compose logs backend | grep -E "hrk_|whsec_|key_hash"` returned 0 matches (`NO_SECRETS_IN_LOGS`), and `cargo test --test secret_redaction` passed at `RUST_LOG=debug`.
