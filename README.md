@@ -1,10 +1,18 @@
 # HookRelay
 
-HookRelay is a self-hosted webhook delivery gateway and observability console built in Rust, PostgreSQL 16, Redis 7, and React/TypeScript. Producers `POST` JSON events to HookRelay; the gateway persists events and fan-out deliveries atomically, dispatches signed webhook attempts asynchronously with retries, circuit breakers, and SSRF protection, and streams live status updates to a multi-tenant console.
+[![CI](https://github.com/saswatdutta1310/HookRelay/actions/workflows/ci.yml/badge.svg)](https://github.com/saswatdutta1310/HookRelay/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+HookRelay is a self-hosted webhook delivery gateway and observability console built in Rust, PostgreSQL 16, Redis 7, and React/TypeScript.
+
+> **Note:** HookRelay is an independent open-source project; unrelated projects and services use a similar name.
+
+- **Architecture & Diagrams**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Design Decisions**: [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md)
 - **Interactive API Docs**: `http://localhost:8080/docs/` (or `http://localhost:3000/docs/` via nginx) · OpenAPI 3.1 JSON: `/openapi.json`
 - **Benchmarks**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · Runner docs: [tools/bench/README.md](tools/bench/README.md)
 - **Live Demo Script (M4)**: [docs/DEMO_M4.md](docs/DEMO_M4.md)
+- **Security & Changelog**: [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## Five Promises
 
@@ -21,6 +29,9 @@ HookRelay is a self-hosted webhook delivery gateway and observability console bu
 | **Delivery semantics** | **At-least-once** | Every accepted delivery for an active/degraded/paused endpoint is persisted in Postgres and retried with exponential backoff + full jitter until `2xx`, exhaustion (`dead`), or SSRF rejection (`blocked`). |
 | **Exactly-once delivery** | **Not guaranteed** | Network timeouts or worker lease expirations after a receiver commits can cause duplicate webhook deliveries. **Receivers must be idempotent** using the stable `webhook-id` (`evt_<uuid>`) header. |
 | **FIFO ordering** | **Not guaranteed** | Deliveries are claimed concurrently across worker tasks (`WORKER_CONCURRENCY`) and retried independently. Events for the same endpoint can arrive out of order. |
+| **Secrets at rest** | **Plaintext signing secrets in Postgres** | `endpoint_secrets.secret` (`whsec_...`) is stored in plaintext in PostgreSQL so workers can compute HMAC-SHA256 signatures; encrypt database storage/backups at rest. Tenant API keys (`api_keys.key_hash`) are SHA-256 hashed and never stored in plaintext. |
+| **Region & topology** | **Single region** | Designed for a single-primary PostgreSQL deployment. Multi-region replication and multi-instance SSE fan-out via Redis pub/sub are not implemented. |
+| **SSE limits** | **In-process, bounded** | `GET /v1/stream` uses an in-process `tokio::sync::broadcast` channel (`256` events) capped at `SSE_MAX_CLIENTS` (`100` default; excess clients receive `503`). Lagging clients receive a `resync` event to refetch via REST; nginx sets `proxy_read_timeout 3600s` and `X-Accel-Buffering: no`. |
 | **Ingest deduplication** | **Best-effort via `Idempotency-Key`** | Sending the same `Idempotency-Key` with the identical payload within a tenant returns `200` with `Idempotent-Replayed: true`; reusing the key with a different payload returns `409 idempotency_conflict`. |
 | **Rate-limiter availability** | **Fail-open on Redis outage** | Per-key Redis rate limiting enforces `RATE_LIMIT_PER_SEC` when Redis is reachable and fails open with a warning log + `hookrelay_redis_errors_total` increment if Redis is down. |
 
@@ -41,7 +52,7 @@ flowchart LR
     Grafana["Grafana :3001\nHookRelay Operations"] -->|"PromQL"| Prom
 ```
 
-## Quickstart (Docker Compose)
+## 60-Second Quickstart (Docker Compose)
 
 ### Prerequisites
 
@@ -49,9 +60,11 @@ flowchart LR
 - `curl` and `python3` (for smoke scripts)
 - Optional for local development without containers: Rust stable toolchain (`cargo`, `rustfmt`, `clippy`) and Node.js 22+ (`npm`)
 
-### 1. Start the application stack (`--profile app`)
+### 1. Clone and start the application stack (`--profile app`)
 
 ```bash
+git clone https://github.com/saswatdutta1310/HookRelay.git
+cd HookRelay
 docker compose --profile app up -d --build --wait
 ```
 
