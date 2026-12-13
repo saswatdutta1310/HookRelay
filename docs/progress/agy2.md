@@ -682,3 +682,25 @@
   - `tools/receiver`: `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (`10/10`) -> passed
   - `tools/bench`: `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (`5/5`) -> passed
   - Live Compose `./scripts/smoke_m4.sh` & headless Chromium DoD walkthrough -> passed
+
+---
+
+## Task FL-1 (Parts 1–3, 5–6): Architecture, Design Decisions, README, Security, Changelog, and Launch Kit
+- **Status**: Completed (awaiting `demo_seed.sh pushed` for Step 4 screenshots)
+- **Skills used**: `documentation`, `architecture-decision-records`, `linkedin-post-writer`, `verification-before-completion`
+- **Anti-Skills SHA**: `518d844842614ce6f033bceb02f78e29712a9b41` (`/home/dutta/agent-skills/Anti-Skills`)
+- **Dependencies added**: None
+- **Summary**:
+  - Created [docs/ARCHITECTURE.md](file:///home/dutta/hookrelay/docs/ARCHITECTURE.md) with Mermaid diagrams for system overview, event ingest, delivery state machine, claim & lease, circuit breaker, and SSE (`SseHub` limits & nginx proxy settings), grounded in `backend/src/` and `frontend/nginx.conf`.
+  - Created [docs/DESIGN_DECISIONS.md](file:///home/dutta/hookrelay/docs/DESIGN_DECISIONS.md) covering PostgreSQL as scheduler, Redis as accelerator, full jitter, Standard Webhooks, and strict tenant scoping, each with alternatives considered and consequences.
+  - Updated [README.md](file:///home/dutta/hookrelay/README.md) with CI & MIT license badges, one-sentence pitch, similar-name note, honest "What Is and Is Not Guaranteed" rows (plaintext `endpoint_secrets` at rest, single region, SSE limits), links to docs, and a fresh-clone verified 60-second Docker Compose quickstart.
+  - Created [SECURITY.md](file:///home/dutta/hookrelay/SECURITY.md) (GitHub private advisory reporting, supported versions, scope, and explicit statement of no third-party security audit) and [CHANGELOG.md](file:///home/dutta/hookrelay/CHANGELOG.md) (Keep a Changelog `v0.1.0` summarizing M1–M4).
+  - Created [docs/LAUNCH/x-thread.md](file:///home/dutta/hookrelay/docs/LAUNCH/x-thread.md) (8 posts, 232–259 chars each), [docs/LAUNCH/linkedin-post.md](file:///home/dutta/hookrelay/docs/LAUNCH/linkedin-post.md), [docs/LAUNCH/video-script.md](file:///home/dutta/hookrelay/docs/LAUNCH/video-script.md) (75s shot list), and [docs/LAUNCH/claims.md](file:///home/dutta/hookrelay/docs/LAUNCH/claims.md) mapping every factual claim to repo tests/source/docs with `{{PLACEHOLDER}}` tokens for `BENCHMARKS.md` numbers.
+- **Assumptions**:
+  - `docs/MILESTONE_2.md` and `docs/MILESTONE_4.md` are absent from `docs/` (as noted in `docs/progress/agy0.md`); verified behaviors directly from `backend/src/`, `backend/migrations/`, `backend/tests/`, `frontend/nginx.conf`, and `docs/BENCHMARKS.md`.
+- **Verification**:
+  - Fresh-clone 60s quickstart in `/tmp/hookrelay-fresh-test` (`docker compose --profile app up -d --build --wait`, `curl -sf http://localhost:8080/healthz`, `admin create-tenant --name demo`, `down -v`) -> passed (`{"status":"ok","redis":"up"}`, `api_key=hrk_...`).
+  - X post character counts via Python `len()` -> all 8 posts `<= 259` chars (`<= 280`).
+  - Banned-phrase grep (`production-grade|blazing|battle-tested|exactly-once`) -> 0 matches for banned superlatives; `exactly-once` appears only to state HookRelay does not guarantee it.
+  - Relative markdown link check via Python (`54` links across `9` files) -> `broken=0`.
+- **Next task**: Wait for `"demo_seed.sh pushed"` to capture Step 4 screenshots into `docs/images/`.
