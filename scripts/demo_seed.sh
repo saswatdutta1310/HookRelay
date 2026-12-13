@@ -23,8 +23,7 @@ set -euo pipefail
 #   DEMO_TENANT_NAME              Tenant name to create (default: demo)
 #
 # Example on a fresh Docker Compose stack:
-#   RETRY_SCHEDULE_SECS=1,1,1 CB_FAILURE_THRESHOLD=9 CB_OPEN_SECS=120 WORKER_POLL_MS=200 \
-#     docker compose --profile app up -d
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait
 #   ./scripts/demo_seed.sh
 
 BASE_URL="${HOOKRELAY_URL:-http://localhost:8080}"
@@ -147,10 +146,38 @@ echo "==> Sending retried event (fulfillment.shipped: fails 503 once, then recov
 ev3_json="$(send_event "fulfillment.shipped" '{"order_id":"ord_1001","carrier":"ups","tracking":"1Z999AA10123456784"}')"
 del3_id="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["deliveries"][0]["id"])' <<<"${ev3_json}")"
 
+fail_fast_demo_env() {
+  local reason="$1"
+  echo "ERROR: ${reason}" >&2
+  echo "Start the stack with docker-compose.demo.yml (RETRY_SCHEDULE_SECS=1,1,1 CB_FAILURE_THRESHOLD=9 CB_OPEN_SECS=120 WORKER_POLL_MS=200):" >&2
+  echo "  docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait" >&2
+  exit 1
+}
+
+check_retry_delay_fast() {
+  local del_json="$1"
+  local too_long
+  too_long="$(python3 - "${del_json}" <<'PY'
+import datetime, json, sys
+d = json.loads(sys.argv[1])
+nra = d.get("next_retry_at")
+if d.get("state") == "retrying" and nra:
+    dt = datetime.datetime.fromisoformat(nra.replace("Z", "+00:00"))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if (dt - now).total_seconds() > 4.0:
+        print("1")
+PY
+)"
+  if [[ "${too_long}" == "1" ]]; then
+    fail_fast_demo_env "Backend retry delay exceeds 4s (RETRY_SCHEDULE_SECS is not set to 1,1,1)."
+  fi
+}
+
 for _ in $(seq 1 40); do
   del3_info="$(curl -sf -H "Authorization: Bearer ${demo_api_key}" "${BASE_URL}/v1/deliveries/${del3_id}")"
   del3_attempts="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["attempt_count"])' <<<"${del3_info}")"
   if [[ "${del3_attempts}" -ge 1 ]]; then
+    check_retry_delay_fast "${del3_info}"
     break
   fi
   sleep 0.2
@@ -172,12 +199,25 @@ done
 wait_delivery_state() {
   local del_id="$1"
   local target_state="$2"
+  local ep_id="${3:-}"
   local state=""
+  local del_json=""
   for _ in $(seq 1 120); do
-    state="$(curl -sf -H "Authorization: Bearer ${demo_api_key}" "${BASE_URL}/v1/deliveries/${del_id}" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
+    del_json="$(curl -sf -H "Authorization: Bearer ${demo_api_key}" "${BASE_URL}/v1/deliveries/${del_id}")"
+    state="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])' <<<"${del_json}")"
     if [[ "${state}" == "${target_state}" ]]; then
       return 0
+    fi
+    if [[ "${target_state}" == "dead" ]]; then
+      check_retry_delay_fast "${del_json}"
+      if [[ -n "${ep_id}" ]]; then
+        local ep_cb
+        ep_cb="$(curl -sf -H "Authorization: Bearer ${demo_api_key}" "${BASE_URL}/v1/endpoints/${ep_id}" \
+          | python3 -c 'import json,sys; print(json.load(sys.stdin)["circuit"]["state"])')"
+        if [[ "${ep_cb}" != "closed" ]]; then
+          fail_fast_demo_env "Endpoint ${ep_id} circuit opened (${ep_cb}) before delivery ${del_id} could reach 'dead' (CB_FAILURE_THRESHOLD is too low)."
+        fi
+      fi
     fi
     sleep 0.25
   done
@@ -189,7 +229,7 @@ echo "==> Waiting for seeded deliveries and circuit breaker to settle"
 wait_delivery_state "${del1_id}" "succeeded"
 wait_delivery_state "${del2_id}" "succeeded"
 wait_delivery_state "${del3_id}" "succeeded"
-wait_delivery_state "${del4_id}" "dead"
+wait_delivery_state "${del4_id}" "dead" "${ep_legacy_id}"
 
 del3_attempts_final="$(curl -sf -H "Authorization: Bearer ${demo_api_key}" "${BASE_URL}/v1/deliveries/${del3_id}" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["attempt_count"])')"

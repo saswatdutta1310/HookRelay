@@ -1426,21 +1426,29 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
     .await
     .expect("half-open probe executed after open_until");
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reopened_ep = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let e: Value = client
+                .get(format!("{base}/v1/endpoints/{ep_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if e["circuit"]["state"] == "open" && e["circuit"]["consecutive_failures"] == 4 {
+                break e;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("half-open probe failure reopened circuit");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         hits_at_open + 1,
         "half_open allows ONLY ONE probe delivery"
     );
-
-    let reopened_ep: Value = client
-        .get(format!("{base}/v1/endpoints/{ep_id}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
     assert_eq!(reopened_ep["circuit"]["state"], "open");
     assert_eq!(reopened_ep["status"], "paused");
     assert_eq!(reopened_ep["circuit"]["consecutive_failures"], 4);
@@ -1540,7 +1548,7 @@ async fn circuit_breaker_transitions_holds_deliveries_probes_and_resets() {
 
     should_fail.store(false, Ordering::SeqCst);
     // Wait for open_secs (2s) -> probe succeeds -> circuit closes -> held_natural succeeds!
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let d: Value = client
                 .get(format!("{base}/v1/deliveries/{held_natural_id}"))

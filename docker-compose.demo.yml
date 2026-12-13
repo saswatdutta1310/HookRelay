@@ -1,0 +1,7 @@
+services:
+  backend:
+    environment:
+      RETRY_SCHEDULE_SECS: "1,1,1"
+      CB_FAILURE_THRESHOLD: "9"
+      CB_OPEN_SECS: "120"
+      WORKER_POLL_MS: "200"

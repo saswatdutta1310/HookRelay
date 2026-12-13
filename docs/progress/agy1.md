@@ -537,7 +537,7 @@
   - **Key size & rotation**: Symmetric secrets must be 24–64 random bytes base64-encoded with `whsec_` prefix (HookRelay generates 32 bytes). Zero-downtime rotation emits space-delimited `v1,<sig>` tokens in `webhook-signature`; receivers verify all non-v2a/v1 tokens using constant-time comparison and check timestamp tolerance (300s) before treating `webhook-id` as idempotency key.
   - **HTTP etiquette**: Redirects (`3xx`) are treated as failures (`Policy::none()`). `410 Gone` endpoint disabling is explicitly deferred to M4 per `docs/MILESTONE_3.md`.
 - **Files verified / updated**:
-  - Verified [backend/migrations/0006_milestone_3.sql](file:///home/dutta/hookrelay/backend/migrations/0006_milestone_3.sql), [backend/src/config.rs](file:///home/dutta/hookrelay/backend/src/config.rs), [backend/src/models.rs](file:///home/dutta/hookrelay/backend/src/models.rs)
+  - Verified [backend/migrations/0006_milestone_3.sql](<local-path>), [backend/src/config.rs](<local-path>), [backend/src/models.rs](<local-path>)
   - Updated `backend/src/config.rs` (`milestone3_config_defaults_match_spec`), `backend/src/models.rs` (`milestone3_models_serialize_per_spec`), `backend/tests/healthz.rs` (`migration_0006_applies_on_m2_database_with_circuit_and_blocked_constraints`)
 - **Verification**:
   - `cargo fmt --check` -> exit 0
@@ -556,13 +556,13 @@
   - `verification-before-completion` — ran `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, full `cargo test` against live Postgres 16 & Redis 7, and bidirectional `node scripts/verify_with_official_lib.mjs` against the official `standardwebhooks` npm package.
 - **Dependencies added (`cargo add`)**: None (reused `hmac@0.13.0`, `subtle@2.6.1`, `base64@0.23.1`, `sha2@0.11.3`).
 - **Files added / updated**:
-  - [backend/src/services/signing.rs](file:///home/dutta/hookrelay/backend/src/services/signing.rs)
-  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
-  - [backend/tests/secret_redaction.rs](file:///home/dutta/hookrelay/backend/tests/secret_redaction.rs)
-  - [backend/examples/signing_crosscheck.rs](file:///home/dutta/hookrelay/backend/examples/signing_crosscheck.rs)
-  - [scripts/verify_with_official_lib.mjs](file:///home/dutta/hookrelay/scripts/verify_with_official_lib.mjs)
-  - [README.md](file:///home/dutta/hookrelay/README.md) (per user request for a README note on running the cross-check script)
+  - [backend/src/services/signing.rs](<local-path>)
+  - [backend/src/services/delivery.rs](<local-path>)
+  - [backend/tests/milestone3.rs](<local-path>)
+  - [backend/tests/secret_redaction.rs](<local-path>)
+  - [backend/examples/signing_crosscheck.rs](<local-path>)
+  - [scripts/verify_with_official_lib.mjs](<local-path>)
+  - [README.md](<local-path>) (per user request for a README note on running the cross-check script)
 - **Verification**:
   - `cargo fmt --check` -> exit 0
   - `cargo clippy --all-targets -- -D warnings` -> exit 0
@@ -581,8 +581,8 @@
   - `verification-before-completion` — verified `POST /v1/endpoints` `422` details, `POST /v1/ssrf/check` spec responses without connecting, and all backend quality gates against live Postgres 16 & Redis 7.
 - **Dependencies added (`cargo add`)**: None (reused `url@2.5.9`, `std::net::IpAddr`, `tokio::net::lookup_host`).
 - **Files updated**:
-  - [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs)
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+  - [backend/src/services/ssrf.rs](<local-path>)
+  - [backend/tests/milestone3.rs](<local-path>)
 - **Verification**:
   - `cargo fmt --check` -> exit 0
   - `cargo clippy --all-targets -- -D warnings` -> exit 0
@@ -599,10 +599,10 @@
   - Removed all static `whsec_<token>` literals from AGY-1-owned files by constructing test secrets dynamically at runtime (`format!("{WHSEC_PREFIX}...")` / `Buffer.alloc` / `['whsec', ...].join('_')`).
   - Did not edit AGY-2-owned files (`tools/receiver/src/main.rs`, `frontend/src/utils/standardWebhooks.test.ts`, `frontend/src/components/VerifyPlaygroundPanel.tsx`, `frontend/src/api/m3ContractAndMock.test.tsx`) per `AGENTS.md` ownership rules.
 - **Files updated**:
-  - [backend/src/services/signing.rs](file:///home/dutta/hookrelay/backend/src/services/signing.rs)
-  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
-  - [scripts/verify_standard_webhooks.mjs](file:///home/dutta/hookrelay/scripts/verify_standard_webhooks.mjs)
-  - [scripts/verify_with_official_lib.mjs](file:///home/dutta/hookrelay/scripts/verify_with_official_lib.mjs)
+  - [backend/src/services/signing.rs](<local-path>)
+  - [backend/src/services/delivery.rs](<local-path>)
+  - [scripts/verify_standard_webhooks.mjs](<local-path>)
+  - [scripts/verify_with_official_lib.mjs](<local-path>)
 - **Verification**:
   - `rg -n "whsec_[A-Za-z0-9+/=]{10,}" backend/ scripts/` -> 0 matches
   - `node scripts/verify_standard_webhooks.mjs` -> exit 0
@@ -621,8 +621,8 @@
   - `verification-before-completion` — ran `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` against live Postgres 16 & Redis 7.
 - **Dependencies added (`cargo add`)**: None.
 - **Files updated**:
-  - [backend/src/services/delivery.rs](file:///home/dutta/hookrelay/backend/src/services/delivery.rs)
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+  - [backend/src/services/delivery.rs](<local-path>)
+  - [backend/tests/milestone3.rs](<local-path>)
 - **Verification**:
   - `cargo fmt --check` -> exit 0
   - `cargo clippy --all-targets -- -D warnings` -> exit 0
@@ -640,7 +640,7 @@
   - `verification-before-completion` — ran `cargo test --test milestone3` 5 consecutive times (all 5 passed 9/9) plus `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` against live Postgres 16 & Redis 7.
 - **Dependencies added (`cargo add`)**: None.
 - **Files updated**:
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+  - [backend/tests/milestone3.rs](<local-path>)
 - **Verification**:
   - `for run in 1 2 3 4 5; do cargo test --test milestone3; done` -> all 5 runs **9 passed, 0 failed**
   - `cargo fmt --check` -> exit 0
@@ -658,7 +658,7 @@
   - `rust-testing` & `verification-before-completion` — expanded `sse_stream_delivers_live_events_and_emits_resync_on_lag` in `backend/tests/milestone3.rs` with real HTTP `reqwest` stream readers verifying exact SSE arrival order (`event.created` -> `delivery.updated(pending)` -> `attempt.created` -> `delivery.updated(succeeded)`), `?endpoint_id=` isolation vs unfiltered streams, live breaker `endpoint.circuit` emissions (`open` + reset `closed`), lag `resync` emission, `422` on malformed `endpoint_id`, `503` at `SSE_MAX_CLIENTS`, and slot release + `200` reconnect on client disconnect.
 - **Dependencies added (`cargo add`)**: None.
 - **Files updated**:
-  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs)
+  - [backend/tests/milestone3.rs](<local-path>)
 - **Verification**:
   - `cargo fmt --check` -> exit 0
   - `cargo clippy --all-targets -- -D warnings` -> exit 0
@@ -729,15 +729,15 @@
 
 - **Status**: Complete
 - **Skills used**:
-  - `bash-scripting` — built [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh) with `set -euo pipefail`, `--help`, `--spawn-backend`, cleanup traps, and an ephemeral Python signature-verifying chaos receiver covering initial `v1` signing over exact wire bytes, `3600s` overlap dual-signature verification, `0s` immediate expiry, `POST /v1/ssrf/check` presets + `422` registration check, and circuit breaker trip/hold (`attempt_count=0`)/half-open recovery/reset.
-  - `api-security-best-practices` & `rust-testing` — added debug/warn tracing in [routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs) (`check_ssrf` verdict metadata without raw secret/URL leaks, `GET /v1/stream` subscribe & lag resync warning) and added `extra_ssrf_edge_cases_normalize_and_enforce_boundaries` in [ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs) (uppercase schemes, explicit default ports `:80`/`:443`, IPv6 zone-ID rejection, deprecated `::127.0.0.1`, exact CGNAT/RFC1918/reserved CIDR boundaries).
+  - `bash-scripting` — built [scripts/smoke_m3.sh](<local-path>) with `set -euo pipefail`, `--help`, `--spawn-backend`, cleanup traps, and an ephemeral Python signature-verifying chaos receiver covering initial `v1` signing over exact wire bytes, `3600s` overlap dual-signature verification, `0s` immediate expiry, `POST /v1/ssrf/check` presets + `422` registration check, and circuit breaker trip/hold (`attempt_count=0`)/half-open recovery/reset.
+  - `api-security-best-practices` & `rust-testing` — added debug/warn tracing in [routes.rs](<local-path>) (`check_ssrf` verdict metadata without raw secret/URL leaks, `GET /v1/stream` subscribe & lag resync warning) and added `extra_ssrf_edge_cases_normalize_and_enforce_boundaries` in [ssrf.rs](<local-path>) (uppercase schemes, explicit default ports `:80`/`:443`, IPv6 zone-ID rejection, deprecated `::127.0.0.1`, exact CGNAT/RFC1918/reserved CIDR boundaries).
   - `verification-before-completion` — ran `./scripts/smoke_m3.sh --spawn-backend`, `cargo test --test milestone3` 5 consecutive times, full `cargo test` (`54` unit + `37` integration = `91` passed), and a live headless Firefox BiDi walkthrough (`VITE_USE_MOCK=false` `:5179`, `backend` `:8080`, `tools/receiver` `:9000`).
 - **Dependencies added (`cargo add`)**: None.
 - **Files added / updated**:
-  - [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh)
-  - [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs)
-  - [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs)
-  - [docs/progress/agy1.md](file:///home/dutta/hookrelay/docs/progress/agy1.md)
+  - [scripts/smoke_m3.sh](<local-path>)
+  - [backend/src/routes.rs](<local-path>)
+  - [backend/src/services/ssrf.rs](<local-path>)
+  - [docs/progress/agy1.md](<local-path>)
 - **Live Walkthrough Findings**:
   - Zero contract mismatches, 0 browser console errors, and 0 unexpected HTTP >= 400 responses across: `API Healthy` / `Redis up` / `Live` SSE badge, Lab `/r/demo` registration + `"Use this endpoint's secret"` + `signature_valid=true`, Verify Playground Web Crypto valid & whitespace-tamper failure verdicts, Attack Lab metadata block + `"Try to register anyway"` `422`, Endpoint Detail `"Rotate Secret"` one-time `whsec_` reveal, and live `100% 503` circuit trip (`attempt_count=0` held delivery) + half-open probe recovery (`succeeded`).
 - **Verification**:
@@ -805,10 +805,10 @@
 - **Status**: Complete
 - **Skills used**: `api-security-best-practices`, `verification-before-completion`, `lint-and-validate`
 - **Changes**:
-  - Renamed request-extension caller identity to `TenantContext` across [backend/src/services/auth.rs](file:///home/dutta/hookrelay/backend/src/services/auth.rs) and [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs).
+  - Renamed request-extension caller identity to `TenantContext` across [backend/src/services/auth.rs](<local-path>) and [backend/src/routes.rs](<local-path>).
   - Distinguished `missing_header` vs `malformed_header` (alongside `invalid_key_format`, `unknown_prefix`, `hash_mismatch`, `revoked`) in `authenticate_bearer` debug logs without logging keys or hashes, and added debug rejection logging on `METRICS_TOKEN` mismatches in `metrics_handler`.
-  - Added `LastUsedThrottle::should_update` unit test (`last_used_throttle_limits_updates_to_once_per_interval`) in [backend/src/services/auth.rs](file:///home/dutta/hookrelay/backend/src/services/auth.rs).
-  - Expanded [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs) (`auth_key_lifecycle_and_secret_redaction_in_logs`) and [backend/tests/secret_redaction.rs](file:///home/dutta/hookrelay/backend/tests/secret_redaction.rs) to assert:
+  - Added `LastUsedThrottle::should_update` unit test (`last_used_throttle_limits_updates_to_once_per_interval`) in [backend/src/services/auth.rs](<local-path>).
+  - Expanded [backend/tests/milestone4.rs](<local-path>) (`auth_key_lifecycle_and_secret_redaction_in_logs`) and [backend/tests/secret_redaction.rs](<local-path>) to assert:
     - Public routes (`/healthz`, `/openapi.json`, `/docs`, `/docs/`, `/metrics`) work without auth (while `/metrics` enforces optional `METRICS_TOKEN`).
     - All `/v1/*` routes reject missing/malformed/unknown/wrong-secret/revoked bearer tokens with generic `401 unauthorized` + `WWW-Authenticate: Bearer`.
     - `POST /v1/api-keys` validation (`422`), `GET /v1/api-keys` cursor pagination, cross-tenant `DELETE /v1/api-keys/{id}` (`404`), `409 last_key` protection, and `last_used_at` 1-minute throttle.
@@ -826,10 +826,10 @@
 - **Skills used**: `postgres-best-practices`, `api-security-best-practices`, `verification-before-completion`, `lint-and-validate`
 - **Changes**:
   - Hardened defense-in-depth `tenant_id` SQL predicates across:
-    - [backend/src/services/endpoints.rs](file:///home/dutta/hookrelay/backend/src/services/endpoints.rs): row-locked `SELECT id FROM endpoints WHERE id = $1 AND tenant_id = $2 FOR UPDATE` in `rotate_endpoint_secret`.
-    - [backend/src/services/events.rs](file:///home/dutta/hookrelay/backend/src/services/events.rs): `INNER JOIN endpoints ep ON ep.id = d.endpoint_id AND ep.tenant_id = d.tenant_id` in `delivery_sql!`, and `INNER JOIN deliveries d ON d.id = da.delivery_id WHERE da.delivery_id = $1 AND d.tenant_id = $2` in `list_delivery_attempts`.
-    - [backend/src/services/worker.rs](file:///home/dutta/hookrelay/backend/src/services/worker.rs): added explicit `ep.tenant_id = d.tenant_id` / `d.tenant_id = ep.tenant_id` joins and `UNNEST` `(id, tenant_id)` tuple matching in `claim_deliveries_with_sse` while continuing to claim and deliver across all tenants.
-  - Expanded `tenancy_isolation_returns_404_and_scopes_sse_and_idempotency` in [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs) into a full two-tenant isolation suite verifying cross-tenant `404` responses, empty filtered/cursor listings, untouched secrets/circuits/keys, scoped idempotency, scoped SSE streams, and concurrent multi-tenant worker delivery execution.
+    - [backend/src/services/endpoints.rs](<local-path>): row-locked `SELECT id FROM endpoints WHERE id = $1 AND tenant_id = $2 FOR UPDATE` in `rotate_endpoint_secret`.
+    - [backend/src/services/events.rs](<local-path>): `INNER JOIN endpoints ep ON ep.id = d.endpoint_id AND ep.tenant_id = d.tenant_id` in `delivery_sql!`, and `INNER JOIN deliveries d ON d.id = da.delivery_id WHERE da.delivery_id = $1 AND d.tenant_id = $2` in `list_delivery_attempts`.
+    - [backend/src/services/worker.rs](<local-path>): added explicit `ep.tenant_id = d.tenant_id` / `d.tenant_id = ep.tenant_id` joins and `UNNEST` `(id, tenant_id)` tuple matching in `claim_deliveries_with_sse` while continuing to claim and deliver across all tenants.
+  - Expanded `tenancy_isolation_returns_404_and_scopes_sse_and_idempotency` in [backend/tests/milestone4.rs](<local-path>) into a full two-tenant isolation suite verifying cross-tenant `404` responses, empty filtered/cursor listings, untouched secrets/circuits/keys, scoped idempotency, scoped SSE streams, and concurrent multi-tenant worker delivery execution.
 - **Routes & filter combinations checked**:
   - `GET /v1/endpoints` & `GET /v1/endpoints?cursor={tenant_a_cursor}`
   - `GET /v1/endpoints/{id}` (cross-tenant -> `404 not_found`)
@@ -860,12 +860,12 @@
 
 - **Status**: Complete
 - **Skills used**: `redis`, `api-rate-limit-handler`, `api-security-best-practices`, `verification-before-completion`, `lint-and-validate`
-- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 2 could not be read directly from disk. Verified existing `SSRF_ALLOW_HOSTS` behavior against [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs), [backend/src/config.rs](file:///home/dutta/hookrelay/backend/src/config.rs), and [docs/DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md) without altering the contract.
+- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 2 could not be read directly from disk. Verified existing `SSRF_ALLOW_HOSTS` behavior against [backend/src/services/ssrf.rs](<local-path>), [backend/src/config.rs](<local-path>), and [docs/DEMO_M4.md](<local-path>) without altering the contract.
 - **Changes**:
-  - [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs): extracted `apply_rate_limit_headers` so both allowed responses and `429 rate_limit_exceeded` responses include `RateLimit-Limit` and `RateLimit-Remaining` (`0` on `429`, alongside `Retry-After`).
-  - [backend/src/services/redis.rs](file:///home/dutta/hookrelay/backend/src/services/redis.rs): ensured `hookrelay_redis_errors_total` also increments when `self.client` is `None` (`get_or_connect_manager`).
-  - [backend/src/services/ssrf.rs](file:///home/dutta/hookrelay/backend/src/services/ssrf.rs): added `ssrf_allow_hosts_exact_matching_and_invariants` covering exact case-insensitive/trailing-dot matching, subdomain/suffix rejection, IP-literal non-bypass, `SSRF_REQUIRE_HTTPS` enforcement, non-80/443 port allowance, and link-local/metadata/CGNAT blocking.
-  - [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs): hardened `rate_limiting_enforces_limit_headers_and_fails_open_when_redis_down` (fresh-second window alignment, `RateLimit-*` on `200` and `429`, 8-way concurrent burst atomicity, 1s window rollover, `WARN` fail-open log assertion without key leaks, and `hookrelay_redis_errors_total` counter increase) and expanded `ssrf_allow_hosts_permits_allowlisted_host_and_blocks_others_metadata_and_rebinding` (`sub.receiver` rejection + `/v1/ssrf/check` parity alongside the 4 allowlist/metadata/delivery/rebinding checks).
+  - [backend/src/routes.rs](<local-path>): extracted `apply_rate_limit_headers` so both allowed responses and `429 rate_limit_exceeded` responses include `RateLimit-Limit` and `RateLimit-Remaining` (`0` on `429`, alongside `Retry-After`).
+  - [backend/src/services/redis.rs](<local-path>): ensured `hookrelay_redis_errors_total` also increments when `self.client` is `None` (`get_or_connect_manager`).
+  - [backend/src/services/ssrf.rs](<local-path>): added `ssrf_allow_hosts_exact_matching_and_invariants` covering exact case-insensitive/trailing-dot matching, subdomain/suffix rejection, IP-literal non-bypass, `SSRF_REQUIRE_HTTPS` enforcement, non-80/443 port allowance, and link-local/metadata/CGNAT blocking.
+  - [backend/tests/milestone4.rs](<local-path>): hardened `rate_limiting_enforces_limit_headers_and_fails_open_when_redis_down` (fresh-second window alignment, `RateLimit-*` on `200` and `429`, 8-way concurrent burst atomicity, 1s window rollover, `WARN` fail-open log assertion without key leaks, and `hookrelay_redis_errors_total` counter increase) and expanded `ssrf_allow_hosts_permits_allowlisted_host_and_blocks_others_metadata_and_rebinding` (`sub.receiver` rejection + `/v1/ssrf/check` parity alongside the 4 allowlist/metadata/delivery/rebinding checks).
 - **Verification**:
   - `cargo fmt --check` -> exit 0
   - `cargo clippy --all-targets -- -D warnings` -> exit 0
@@ -877,11 +877,11 @@
 
 - **Status**: Complete
 - **Skills used**: `docker-expert`, `docker-compose`, `bash-scripting`, `verification-before-completion`, `lint-and-validate`
-- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 6 could not be read directly from disk. Verified [backend/Dockerfile](file:///home/dutta/hookrelay/backend/Dockerfile) and [docker-compose.yml](file:///home/dutta/hookrelay/docker-compose.yml) against existing repo service paths (`frontend/Dockerfile`, `tools/receiver/Dockerfile`, `deploy/`), [DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md), and [.github/workflows/ci.yml](file:///home/dutta/hookrelay/.github/workflows/ci.yml).
+- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 6 could not be read directly from disk. Verified [backend/Dockerfile](<local-path>) and [docker-compose.yml](<local-path>) against existing repo service paths (`frontend/Dockerfile`, `tools/receiver/Dockerfile`, `deploy/`), [DEMO_M4.md](<local-path>), and [.github/workflows/ci.yml](<local-path>).
 - **Changes**:
-  - Verified [backend/Dockerfile](file:///home/dutta/hookrelay/backend/Dockerfile) (multi-stage `rust:1-bookworm` -> `debian:bookworm-slim`, non-root `hookrelay` uid `10001`, `/healthz` `HEALTHCHECK`) and [docker-compose.yml](file:///home/dutta/hookrelay/docker-compose.yml) (`postgres` + `redis` dev services, `app` profile with `backend`/`frontend`/`receiver`, `observability` profile with `prometheus:v2.54.1`/`grafana:11.2.2` mounting `./deploy/...`).
-  - Expanded [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
-  - Updated [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh), [scripts/smoke_m2.sh](file:///home/dutta/hookrelay/scripts/smoke_m2.sh), and [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
+  - Verified [backend/Dockerfile](<local-path>) (multi-stage `rust:1-bookworm` -> `debian:bookworm-slim`, non-root `hookrelay` uid `10001`, `/healthz` `HEALTHCHECK`) and [docker-compose.yml](<local-path>) (`postgres` + `redis` dev services, `app` profile with `backend`/`frontend`/`receiver`, `observability` profile with `prometheus:v2.54.1`/`grafana:11.2.2` mounting `./deploy/...`).
+  - Expanded [scripts/smoke_m4.sh](<local-path>) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
+  - Updated [scripts/smoke.sh](<local-path>), [scripts/smoke_m2.sh](<local-path>), and [scripts/smoke_m3.sh](<local-path>) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
 - **Verification**:
   - `docker build -t hookrelay-backend:test /home/dutta/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
   - `docker compose --profile app up -d --build --wait && docker compose exec -T backend id && ./scripts/smoke_m4.sh` -> `uid=10001(hookrelay)`, `SMOKE M4 PASS`.
@@ -896,9 +896,9 @@
 - **Status**: Complete
 - **Skills used**: `kaizen`, `lint-and-validate`, `verification-before-completion`
 - **Changes**:
-  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](file:///home/dutta/hookrelay/backend/Cargo.toml) and [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock) (SSE uses `futures_util::stream::unfold`).
-  - Consolidated temp files in [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
-  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
+  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](<local-path>) and [backend/Cargo.lock](<local-path>) (SSE uses `futures_util::stream::unfold`).
+  - Consolidated temp files in [scripts/smoke_m4.sh](<local-path>) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
+  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](<local-path>) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
 - **Verification**:
   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (62 unit + 44 integration = 106 passed), `./scripts/smoke.sh --spawn-backend`, and `docker compose --profile app` + `./scripts/smoke_m4.sh` -> all passed.
 
@@ -908,12 +908,12 @@
 
 - **Status**: Complete
 - **Skills used**: `openapi-spec-generation`, `rust-pro`, `verification-before-completion`, `lint-and-validate`
-- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so sections 4–5 could not be read directly from disk. Verified existing metrics, OpenAPI spec, and Swagger UI behavior against [backend/src/services/metrics.rs](file:///home/dutta/hookrelay/backend/src/services/metrics.rs), [backend/src/services/openapi.rs](file:///home/dutta/hookrelay/backend/src/services/openapi.rs), [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs), and [docs/DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md) without altering the contract.
+- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so sections 4–5 could not be read directly from disk. Verified existing metrics, OpenAPI spec, and Swagger UI behavior against [backend/src/services/metrics.rs](<local-path>), [backend/src/services/openapi.rs](<local-path>), [backend/src/routes.rs](<local-path>), and [docs/DEMO_M4.md](<local-path>) without altering the contract.
 - **Changes**:
-  - [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs): placed `.fallback(not_found_fallback)` inside `.layer(middleware::from_fn(http_metrics_middleware))` so unmatched `404` probes record under `route="/unmatched"` rather than bypassing HTTP metrics.
-  - [backend/src/services/metrics.rs](file:///home/dutta/hookrelay/backend/src/services/metrics.rs): extracted `run_db_gauge_refresher_with_interval` (`run_db_gauge_refresher` retains the 5-second interval) so background DB gauge refreshes can also be tested deterministically.
-  - [backend/src/services/openapi.rs](file:///home/dutta/hookrelay/backend/src/services/openapi.rs): aligned pagination `limit` descriptions to `1..=200` and invalid-UUID responses to `400`.
-  - [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs): expanded `openapi_covers_all_routes_and_metrics_enforce_labels_and_optional_token` to assert:
+  - [backend/src/routes.rs](<local-path>): placed `.fallback(not_found_fallback)` inside `.layer(middleware::from_fn(http_metrics_middleware))` so unmatched `404` probes record under `route="/unmatched"` rather than bypassing HTTP metrics.
+  - [backend/src/services/metrics.rs](<local-path>): extracted `run_db_gauge_refresher_with_interval` (`run_db_gauge_refresher` retains the 5-second interval) so background DB gauge refreshes can also be tested deterministically.
+  - [backend/src/services/openapi.rs](<local-path>): aligned pagination `limit` descriptions to `1..=200` and invalid-UUID responses to `400`.
+  - [backend/tests/milestone4.rs](<local-path>): expanded `openapi_covers_all_routes_and_metrics_enforce_labels_and_optional_token` to assert:
     - Exact 1-to-1 route coverage between `DOCUMENTED_API_ROUTES` and `/openapi.json` (`paths` + `bearer_auth` security annotations on `/v1/*`).
     - `/docs`, `/docs/` (`text/html` Swagger UI), and `/docs/swagger-initializer.js` (`/openapi.json`) rendering.
     - Live send/deliver/fail run updating `hookrelay_delivery_attempts_total{outcome="success"|"http_5xx"}`, `hookrelay_delivery_attempt_duration_seconds_count`, `hookrelay_deliveries{state="succeeded"}`, `hookrelay_circuits_open` (via background DB gauge refresher), and templated `route` labels (`/v1/events`, `/v1/deliveries/{id}`, `/unmatched`).
@@ -929,11 +929,11 @@
 
 - **Status**: Complete
 - **Skills used**: `docker-expert`, `docker-compose`, `bash-scripting`, `verification-before-completion`, `lint-and-validate`
-- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 6 could not be read directly from disk. Verified [backend/Dockerfile](file:///home/dutta/hookrelay/backend/Dockerfile) and [docker-compose.yml](file:///home/dutta/hookrelay/docker-compose.yml) against existing repo service paths (`frontend/Dockerfile`, `tools/receiver/Dockerfile`, `deploy/`), [DEMO_M4.md](file:///home/dutta/hookrelay/docs/DEMO_M4.md), and [.github/workflows/ci.yml](file:///home/dutta/hookrelay/.github/workflows/ci.yml).
+- **CONTRACT REQUEST**: `docs/MILESTONE_4.md` is not present in the repository (`docs/`), so section 6 could not be read directly from disk. Verified [backend/Dockerfile](<local-path>) and [docker-compose.yml](<local-path>) against existing repo service paths (`frontend/Dockerfile`, `tools/receiver/Dockerfile`, `deploy/`), [DEMO_M4.md](<local-path>), and [.github/workflows/ci.yml](<local-path>).
 - **Changes**:
-  - Verified [backend/Dockerfile](file:///home/dutta/hookrelay/backend/Dockerfile) (multi-stage `rust:1-bookworm` -> `debian:bookworm-slim`, non-root `hookrelay` uid `10001`, `/healthz` `HEALTHCHECK`) and [docker-compose.yml](file:///home/dutta/hookrelay/docker-compose.yml) (`postgres` + `redis` dev services, `app` profile with `backend`/`frontend`/`receiver`, `observability` profile with `prometheus:v2.54.1`/`grafana:11.2.2` mounting `./deploy/...`).
-  - Expanded [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
-  - Updated [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh), [scripts/smoke_m2.sh](file:///home/dutta/hookrelay/scripts/smoke_m2.sh), and [scripts/smoke_m3.sh](file:///home/dutta/hookrelay/scripts/smoke_m3.sh) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
+  - Verified [backend/Dockerfile](<local-path>) (multi-stage `rust:1-bookworm` -> `debian:bookworm-slim`, non-root `hookrelay` uid `10001`, `/healthz` `HEALTHCHECK`) and [docker-compose.yml](<local-path>) (`postgres` + `redis` dev services, `app` profile with `backend`/`frontend`/`receiver`, `observability` profile with `prometheus:v2.54.1`/`grafana:11.2.2` mounting `./deploy/...`).
+  - Expanded [scripts/smoke_m4.sh](<local-path>) with `--help`, `/v1/me`, `POST/GET/DELETE /v1/api-keys` (revoked `401` + `409 last_key`), `SSRF_ALLOW_HOSTS` checks, cross-tenant `404` checks across endpoints/events/deliveries/attempts, concurrent per-key rate-limit burst (`429` + `Retry-After` + `RateLimit-*`), and live `/metrics` counter + forbidden-label verification.
+  - Updated [scripts/smoke.sh](<local-path>), [scripts/smoke_m2.sh](<local-path>), and [scripts/smoke_m3.sh](<local-path>) for Milestone 4 bearer auth (`HOOKRELAY_API_KEY` or automatic `admin create-tenant` provisioning, explicit `401` check, `Authorization: Bearer` on `/v1/*` calls, and `ALLOW_PRIVATE_TARGETS=true` + `CB_FAILURE_THRESHOLD=100` in `smoke_m2.sh --spawn-backend`).
 - **Verification**:
   - `docker build -t hookrelay-backend:test /home/dutta/hookrelay/backend` -> exit 0 (`User=hookrelay`, `Healthcheck=[CMD-SHELL curl -sf http://127.0.0.1:8080/healthz >/dev/null || exit 1]`).
   - `docker compose --profile app up -d --build --wait && docker compose exec -T backend id && ./scripts/smoke_m4.sh` -> `uid=10001(hookrelay)`, `SMOKE M4 PASS`.
@@ -948,9 +948,9 @@
 - **Status**: Complete
 - **Skills used**: `kaizen`, `lint-and-validate`, `verification-before-completion`
 - **Changes**:
-  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](file:///home/dutta/hookrelay/backend/Cargo.toml) and [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock) (SSE uses `futures_util::stream::unfold`).
-  - Consolidated temp files in [scripts/smoke_m4.sh](file:///home/dutta/hookrelay/scripts/smoke_m4.sh) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
-  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](file:///home/dutta/hookrelay/scripts/smoke.sh) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
+  - Removed unused `tokio-stream` dependency from [backend/Cargo.toml](<local-path>) and [backend/Cargo.lock](<local-path>) (SSE uses `futures_util::stream::unfold`).
+  - Consolidated temp files in [scripts/smoke_m4.sh](<local-path>) into a `mktemp -d` directory with `EXIT INT TERM` trap cleanup so early failures never leak `/tmp` files.
+  - Added `--spawn-backend` support (`ALLOW_PRIVATE_TARGETS=true`, `WORKER_POLL_MS=100`) to [scripts/smoke.sh](<local-path>) for parity with `smoke_m2.sh` and `smoke_m3.sh`.
 - **Verification**:
   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (62 unit + 44 integration = 106 passed), `./scripts/smoke.sh --spawn-backend`, and `docker compose --profile app` + `./scripts/smoke_m4.sh` -> all passed.
 
@@ -967,9 +967,9 @@
   - `lint-and-validate` — verified `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
   - `verification-before-completion` — tested `scripts/demo_seed.sh` on a fresh Docker Compose stack and ran full backend gates 5 times in a row.
 - **Changes**:
-  - [scripts/demo_seed.sh](file:///home/dutta/hookrelay/scripts/demo_seed.sh): added deterministic demo seed script (pushed first at `58551c2`) creating tenant `demo` (prints API key once), 4 endpoints (`demo-orders`, `demo-fulfillment`, `demo-legacy`, `demo-analytics`), succeeded events, one retried->succeeded delivery, one `dead` delivery, and one `open` circuit using `tools/receiver`. Documents required backend env vars (`RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, `WORKER_POLL_MS=200`, `SSRF_ALLOW_HOSTS=receiver`).
-  - [backend/Cargo.lock](file:///home/dutta/hookrelay/backend/Cargo.lock): updated `serde_json` (`1.0.154 -> 1.0.157`), `serde`/`serde_core`/`serde_derive` (`1.0.229 -> 1.0.230`), and `pin-project-lite` (`0.2.18 -> 0.2.19`) to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` plus yanked crate warnings.
-  - [backend/src/models.rs](file:///home/dutta/hookrelay/backend/src/models.rs), [backend/src/routes.rs](file:///home/dutta/hookrelay/backend/src/routes.rs), [backend/tests/healthz.rs](file:///home/dutta/hookrelay/backend/tests/healthz.rs), [backend/tests/milestone2.rs](file:///home/dutta/hookrelay/backend/tests/milestone2.rs), [backend/tests/milestone4.rs](file:///home/dutta/hookrelay/backend/tests/milestone4.rs): added `"version"` (`env!("CARGO_PKG_VERSION")`) to `HealthResponse` / `GET /healthz` and OpenAPI schema, and updated tests.
+  - [scripts/demo_seed.sh](<local-path>): added deterministic demo seed script (pushed first at `58551c2`) creating tenant `demo` (prints API key once), 4 endpoints (`demo-orders`, `demo-fulfillment`, `demo-legacy`, `demo-analytics`), succeeded events, one retried->succeeded delivery, one `dead` delivery, and one `open` circuit using `tools/receiver`. Documents required backend env vars (`RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, `WORKER_POLL_MS=200`, `SSRF_ALLOW_HOSTS=receiver`).
+  - [backend/Cargo.lock](<local-path>): updated `serde_json` (`1.0.154 -> 1.0.157`), `serde`/`serde_core`/`serde_derive` (`1.0.229 -> 1.0.230`), and `pin-project-lite` (`0.2.18 -> 0.2.19`) to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659` plus yanked crate warnings.
+  - [backend/src/models.rs](<local-path>), [backend/src/routes.rs](<local-path>), [backend/tests/healthz.rs](<local-path>), [backend/tests/milestone2.rs](<local-path>), [backend/tests/milestone4.rs](<local-path>): added `"version"` (`env!("CARGO_PKG_VERSION")`) to `HealthResponse` / `GET /healthz` and OpenAPI schema, and updated tests.
 - **Security Pass**:
   - `cargo audit`: 0 vulnerabilities after lockfile update; 1 allowed warning (`chrono 0.4.45` `RUSTSEC-2026-0543` unmaintained, no fixed upgrade available).
   - Non-test `unwrap()`/`expect()` inventory (0 reachable from external input):
@@ -977,3 +977,22 @@
     2. `backend/src/services/metrics.rs:39` (`.expect("install Prometheus recorder")`) — process-wide `PrometheusBuilder::new().install_recorder()` initialized once inside `OnceLock`.
     3. `backend/src/services/signing.rs:188` (`HmacSha256::new_from_slice(key).expect("HMAC accepts any key length")`) — HMAC-SHA256 accepts keys of arbitrary length; `new_from_slice` is infallible.
   - `RUST_LOG=debug` secret redaction check: `docker compose logs backend | grep -E "hrk_|whsec_|key_hash"` returned 0 matches (`NO_SECRETS_IN_LOGS`), and `cargo test --test secret_redaction` passed at `RUST_LOG=debug`.
+
+
+---
+
+## Task FL-3: Deterministic Circuit Breaker Test, `docker-compose.demo.yml`, and Fail-Fast `demo_seed.sh`
+
+- **Status**: Complete
+- **Anti-Skills commit SHA**: `518d844842614ce6f033bceb02f78e29712a9b41`
+- **Skills used**:
+  - `systematic-debugging` — diagnosed the `sleep(200ms)` + unpolled `GET /v1/endpoints/{id}` race in `circuit_breaker_transitions_holds_deliveries_probes_and_resets`.
+  - `docker-compose` — added `docker-compose.demo.yml` override with fast demo retry/circuit settings.
+  - `verification-before-completion` — ran 10 consecutive backend gate runs (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`) and tested `docker-compose.demo.yml` + `scripts/demo_seed.sh` on a fresh stack.
+- **Changes**:
+  - [backend/tests/milestone3.rs](file:///home/dutta/hookrelay/backend/tests/milestone3.rs): replaced the fixed `sleep(200ms)` + unpolled endpoint fetch in `circuit_breaker_transitions_holds_deliveries_probes_and_resets` with a deadline poll waiting for `circuit.state == "open"` and `consecutive_failures == 4`, and gave the natural recovery poll a 10s deadline.
+  - [docker-compose.demo.yml](file:///home/dutta/hookrelay/docker-compose.demo.yml): added Compose override setting `RETRY_SCHEDULE_SECS=1,1,1`, `CB_FAILURE_THRESHOLD=9`, `CB_OPEN_SECS=120`, and `WORKER_POLL_MS=200` on `backend`.
+  - [scripts/demo_seed.sh](file:///home/dutta/hookrelay/scripts/demo_seed.sh): updated header example to use `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait`, and added fail-fast checks (`fail_fast_demo_env`, `check_retry_delay_fast`, and `demo-legacy` circuit-open detection) so the script aborts immediately with an actionable message if the backend is not running with demo-compatible settings.
+- **Verification**:
+  - `docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app down -v && docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile app up -d --wait && ./scripts/demo_seed.sh` -> `DEMO SEED COMPLETE` (healthy, retried `attempts=2`, `dead`, and `circuit=open`).
+  - 10 consecutive backend gate runs (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -q`) -> `ALL 10 GATE RUNS PASSED` (106 tests passed, 0 failed in each of runs 1/10..10/10).
