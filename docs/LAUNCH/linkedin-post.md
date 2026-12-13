@@ -1,6 +1,6 @@
 # HookRelay Launch LinkedIn Post
 
-> Replace `{{PLACEHOLDER}}` values from [docs/BENCHMARKS.md](../BENCHMARKS.md) before publishing.
+> Benchmark medians below are from [docs/BENCHMARKS.md](../BENCHMARKS.md).
 
 ---
 
@@ -17,10 +17,10 @@ What it does:
 - **Durable circuit breakers**: Stored in PostgreSQL (`closed` -> `open` -> single-probe `half_open`) so held deliveries do not burn `attempt_count` while a receiver is down.
 - **Standard Webhooks & multi-tenancy**: `whsec_` HMAC-SHA256 signing with overlap secret rotation, strict `tenant_id` scoping (`404` on cross-tenant lookups), live SSE updates, Prometheus `/metrics`, Grafana, and OpenAPI 3.1 `/docs/`.
 
-Local single-machine Docker Compose benchmark (`tools/bench`, 3-run medians):
-- Ingest: `{{INGEST_THROUGHPUT}} req/s` (`p99 {{INGEST_P99_MS}} ms`)
-- End-to-end delivery: `{{E2E_THROUGHPUT}} deliveries/s`
-- Chaos test (30% failure rate): `0` lost deliveries in `{{CHAOS_ELAPSED_S}} s`
+Local Docker Compose benchmark (`tools/bench`, 3-run medians; single machine, localhost, receiver on the same host):
+- Ingest: `8281.5 req/s` (`p99 5.92 ms`)
+- End-to-end delivery: `834.8 deliveries/s`
+- Chaos test (30% failure rate): `0` lost deliveries in `5.54 s`
 
 HookRelay has not had a third-party security audit, and `endpoint_secrets` are stored in plaintext in Postgres for HMAC signing—both tradeoffs are documented in `README.md` and `SECURITY.md`.
 

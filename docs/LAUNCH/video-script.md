@@ -1,6 +1,6 @@
 # HookRelay 75-Second Launch Video Script
 
-Target runtime: **75 seconds** (within 60–90s). Uses `{{PLACEHOLDER}}` values from [docs/BENCHMARKS.md](../BENCHMARKS.md) where numbers appear.
+Target runtime: **75 seconds** (within 60–90s). See [docs/BENCHMARKS.md](../BENCHMARKS.md) for benchmark context (single machine, localhost, receiver on the same host).
 
 | Time | Shot | Action / Visual | Voiceover | On-Screen Text |
 | --- | --- | --- | --- | --- |

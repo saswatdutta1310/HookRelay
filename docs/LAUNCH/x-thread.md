@@ -1,6 +1,6 @@
 # HookRelay Launch X Thread
 
-Each post below is 280 characters or fewer (character counts verified on the post body). Benchmark metrics use `{{PLACEHOLDER}}` tokens to be filled from [docs/BENCHMARKS.md](../BENCHMARKS.md) before posting.
+Each post below is 280 characters or fewer (character counts verified on the post body). Benchmark metrics are 3-run medians from [docs/BENCHMARKS.md](../BENCHMARKS.md).
 
 ---
 
@@ -56,13 +56,13 @@ Outbound webhooks are signed with `whsec_` HMAC-SHA256 and support zero-downtime
 The React console includes live SSE updates, an Attack Lab, and a client-side Verify Playground.
 ```
 
-### Post 7 (Multi-tenancy & Benchmarks) — 259 chars
+### Post 7 (Multi-tenancy & Benchmarks) — 273 chars
 ```text
 6/ Multi-tenant & measurable:
 
 Scoped by SHA-256 `hrk_` API keys (cross-tenant lookups return 404), Prometheus `/metrics`, Grafana dashboard, and OpenAPI 3.1 `/docs/`.
 
-Local Compose benchmark: {{INGEST_THROUGHPUT}} req/s ingest, {{E2E_THROUGHPUT}} del/s E2E.
+Benchmark (single machine, localhost, receiver on the same host): 8281.5 req/s ingest, 834.8 del/s E2E.
 ```
 
 ### Post 8 (CTA & honest caveats) — 240 chars
