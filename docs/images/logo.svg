@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 88" width="360" height="88" role="img" aria-label="HookRelay Logo">
+  <defs>
+    <linearGradient id="hr-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111620" />
+      <stop offset="100%" stop-color="#0A0D12" />
+    </linearGradient>
+    <linearGradient id="hr-amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF9447" />
+      <stop offset="100%" stop-color="#C45712" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer badge (renders cleanly on both GitHub light & dark themes) -->
+  <rect x="1" y="1" width="358" height="86" rx="14" fill="url(#hr-bg)" stroke="#262D3B" stroke-width="1.5" />
+
+  <!-- Icon Mark -->
+  <rect x="20" y="16" width="56" height="56" rx="12" fill="url(#hr-amber)" />
+  <rect x="21" y="17" width="54" height="54" rx="11" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1" />
+
+  <!-- Relay Hook + Signal Node -->
+  <path
+    d="M36 52 V41 A12 12 0 0 1 60 41 V52"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="3.4"
+    stroke-linecap="round"
+  />
+  <path
+    d="M43 52 V42 A5 5 0 0 1 53 42 V56"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="3.4"
+    stroke-linecap="round"
+  />
+  <circle cx="53" cy="56" r="3.2" fill="#0A0D12" stroke="#FFFFFF" stroke-width="2" />
+
+  <!-- Wordmark -->
+  <text
+    x="94"
+    y="49"
+    fill="#FFFFFF"
+    font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif"
+    font-size="26"
+    font-weight="700"
+    letter-spacing="2.2"
+  >HOOKRELAY</text>
+  <text
+    x="95"
+    y="67"
+    fill="#94A3B8"
+    font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+    font-size="11"
+    letter-spacing="1.4"
+  >WEBHOOK DELIVERY GATEWAY</text>
+</svg>

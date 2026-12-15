@@ -1,5 +1,5 @@
 import { useId, useState } from 'react';
-import { BookOpen, Eye, EyeOff, KeyRound, Radio, ShieldCheck, Terminal } from 'lucide-react';
+import { BookOpen, Eye, EyeOff, KeyRound, ShieldCheck, Terminal } from 'lucide-react';
 import { MOCK_DEFAULT_API_KEY } from '../api/authStorage';
 
 interface LoginScreenProps {
@@ -64,8 +64,12 @@ export function LoginScreen({
         )}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--hr-border)] pb-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--hr-accent-soft)] text-[var(--hr-accent-text)]">
-              <Radio className="h-5 w-5" aria-hidden="true" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-b from-[#ff9447] to-[#c45712] text-white shadow-sm ring-1 ring-inset ring-white/20">
+              <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M5.5 16.5V11a6.5 6.5 0 0 1 13 0v5.5" />
+                <path d="M9.5 16.5v-5a2.5 2.5 0 0 1 5 0v7" />
+                <circle cx="14.5" cy="18.5" r="1.6" fill="#0A0D12" stroke="white" strokeWidth="1.4" />
+              </svg>
             </div>
             <div>
               <div className="flex items-center gap-2">

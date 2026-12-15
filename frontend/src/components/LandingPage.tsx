@@ -486,10 +486,11 @@ function TickRuler({ dark = false }: { dark?: boolean }) {
 
 function HookRelayMark() {
   return (
-    <span className="inline-flex h-6 w-6 items-center justify-center rounded bg-[#e66f1e] text-white shadow-sm">
-      <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M7 13a5 5 0 0 1 10 0v5" />
-        <path d="M11 13a1.5 1.5 0 0 1 3 0v5" />
+    <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-b from-[#ff9447] to-[#c45712] text-white shadow-sm ring-1 ring-inset ring-white/20">
+      <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M5.5 16.5V11a6.5 6.5 0 0 1 13 0v5.5" />
+        <path d="M9.5 16.5v-5a2.5 2.5 0 0 1 5 0v7" />
+        <circle cx="14.5" cy="18.5" r="1.6" fill="#0A0D12" stroke="white" strokeWidth="1.4" />
       </svg>
     </span>
   );

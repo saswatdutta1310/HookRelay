@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.svg" alt="HookRelay" width="360" />
+</p>
+
 # HookRelay
 
 [![CI](https://github.com/saswatdutta1310/HookRelay/actions/workflows/ci.yml/badge.svg)](https://github.com/saswatdutta1310/HookRelay/actions/workflows/ci.yml)
