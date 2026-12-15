@@ -643,7 +643,6 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 { href: '#security', label: 'Security' },
                 { href: '#benchmarks', label: 'Benchmarks' },
                 { href: '#faqs', label: 'FAQs' },
-                { href: '/docs/', label: 'API Docs' },
               ].map((link) => (
                 <a
                   key={link.href}
@@ -654,6 +653,16 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   {link.label}
                 </a>
               ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setDocsOpen(true);
+                }}
+                className="cursor-pointer rounded px-2 py-1.5 text-left text-[#e66f1e] hover:bg-white/[0.05]"
+              >
+                Docs
+              </button>
             </div>
           </nav>
         )}
