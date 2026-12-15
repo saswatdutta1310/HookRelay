@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
+  BookOpen,
   Check,
   ChevronRight,
   Copy,
@@ -19,6 +20,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { DocsDrawer } from './DocsDrawer';
 
 export interface LandingPageProps {
   onOpenConsole: () => void;
@@ -511,6 +513,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
   const [benchMode, setBenchMode] = useState<'bench' | 'defaults'>('bench');
   const [copiedDemoCmd, setCopiedDemoCmd] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [docsOpen, setDocsOpen] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -602,12 +605,14 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
           </nav>
 
           <div className="flex items-center gap-2.5">
-            <a
-              href="/docs/"
-              className="hidden sm:inline-flex items-center rounded-md border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+            <button
+              type="button"
+              onClick={() => setDocsOpen(true)}
+              className="hidden sm:inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
             >
-              API Docs
-            </a>
+              <BookOpen className="h-3.5 w-3.5 text-[#e66f1e]" />
+              <span>Docs</span>
+            </button>
             <button
               type="button"
               onClick={onOpenConsole}
@@ -1657,12 +1662,13 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                     <RefreshCw className="h-3.5 w-3.5" />
                     <span>{hasSession ? 'Resume Console' : 'Open Console'}</span>
                   </button>
-                  <a
-                    href="/docs/"
-                    className="inline-flex items-center rounded border border-white/20 bg-white/[0.06] px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.12]"
+                  <button
+                    type="button"
+                    onClick={() => setDocsOpen(true)}
+                    className="inline-flex cursor-pointer items-center rounded border border-white/20 bg-white/[0.06] px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.12]"
                   >
-                    Explore API Docs
-                  </a>
+                    Read Docs
+                  </button>
                 </div>
               </div>
             </div>
@@ -1744,6 +1750,12 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
           </div>
         </div>
       </footer>
+
+      <DocsDrawer
+        open={docsOpen}
+        onClose={() => setDocsOpen(false)}
+        onOpenConsole={onOpenConsole}
+      />
     </div>
   );
 }

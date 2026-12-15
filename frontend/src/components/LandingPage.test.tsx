@@ -33,6 +33,15 @@ describe('LandingPage', () => {
     fireEvent.click(faqButton);
     expect(faqButton).toHaveAttribute('aria-expanded', 'true');
 
+    // Open Docs drawer and switch tab
+    const docsButton = screen.getByRole('button', { name: /^Docs$/i });
+    fireEvent.click(docsButton);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /REST API \(curl\)/i }));
+    expect(screen.getByText(/Idempotency-Key: order-101/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Close documentation/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
     // Click Open Console CTA
     const openButtons = screen.getAllByRole('button', { name: /Open Console/i });
     fireEvent.click(openButtons[0]);
