@@ -1,6 +1,3 @@
-<p align="center">
-  <img src="docs/images/logo.svg" alt="HookRelay" width="360" />
-</p>
 
 # HookRelay
 
