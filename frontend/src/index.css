@@ -15,27 +15,46 @@
   --hr-text: #111827;
   --hr-text-muted: #4b5563;
   --hr-text-subtle: #6b7280;
-  --hr-accent: #0f766e;
-  --hr-accent-soft: #ccfbf1;
-  --hr-accent-text: #115e59;
+  --hr-accent: #d95f14;
+  --hr-accent-soft: rgba(230, 111, 30, 0.12);
+  --hr-accent-text: #b85210;
   --hr-code-bg: #f1f5f9;
+
+  /* Editorial Landing Tokens (Collins-inspired dark/cream polarity + burnt amber) */
+  --hr-obsidian: #0a0d12;
+  --hr-obsidian-elev: #111620;
+  --hr-obsidian-card: #131823;
+  --hr-cream: #f4efea;
+  --hr-cream-elev: #faf7f4;
+  --hr-cream-ink: #161514;
+  --hr-cream-muted: #5e5a55;
+  --hr-amber: #e66f1e;
+  --hr-amber-deep: #b85210;
+  --hr-amber-glow: rgba(230, 111, 30, 0.24);
+  --hr-hairline-dark: rgba(255, 255, 255, 0.08);
+  --hr-hairline-light: rgba(22, 21, 20, 0.09);
+  --hr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --hr-bg: #0b0d11;
-    --hr-panel: #12161d;
-    --hr-panel-muted: #171c25;
-    --hr-border: #242b38;
-    --hr-border-strong: #333d4f;
+    --hr-bg: #0a0d12;
+    --hr-panel: #111620;
+    --hr-panel-muted: #161c28;
+    --hr-border: #232a38;
+    --hr-border-strong: #323c4f;
     --hr-text: #f3f4f6;
     --hr-text-muted: #cbd5e1;
     --hr-text-subtle: #94a3b8;
-    --hr-accent: #2dd4bf;
-    --hr-accent-soft: rgba(20, 184, 166, 0.14);
-    --hr-accent-text: #5eead4;
+    --hr-accent: #e66f1e;
+    --hr-accent-soft: rgba(230, 111, 30, 0.16);
+    --hr-accent-text: #f59e56;
     --hr-code-bg: #0d1117;
   }
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 html,
@@ -50,9 +69,149 @@ body {
   color: var(--hr-text);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 :where(button, a, input, textarea, select, [tabindex]):focus-visible {
   outline: 2px solid var(--hr-accent);
   outline-offset: 2px;
+}
+
+/* Editorial button physics */
+.hr-btn-amber {
+  background: linear-gradient(180deg, #ef7c2b 0%, #c45712 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 6px 20px -6px rgba(230, 111, 30, 0.55);
+  color: #ffffff;
+  transition:
+    transform 160ms var(--hr-ease-out),
+    box-shadow 180ms var(--hr-ease-out),
+    filter 180ms var(--hr-ease-out);
+}
+
+.hr-btn-amber:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 10px 26px -6px rgba(230, 111, 30, 0.65);
+}
+
+.hr-btn-amber:active {
+  transform: translateY(0) scale(0.985);
+}
+
+/* Radar pulse rings */
+@keyframes hr-radar-pulse {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(1.08);
+    opacity: 0.22;
+  }
+  100% {
+    transform: scale(0.88);
+    opacity: 0.72;
+  }
+}
+
+.hr-radar-ring {
+  animation: hr-radar-pulse 4.2s var(--hr-ease-out) infinite;
+}
+
+/* Animated SVG flow dash */
+@keyframes hr-flow-dash {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+.hr-flow-line {
+  stroke-dasharray: 6 10;
+  animation: hr-flow-dash 1.8s linear infinite;
+}
+
+/* Scroll reveal */
+.hr-reveal {
+  opacity: 0;
+  transform: translateY(18px);
+  transition:
+    opacity 560ms var(--hr-ease-out),
+    transform 560ms var(--hr-ease-out);
+}
+
+.hr-reveal.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Accordion smooth height */
+.hr-accordion-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 240ms var(--hr-ease-out);
+}
+
+.hr-accordion-body[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+
+.hr-accordion-inner {
+  overflow: hidden;
+}
+
+/* Crenellated architectural border between dark and cream sections */
+.hr-crenellated-to-cream {
+  height: 18px;
+  background-color: var(--hr-obsidian);
+  background-image: linear-gradient(
+    90deg,
+    var(--hr-cream) 0 42%,
+    var(--hr-obsidian) 42% 58%,
+    var(--hr-cream) 58% 100%
+  );
+  background-size: 96px 100%;
+}
+
+.hr-crenellated-to-dark {
+  height: 18px;
+  background-color: var(--hr-cream);
+  background-image: linear-gradient(
+    90deg,
+    var(--hr-obsidian) 0 42%,
+    var(--hr-cream) 42% 58%,
+    var(--hr-obsidian) 58% 100%
+  );
+  background-size: 96px 100%;
+}
+
+/* Iridescent warm mesh for bottom CTA */
+.hr-mesh-cta {
+  background:
+    radial-gradient(65% 80% at 18% 22%, rgba(230, 111, 30, 0.42) 0%, transparent 62%),
+    radial-gradient(55% 75% at 78% 18%, rgba(56, 189, 248, 0.24) 0%, transparent 58%),
+    radial-gradient(60% 70% at 52% 85%, rgba(245, 158, 86, 0.28) 0%, transparent 60%),
+    linear-gradient(135deg, #121722 0%, #1c1816 52%, #0e131c 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .hr-radar-ring,
+  .hr-flow-line {
+    animation: none;
+  }
+  .hr-reveal {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  .hr-accordion-body,
+  .hr-btn-amber {
+    transition: none;
+  }
 }
