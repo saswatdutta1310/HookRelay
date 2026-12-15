@@ -7,12 +7,18 @@ HookRelay is a self-hosted webhook delivery gateway and observability console bu
 
 > **Note:** HookRelay is an independent open-source project; unrelated projects and services use a similar name.
 
+**The problem:** Ad-hoc `reqwest`/`fetch` webhook loops silently drop events on process restarts, hammer dead endpoints without backoff, leak internal metadata IPs via SSRF, and leave engineers guessing why a delivery failed. **HookRelay** replaces brittle background jobs with a single-binary Rust gateway backed by PostgreSQL durability, DNS-pinned SSRF protection, per-endpoint circuit breakers, Standard Webhooks HMAC-SHA256 signing, and a real-time SSE console.
+
 - **Architecture & Diagrams**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Design Decisions**: [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md)
 - **Interactive API Docs**: `http://localhost:8080/docs/` (or `http://localhost:3000/docs/` via nginx) · OpenAPI 3.1 JSON: `/openapi.json`
 - **Benchmarks**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · Runner docs: [tools/bench/README.md](tools/bench/README.md)
 - **Live Demo Script (M4)**: [docs/DEMO_M4.md](docs/DEMO_M4.md)
 - **Security & Changelog**: [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
+
+<!-- Add a 10-15s terminal + console demo GIF or screenshot here before posting on X/LinkedIn:
+![HookRelay Console Demo](docs/images/demo.gif)
+-->
 
 ## Five Promises
 
@@ -89,12 +95,35 @@ There is no unauthenticated HTTP signup endpoint. Bootstrap your first tenant an
 docker compose --profile app exec backend /app/hookrelay admin create-tenant --name demo
 ```
 
-### 3. Log in to the console
+### 3. Register an endpoint and send a webhook (CLI or Console)
+
+**Via `curl` (using the `hrk_...` key printed above):**
+
+```bash
+export API_KEY="hrk_..."
+
+# Register a webhook endpoint (returns a one-time whsec_ signing secret)
+curl -sf -X POST http://localhost:8080/v1/endpoints \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"http://receiver:9000/r/demo","event_types":["order.created"]}'
+
+# Send an event (commits event + fan-out deliveries in one Postgres tx before 202)
+curl -sf -X POST http://localhost:8080/v1/events \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: quickstart-1" \
+  -d '{"type":"order.created","data":{"order_id":"ord_101","amount":4900}}'
+```
+
+**Via the Console (`http://localhost:3000`):**
 
 1. Open `http://localhost:3000`.
 2. Paste the printed `hrk_...` key into **Tenant API Key** and click **Sign in with API Key** (validated via `GET /v1/me`).
 3. Register an endpoint such as `http://receiver:9000/r/demo`, wire the one-time `whsec_` secret in **Lab**, and send an event to watch live SSE delivery and signature verification.
 4. Click **Docs** in the header (or visit `http://localhost:8080/docs/`) to explore the OpenAPI 3.1 endpoints interactively.
+
+Or use the included `Makefile` shortcuts: `make up`, `make demo` (starts with `docker-compose.demo.yml` and seeds sample deliveries), `make check`, and `make down`.
 
 ## Seed demo data
 
