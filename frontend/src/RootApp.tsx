@@ -36,8 +36,16 @@ export function RootApp() {
     window.scrollTo({ top: 0 });
   }, []);
 
+  const handleBackToOverview = useCallback(() => {
+    if (window.location.pathname !== '/') {
+      window.history.pushState(null, '', '/');
+    }
+    setShowConsole(false);
+    window.scrollTo({ top: 0 });
+  }, []);
+
   if (showConsole) {
-    return <App />;
+    return <App onBackToOverview={handleBackToOverview} />;
   }
 
   return <LandingPage onOpenConsole={handleOpenConsole} hasSession={hasSession} />;

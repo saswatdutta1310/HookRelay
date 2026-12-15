@@ -2,10 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
+  Check,
   ChevronRight,
+  Copy,
+  ExternalLink,
   FileCheck2,
   KeyRound,
   Lock,
+  Menu,
+  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -20,19 +25,22 @@ export interface LandingPageProps {
   hasSession?: boolean;
 }
 
+interface TrafficRow {
+  method: string;
+  path: string;
+  status: number;
+  latency: string;
+  statusTone: 'ok' | 'err' | 'warn';
+  payload: string;
+}
+
 interface PracticeTab {
   id: 'sse' | 'ssrf' | 'circuit' | 'signing';
   label: string;
   endpointHost: string;
   sidebarTitle: string;
-  rows: Array<{
-    method: string;
-    path: string;
-    status: number;
-    latency: string;
-    statusTone: 'ok' | 'err' | 'warn';
-  }>;
-  payload: string;
+  sidebarItems: Array<{ name: string; port: string }>;
+  rows: TrafficRow[];
   highlights: Array<{ title: string; body: string }>;
 }
 
@@ -42,18 +50,55 @@ const PRACTICE_TABS: PracticeTab[] = [
     label: 'Live SSE & Replay',
     endpointHost: 'hookrelay.local/v1/stream',
     sidebarTitle: 'ENDPOINTS',
-    rows: [
-      { method: 'POST', path: '/r/demo-orders · order.created', status: 200, latency: '18 ms', statusTone: 'ok' },
-      { method: 'POST', path: '/r/demo-legacy · invoice.overdue', status: 503, latency: '42 ms', statusTone: 'err' },
-      { method: 'POST', path: '/r/demo-fulfill · retry #2', status: 200, latency: '24 ms', statusTone: 'ok' },
+    sidebarItems: [
+      { name: 'demo-orders', port: ':9000' },
+      { name: 'demo-fulfill', port: ':9000' },
+      { name: 'demo-legacy', port: ':9000' },
     ],
-    payload: `{
+    rows: [
+      {
+        method: 'POST',
+        path: '/r/demo-orders · order.created',
+        status: 200,
+        latency: '18 ms',
+        statusTone: 'ok',
+        payload: `{
   "delivery_id": "del_0194b8c2",
   "event_type": "order.created",
   "attempt_no": 1,
   "error_class": "none",
   "duration_ms": 18
 }`,
+      },
+      {
+        method: 'POST',
+        path: '/r/demo-fulfill · retry #2',
+        status: 200,
+        latency: '24 ms',
+        statusTone: 'ok',
+        payload: `{
+  "delivery_id": "del_0194b8c9",
+  "event_type": "fulfillment.shipped",
+  "attempt_no": 2,
+  "previous_status": 503,
+  "duration_ms": 24
+}`,
+      },
+      {
+        method: 'POST',
+        path: '/r/demo-legacy · invoice.overdue',
+        status: 503,
+        latency: '42 ms',
+        statusTone: 'err',
+        payload: `{
+  "delivery_id": "del_0194b8d1",
+  "state": "dead",
+  "attempt_count": 8,
+  "error_class": "http_5xx",
+  "replayable": true
+}`,
+      },
+    ],
     highlights: [
       {
         title: '1-tx durability',
@@ -74,17 +119,52 @@ const PRACTICE_TABS: PracticeTab[] = [
     label: 'SSRF Attack Lab',
     endpointHost: 'POST /v1/ssrf/check',
     sidebarTitle: 'PRESETS',
-    rows: [
-      { method: 'CHK', path: 'http://169.254.169.254/latest/meta', status: 422, latency: '1 ms', statusTone: 'err' },
-      { method: 'CHK', path: 'http://127.0.0.1:8080/v1/events', status: 422, latency: '1 ms', statusTone: 'err' },
-      { method: 'CHK', path: 'http://receiver:9000/r/demo', status: 200, latency: '2 ms', statusTone: 'ok' },
+    sidebarItems: [
+      { name: 'aws-metadata', port: '169.254' },
+      { name: 'loopback-v4', port: '127.0.0' },
+      { name: 'allowlisted', port: 'receiver' },
     ],
-    payload: `{
+    rows: [
+      {
+        method: 'CHK',
+        path: 'http://169.254.169.254/latest/meta',
+        status: 422,
+        latency: '1 ms',
+        statusTone: 'err',
+        payload: `{
   "allowed": false,
   "category": "cloud_metadata",
   "resolved": [{ "ip": "169.254.169.254", "allowed": false }],
   "reason": "Blocked link-local / cloud metadata range"
 }`,
+      },
+      {
+        method: 'CHK',
+        path: 'http://127.0.0.1:8080/v1/events',
+        status: 422,
+        latency: '1 ms',
+        statusTone: 'err',
+        payload: `{
+  "allowed": false,
+  "category": "loopback",
+  "resolved": [{ "ip": "127.0.0.1", "allowed": false }],
+  "reason": "Blocked loopback range (ALLOW_PRIVATE_TARGETS=false)"
+}`,
+      },
+      {
+        method: 'CHK',
+        path: 'http://receiver:9000/r/demo',
+        status: 200,
+        latency: '2 ms',
+        statusTone: 'ok',
+        payload: `{
+  "allowed": true,
+  "category": "public",
+  "ssrf_allow_hosts_match": "receiver",
+  "dns_pinned": true
+}`,
+      },
+    ],
     highlights: [
       {
         title: 'Single-resolve DNS pinning',
@@ -105,17 +185,52 @@ const PRACTICE_TABS: PracticeTab[] = [
     label: 'Circuit Breaker',
     endpointHost: 'endpoint · demo-analytics',
     sidebarTitle: 'STATES',
-    rows: [
-      { method: 'TRY', path: 'consecutive_failures = 5 -> OPEN', status: 503, latency: '31 ms', statusTone: 'err' },
-      { method: 'HOLD', path: 'deliveries held (0 attempts burned)', status: 423, latency: '0 ms', statusTone: 'warn' },
-      { method: 'PROBE', path: 'half_open atomic single probe', status: 200, latency: '19 ms', statusTone: 'ok' },
+    sidebarItems: [
+      { name: 'closed -> open', port: '5 fails' },
+      { name: 'open (held)', port: '0 burn' },
+      { name: 'half_open', port: '1 probe' },
     ],
-    payload: `{
-  "circuit_state": "half_open",
+    rows: [
+      {
+        method: 'TRY',
+        path: 'consecutive_failures = 5 -> OPEN',
+        status: 503,
+        latency: '31 ms',
+        statusTone: 'err',
+        payload: `{
+  "circuit_state": "open",
   "consecutive_failures": 5,
-  "circuit_probe_in_flight": true,
-  "open_until": "2026-12-15T17:42:00Z"
+  "open_window_secs": 60,
+  "held_deliveries": 14
 }`,
+      },
+      {
+        method: 'HOLD',
+        path: 'deliveries held (0 attempts burned)',
+        status: 423,
+        latency: '0 ms',
+        statusTone: 'warn',
+        payload: `{
+  "delivery_id": "del_0194b8e4",
+  "state": "pending",
+  "attempt_count": 0,
+  "held_reason": "circuit_open_until_elapsed"
+}`,
+      },
+      {
+        method: 'PROBE',
+        path: 'half_open atomic single probe',
+        status: 200,
+        latency: '19 ms',
+        statusTone: 'ok',
+        payload: `{
+  "circuit_state": "closed",
+  "circuit_probe_in_flight": false,
+  "probe_status": 200,
+  "resumed_deliveries": 14
+}`,
+      },
+    ],
     highlights: [
       {
         title: 'Stored in PostgreSQL',
@@ -136,17 +251,50 @@ const PRACTICE_TABS: PracticeTab[] = [
     label: 'HMAC Signing',
     endpointHost: 'Standard Webhooks · v1',
     sidebarTitle: 'ROTATION',
-    rows: [
-      { method: 'SIGN', path: 'webhook-id: evt_0194b8c2', status: 200, latency: '0.1 ms', statusTone: 'ok' },
-      { method: 'HDR', path: 'webhook-signature: v1,g0hM9Ss... v1,k9pL2...', status: 200, latency: '0.1 ms', statusTone: 'ok' },
-      { method: 'VRFY', path: 'Web Crypto HMAC-SHA256 match', status: 200, latency: '1 ms', statusTone: 'ok' },
+    sidebarItems: [
+      { name: 'primary whsec_', port: 'active' },
+      { name: 'overlap window', port: 'dual v1' },
+      { name: 'webcrypto test', port: 'client' },
     ],
-    payload: `{
+    rows: [
+      {
+        method: 'SIGN',
+        path: 'webhook-id: evt_0194b8c2',
+        status: 200,
+        latency: '0.1 ms',
+        statusTone: 'ok',
+        payload: `{
   "webhook_id": "evt_0194b8c2",
   "webhook_timestamp": 1765820400,
-  "signatures": ["v1,g0hM9SsE+OTPJTGt/...", "v1,k9pL2xQ..."],
-  "overlap_window_secs": 3600
+  "signed_content": "evt_0194b8c2.1765820400.{\\"order_id\\":\\"ord_991\\"}"
 }`,
+      },
+      {
+        method: 'HDR',
+        path: 'webhook-signature: v1,g0hM9Ss... v1,k9pL2...',
+        status: 200,
+        latency: '0.1 ms',
+        statusTone: 'ok',
+        payload: `{
+  "signatures": ["v1,g0hM9SsE+OTPJTGt/...", "v1,k9pL2xQ..."],
+  "overlap_window_secs": 3600,
+  "zero_downtime_rotation": true
+}`,
+      },
+      {
+        method: 'VRFY',
+        path: 'Web Crypto HMAC-SHA256 match',
+        status: 200,
+        latency: '1 ms',
+        statusTone: 'ok',
+        payload: `{
+  "verified": true,
+  "matched_signature_index": 0,
+  "timestamp_delta_secs": 2,
+  "tolerance_secs": 300
+}`,
+      },
+    ],
     highlights: [
       {
         title: 'Standard Webhooks spec',
@@ -161,6 +309,45 @@ const PRACTICE_TABS: PracticeTab[] = [
         body: 'Verify any signature directly in the browser using Web Crypto SubtleCrypto.',
       },
     ],
+  },
+];
+
+const ARCH_ROUTES = [
+  {
+    id: 'billing',
+    producer: 'Billing API',
+    producerMeta: 'POST /v1/events',
+    coreStep: '1. Single-tx Postgres Fan-out',
+    receiver: 'orders.endpoint',
+    receiverMeta: '200 OK · 18 ms',
+    trace: 'POST /v1/events commits evt_0194b8c2 + delivery row in 1 Postgres tx -> 202 Accepted in 1.6 ms.',
+  },
+  {
+    id: 'orders',
+    producer: 'Order Service',
+    producerMeta: 'Idempotency-Key',
+    coreStep: '2. Redis Wakeup + RateLimit',
+    receiver: 'fulfillment.svc',
+    receiverMeta: 'Retry + Full Jitter',
+    trace: 'Duplicate Idempotency-Key returns 200 Idempotent-Replayed: true; mismatched payload returns 409.',
+  },
+  {
+    id: 'auth',
+    producer: 'Auth Worker',
+    producerMeta: 'Bearer hrk_...',
+    coreStep: '3. SSRF DNS Pin + HMAC Sign',
+    receiver: 'Console (:3000)',
+    receiverMeta: 'Live fetch() SSE',
+    trace: 'SsrfDnsResolver pins validated IP, signs exact body with whsec_, and streams attempt via SSE.',
+  },
+  {
+    id: 'bench',
+    producer: 'Bench CLI',
+    producerMeta: '8,281 req/s',
+    coreStep: '4. Circuit Breaker + SSE Hub',
+    receiver: 'Grafana (:3001)',
+    receiverMeta: 'Prometheus /metrics',
+    trace: '16 concurrent workers sustain 834.8 deliveries/s E2E with 0 lost under 30% chaos failures.',
   },
 ];
 
@@ -187,16 +374,16 @@ const FAQS = [
   },
 ];
 
-const HERO_TRAFFIC = [
-  { method: 'POST', path: '/v1/events · order.created', status: '202', latency: '2 ms', tone: 'text-emerald-400' },
-  { method: 'POST', path: '/r/demo-orders', status: '200', latency: '18 ms', tone: 'text-emerald-400' },
-  { method: 'POST', path: '/r/demo-legacy', status: '503', latency: '42 ms', tone: 'text-rose-400' },
-  { method: 'POST', path: '/r/demo-fulfillment', status: '200', latency: '23 ms', tone: 'text-emerald-400' },
+const INITIAL_HERO_TRAFFIC = [
+  { id: '1', method: 'POST', path: '/v1/events · order.created', status: '202', latency: '2 ms', tone: 'text-emerald-400' },
+  { id: '2', method: 'POST', path: '/r/demo-orders', status: '200', latency: '18 ms', tone: 'text-emerald-400' },
+  { id: '3', method: 'POST', path: '/r/demo-legacy', status: '503', latency: '42 ms', tone: 'text-rose-400' },
 ];
 
 const ENDPOINT_ROWS = [
   {
     name: 'demo-orders',
+    url: 'http://receiver:9000/r/demo-orders',
     role: 'ACTIVE',
     roleTone: 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10',
     urls: '200 OK',
@@ -204,9 +391,11 @@ const ENDPOINT_ROWS = [
     spark: 'M2 14 L12 11 L22 13 L32 7 L42 9 L52 4',
     lastActive: 'Now',
     orb: 'from-emerald-400 to-teal-600',
+    detail: 'Circuit closed · 0 consecutive failures · Standard Webhooks v1 verified.',
   },
   {
     name: 'demo-fulfillment',
+    url: 'http://receiver:9000/r/demo-fulfillment',
     role: 'RETRYING',
     roleTone: 'border-amber-500/40 text-amber-300 bg-amber-500/10',
     urls: '503 -> 200',
@@ -214,9 +403,11 @@ const ENDPOINT_ROWS = [
     spark: 'M2 12 L12 14 L22 6 L32 10 L42 7 L52 5',
     lastActive: '14s ago',
     orb: 'from-amber-400 to-orange-600',
+    detail: 'Recovered on attempt #2 using full jitter backoff after initial 503.',
   },
   {
     name: 'demo-analytics',
+    url: 'http://receiver:9000/r/demo-analytics',
     role: 'OPEN',
     roleTone: 'border-orange-500/40 text-orange-300 bg-orange-500/10',
     urls: 'HELD (5x)',
@@ -224,9 +415,11 @@ const ENDPOINT_ROWS = [
     spark: 'M2 6 L12 8 L22 12 L32 14 L42 14 L52 14',
     lastActive: '1m ago',
     orb: 'from-orange-400 to-rose-600',
+    detail: 'Circuit tripped after 5 failures · Deliveries held without burning attempt_count.',
   },
   {
     name: 'demo-legacy',
+    url: 'http://receiver:9000/r/demo-legacy',
     role: 'DEAD',
     roleTone: 'border-rose-500/40 text-rose-300 bg-rose-500/10',
     urls: '8/8 DLQ',
@@ -234,6 +427,7 @@ const ENDPOINT_ROWS = [
     spark: 'M2 8 L12 11 L22 13 L32 14 L42 13 L52 15',
     lastActive: '3m ago',
     orb: 'from-rose-400 to-pink-600',
+    detail: 'Exhausted 8/8 attempts (error_class: http_5xx) · Ready for single or bulk DLQ replay.',
   },
 ];
 
@@ -303,19 +497,91 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
   const rootRef = useRef<HTMLDivElement | null>(null);
   useRevealObserver(rootRef);
 
-  const [activeTabId, setActiveTabId] = useState<PracticeTab['id']>('sse');
-  const [benchMode, setBenchMode] = useState<'bench' | 'defaults'>('bench');
-  const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [heroRows, setHeroRows] = useState(INITIAL_HERO_TRAFFIC);
+  const [heroPulseCount, setHeroPulseCount] = useState(0);
   const [tickIdx, setTickIdx] = useState(0);
+
+  const [selectedArchIdx, setSelectedArchIdx] = useState(0);
+  const [activeTabId, setActiveTabId] = useState<PracticeTab['id']>('sse');
+  const [selectedRowIdx, setSelectedRowIdx] = useState(0);
+  const [copiedPayload, setCopiedPayload] = useState(false);
+
+  const [selectedEndpointIdx, setSelectedEndpointIdx] = useState(0);
+  const [benchMode, setBenchMode] = useState<'bench' | 'defaults'>('bench');
+  const [copiedDemoCmd, setCopiedDemoCmd] = useState(false);
+  const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setTickIdx((prev) => (prev + 1) % HERO_TRAFFIC.length);
+      setTickIdx((prev) => (prev + 1) % 3);
     }, 2400);
     return () => window.clearInterval(id);
   }, []);
 
   const activeTab = PRACTICE_TABS.find((t) => t.id === activeTabId) ?? PRACTICE_TABS[0];
+  const activeRow = activeTab.rows[selectedRowIdx] ?? activeTab.rows[0];
+  const activeArch = ARCH_ROUTES[selectedArchIdx] ?? ARCH_ROUTES[0];
+  const activeEndpoint = ENDPOINT_ROWS[selectedEndpointIdx] ?? ENDPOINT_ROWS[0];
+
+  const handleSelectTab = (tabId: PracticeTab['id']) => {
+    setActiveTabId(tabId);
+    setSelectedRowIdx(0);
+    setCopiedPayload(false);
+  };
+
+  const handleJumpToPractice = (tabId: PracticeTab['id']) => {
+    handleSelectTab(tabId);
+    const el = document.getElementById('in-practice');
+    el?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const handleSimulateHeroEvent = () => {
+    const next = heroPulseCount + 1;
+    setHeroPulseCount(next);
+    setHeroRows((prev) => [
+      {
+        id: `sim-${next}`,
+        method: 'POST',
+        path: `/v1/events · sim.event.${next}`,
+        status: '202',
+        latency: '2 ms',
+        tone: 'text-emerald-400',
+      },
+      {
+        id: `del-${next}`,
+        method: 'POST',
+        path: `/r/demo-orders · sig v1`,
+        status: '200',
+        latency: `${14 + (next % 9)} ms`,
+        tone: 'text-emerald-400',
+      },
+      ...prev.slice(0, 1),
+    ]);
+    setTickIdx(0);
+  };
+
+  const handleCopyPayload = async () => {
+    try {
+      await navigator.clipboard.writeText(activeRow.payload);
+      setCopiedPayload(true);
+      window.setTimeout(() => setCopiedPayload(false), 1600);
+    } catch {
+      setCopiedPayload(true);
+      window.setTimeout(() => setCopiedPayload(false), 1600);
+    }
+  };
+
+  const handleCopyDemoCmd = async () => {
+    try {
+      await navigator.clipboard.writeText('make demo');
+      setCopiedDemoCmd(true);
+      window.setTimeout(() => setCopiedDemoCmd(false), 1600);
+    } catch {
+      setCopiedDemoCmd(true);
+      window.setTimeout(() => setCopiedDemoCmd(false), 1600);
+    }
+  };
 
   return (
     <div ref={rootRef} className="min-h-dvh bg-[#0a0d12] text-[#f3f4f6] selection:bg-[#e66f1e]/30 selection:text-white">
@@ -350,8 +616,42 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               <span>{hasSession ? 'Resume Console' : 'Open Console'}</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
+            <button
+              type="button"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/10 p-1.5 text-slate-300 hover:text-white md:hidden"
+            >
+              {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            </button>
           </div>
         </div>
+
+        {/* Mobile Nav Drawer */}
+        {mobileMenuOpen && (
+          <nav aria-label="Mobile" className="border-t border-white/[0.08] bg-[#0a0d12] px-4 py-3 md:hidden">
+            <div className="flex flex-col gap-2 text-xs font-medium text-slate-300">
+              {[
+                { href: '#how-it-works', label: 'How it works' },
+                { href: '#in-practice', label: 'In practice' },
+                { href: '#security', label: 'Security' },
+                { href: '#benchmarks', label: 'Benchmarks' },
+                { href: '#faqs', label: 'FAQs' },
+                { href: '/docs/', label: 'API Docs' },
+              ].map((link) => (
+                <a
+                  key={link.href}
+                  href={link.href}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="rounded px-2 py-1.5 hover:bg-white/[0.05] hover:text-white"
+                >
+                  {link.label}
+                </a>
+              ))}
+            </div>
+          </nav>
+        )}
       </header>
 
       {/* HERO SECTION */}
@@ -418,7 +718,6 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
           {/* Interactive Hero Gateway Radar Card */}
           <div className="mx-auto mt-14 max-w-xl">
             <div className="relative overflow-hidden rounded-xl border border-white/12 bg-[#10141c]/95 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.85)]">
-              {/* Window chrome */}
               <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
                 <div className="flex items-center gap-1.5">
                   <span className="h-2.5 w-2.5 rounded-full bg-white/15" />
@@ -426,10 +725,14 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   <span className="h-2.5 w-2.5 rounded-full bg-white/15" />
                 </div>
                 <span className="font-mono text-[11px] text-slate-400">hookrelay.gateway</span>
-                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald-400">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  live
-                </span>
+                <button
+                  type="button"
+                  onClick={handleSimulateHeroEvent}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
+                >
+                  <Play className="h-2.5 w-2.5 fill-current" />
+                  <span>Simulate event</span>
+                </button>
               </div>
 
               <div className="p-4 sm:p-5">
@@ -439,18 +742,25 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 </div>
 
                 {/* Concentric Amber Radar */}
-                <div className="relative my-3 flex h-28 items-center justify-center overflow-hidden rounded-lg border border-white/[0.06] bg-[#0a0d12]">
-                  <span className="hr-radar-ring absolute h-44 w-44 rounded-full border border-[#e66f1e]/15" />
+                <button
+                  type="button"
+                  onClick={handleSimulateHeroEvent}
+                  aria-label="Simulate webhook event pulse"
+                  className="relative my-3 flex h-28 w-full cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-white/[0.06] bg-[#0a0d12] transition-colors hover:border-[#e66f1e]/30"
+                >
+                  <span key={`r1-${heroPulseCount}`} className="hr-radar-ring absolute h-44 w-44 rounded-full border border-[#e66f1e]/15" />
                   <span
+                    key={`r2-${heroPulseCount}`}
                     className="hr-radar-ring absolute h-32 w-32 rounded-full border border-[#e66f1e]/25"
                     style={{ animationDelay: '0.7s' }}
                   />
                   <span
+                    key={`r3-${heroPulseCount}`}
                     className="hr-radar-ring absolute h-20 w-20 rounded-full border border-[#e66f1e]/40 bg-[#e66f1e]/10"
                     style={{ animationDelay: '1.4s' }}
                   />
                   <span className="relative h-5 w-5 rounded-full bg-gradient-to-b from-[#ff9f5a] to-[#d95f14] shadow-[0_0_24px_rgba(230,111,30,0.9)]" />
-                </div>
+                </button>
 
                 <div className="mt-4 flex items-center justify-between font-mono text-[11px] tracking-wider uppercase">
                   <span className="text-slate-400">DELIVERIES</span>
@@ -458,15 +768,17 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 </div>
 
                 <div className="mt-2.5 space-y-1.5">
-                  {HERO_TRAFFIC.slice(0, 3).map((item, idx) => {
-                    const active = idx === tickIdx % 3;
+                  {heroRows.map((item, idx) => {
+                    const active = idx === tickIdx % heroRows.length;
                     return (
-                      <div
-                        key={item.path}
-                        className={`flex items-center justify-between rounded-md border px-3 py-2 font-mono text-xs transition-colors duration-300 ${
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleJumpToPractice('sse')}
+                        className={`flex w-full cursor-pointer items-center justify-between rounded-md border px-3 py-2 text-left font-mono text-xs transition-all duration-200 ${
                           active
-                            ? 'border-[#e66f1e]/35 bg-[#e66f1e]/[0.07]'
-                            : 'border-white/[0.06] bg-white/[0.02]'
+                            ? 'border-[#e66f1e]/40 bg-[#e66f1e]/[0.08]'
+                            : 'border-white/[0.06] bg-white/[0.02] hover:border-white/20'
                         }`}
                       >
                         <div className="flex items-center gap-3 truncate">
@@ -477,7 +789,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                           <span className={item.tone}>{item.status}</span>
                           <span className="w-12 text-right text-slate-400">{item.latency}</span>
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -492,12 +804,12 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 Built with battle-tested primitives
               </span>
               <div className="flex flex-wrap items-center gap-6 font-mono text-xs font-medium text-slate-400">
-                <span className="text-slate-200">Rust · Axum</span>
-                <span>PostgreSQL 16</span>
-                <span>Redis 7</span>
-                <span>React 19</span>
-                <span>Standard Webhooks</span>
-                <span>Prometheus</span>
+                <a href="#how-it-works" className="text-slate-200 transition-colors hover:text-[#e66f1e]">Rust · Axum</a>
+                <a href="#how-it-works" className="transition-colors hover:text-white">PostgreSQL 16</a>
+                <a href="#faqs" className="transition-colors hover:text-white">Redis 7</a>
+                <button type="button" onClick={onOpenConsole} className="cursor-pointer transition-colors hover:text-white">React 19</button>
+                <button type="button" onClick={() => handleJumpToPractice('signing')} className="cursor-pointer transition-colors hover:text-white">Standard Webhooks</button>
+                <a href="#security" className="transition-colors hover:text-white">Prometheus</a>
               </div>
             </div>
           </div>
@@ -508,7 +820,6 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
       <section className="relative border-t border-white/[0.06] bg-[#0a0d12] py-24 sm:py-32">
         <div className="mx-auto max-w-5xl px-4 sm:px-6">
           <div className="hr-reveal relative mx-auto max-w-3xl border border-white/[0.08] px-6 py-16 sm:px-14 sm:py-20">
-            {/* Registration squares */}
             <span aria-hidden="true" className="absolute -top-1 -left-1 h-2 w-2 bg-white/70" />
             <span aria-hidden="true" className="absolute -top-1 -right-1 h-2 w-2 bg-white/70" />
             <span aria-hidden="true" className="absolute -bottom-1 -left-1 h-2 w-2 bg-white/70" />
@@ -519,8 +830,11 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               <span className="text-slate-300">The Problem</span>
             </div>
 
-            {/* Alert card 1 */}
-            <div className="mx-auto mt-10 max-w-sm rounded-lg border border-white/10 bg-[#131823] px-4 py-3 shadow-lg">
+            <button
+              type="button"
+              onClick={() => handleJumpToPractice('circuit')}
+              className="mx-auto mt-10 block w-full max-w-sm cursor-pointer rounded-lg border border-white/10 bg-[#131823] px-4 py-3 text-left shadow-lg transition-all hover:-translate-y-0.5 hover:border-[#e66f1e]/40"
+            >
               <div className="flex items-start gap-3">
                 <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-[#e66f1e]/40 bg-[#e66f1e]/15">
                   <span className="h-2 w-2 rounded-xs bg-[#e66f1e]" />
@@ -532,7 +846,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   </p>
                 </div>
               </div>
-            </div>
+            </button>
 
             <div className="my-12 text-center">
               <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-4xl">
@@ -544,8 +858,11 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               </p>
             </div>
 
-            {/* Alert card 2 */}
-            <div className="mx-auto max-w-sm rounded-lg border border-white/10 bg-[#131823] px-4 py-3 shadow-lg">
+            <button
+              type="button"
+              onClick={() => handleJumpToPractice('ssrf')}
+              className="mx-auto block w-full max-w-sm cursor-pointer rounded-lg border border-white/10 bg-[#131823] px-4 py-3 text-left shadow-lg transition-all hover:-translate-y-0.5 hover:border-rose-500/40"
+            >
               <div className="flex items-start gap-3">
                 <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-rose-500/40 bg-rose-500/15">
                   <span className="h-2 w-2 rounded-xs bg-rose-400" />
@@ -557,7 +874,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   </p>
                 </div>
               </div>
-            </div>
+            </button>
           </div>
         </div>
       </section>
@@ -583,33 +900,38 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
 
             <p className="mt-4 max-w-xl text-sm leading-relaxed text-[#5e5a55] sm:text-base">
               HookRelay persists incoming events and fan-out deliveries in PostgreSQL 16 before returning{' '}
-              <code className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-xs">202 Accepted</code>. Async
-              workers claim leased rows, pin DNS against SSRF, sign with HMAC-SHA256, and stream attempts live over
-              SSE.
+              <code className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-xs">202 Accepted</code>. Click any
+              route below to trace it through the gateway.
             </p>
           </div>
 
-          {/* Animated Architecture Flow Card */}
+          {/* Interactive Architecture Flow Card */}
           <div className="hr-reveal relative mt-12 border border-black/10 bg-[#ebe4dc]/70 p-5 sm:p-8">
             <CornerBrackets />
             <div className="grid items-center gap-6 lg:grid-cols-[1fr_auto_1.1fr_auto_1fr]">
               {/* Left: Producers */}
               <div className="space-y-3">
                 <div className="font-mono text-[11px] tracking-[0.16em] text-[#5e5a55] uppercase">Producers</div>
-                {[
-                  { name: 'Billing API', meta: 'POST /v1/events' },
-                  { name: 'Order Service', meta: 'Idempotency-Key' },
-                  { name: 'Auth Worker', meta: 'Bearer hrk_...' },
-                  { name: 'Bench CLI', meta: '8,281 req/s' },
-                ].map((src) => (
-                  <div
-                    key={src.name}
-                    className="flex items-center justify-between rounded border border-black/10 bg-[#faf7f4] px-3.5 py-2.5 text-xs shadow-2xs"
-                  >
-                    <span className="font-medium text-[#161514]">{src.name}</span>
-                    <span className="font-mono text-[11px] text-[#5e5a55]">{src.meta}</span>
-                  </div>
-                ))}
+                {ARCH_ROUTES.map((route, idx) => {
+                  const selected = idx === selectedArchIdx;
+                  return (
+                    <button
+                      key={route.id}
+                      type="button"
+                      onClick={() => setSelectedArchIdx(idx)}
+                      className={`flex w-full cursor-pointer items-center justify-between rounded border px-3.5 py-2.5 text-left text-xs transition-all ${
+                        selected
+                          ? 'border-[#d95f14] bg-[#faf7f4] shadow-sm'
+                          : 'border-black/10 bg-[#faf7f4]/75 hover:border-black/25'
+                      }`}
+                    >
+                      <span className="font-medium text-[#161514]">{route.producer}</span>
+                      <span className={`font-mono text-[11px] ${selected ? 'text-[#d95f14]' : 'text-[#5e5a55]'}`}>
+                        {route.producerMeta}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Animated Flow Arrow 1 */}
@@ -629,10 +951,23 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   HookRelay
                 </div>
                 <div className="mt-4 space-y-2 text-left font-mono text-[11px]">
-                  <div className="rounded bg-[#161514]/10 px-3 py-1.5 text-[#161514]">1. Single-tx Postgres Fan-out</div>
-                  <div className="rounded bg-[#161514]/10 px-3 py-1.5 text-[#161514]">2. Redis Wakeup + RateLimit</div>
-                  <div className="rounded bg-[#161514]/10 px-3 py-1.5 text-[#161514]">3. SSRF DNS Pin + HMAC Sign</div>
-                  <div className="rounded bg-[#161514]/10 px-3 py-1.5 text-[#161514]">4. Circuit Breaker + SSE Hub</div>
+                  {ARCH_ROUTES.map((route, idx) => {
+                    const selected = idx === selectedArchIdx;
+                    return (
+                      <button
+                        key={route.id}
+                        type="button"
+                        onClick={() => setSelectedArchIdx(idx)}
+                        className={`block w-full cursor-pointer rounded px-3 py-1.5 text-left transition-colors ${
+                          selected
+                            ? 'bg-[#161514] text-white'
+                            : 'bg-[#161514]/10 text-[#161514] hover:bg-[#161514]/20'
+                        }`}
+                      >
+                        {route.coreStep}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -647,25 +982,41 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               {/* Right: Destinations */}
               <div className="space-y-3">
                 <div className="font-mono text-[11px] tracking-[0.16em] text-[#5e5a55] uppercase">Receivers & UI</div>
-                {[
-                  { name: 'orders.endpoint', meta: '200 OK · 18 ms', highlight: true },
-                  { name: 'fulfillment.svc', meta: 'Retry + Full Jitter', highlight: false },
-                  { name: 'Console (:3000)', meta: 'Live fetch() SSE', highlight: false },
-                  { name: 'Grafana (:3001)', meta: 'Prometheus /metrics', highlight: false },
-                ].map((dst) => (
-                  <div
-                    key={dst.name}
-                    className={`rounded border px-3.5 py-2.5 text-xs ${
-                      dst.highlight
-                        ? 'border-[#d95f14] bg-[#faf7f4]'
-                        : 'border-black/10 bg-[#faf7f4]/85'
-                    }`}
-                  >
-                    <div className="font-medium text-[#161514]">{dst.name}</div>
-                    <div className="mt-0.5 font-mono text-[11px] text-[#5e5a55]">{dst.meta}</div>
-                  </div>
-                ))}
+                {ARCH_ROUTES.map((route, idx) => {
+                  const selected = idx === selectedArchIdx;
+                  return (
+                    <button
+                      key={route.id}
+                      type="button"
+                      onClick={() => setSelectedArchIdx(idx)}
+                      className={`block w-full cursor-pointer rounded border px-3.5 py-2.5 text-left text-xs transition-all ${
+                        selected
+                          ? 'border-[#d95f14] bg-[#faf7f4] shadow-sm'
+                          : 'border-black/10 bg-[#faf7f4]/75 hover:border-black/25'
+                      }`}
+                    >
+                      <div className="font-medium text-[#161514]">{route.receiver}</div>
+                      <div className={`mt-0.5 font-mono text-[11px] ${selected ? 'text-[#d95f14]' : 'text-[#5e5a55]'}`}>
+                        {route.receiverMeta}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
+            </div>
+
+            {/* Live Route Trace Readout */}
+            <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded border border-black/10 bg-[#161514] px-4 py-3 font-mono text-xs text-slate-200">
+              <span>
+                <span className="text-[#e66f1e]">TRACE:</span> {activeArch.trace}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenConsole}
+                className="shrink-0 cursor-pointer text-[#e66f1e] underline-offset-4 hover:underline"
+              >
+                Try in Console →
+              </button>
             </div>
           </div>
         </div>
@@ -701,7 +1052,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                       type="button"
                       role="tab"
                       aria-selected={selected}
-                      onClick={() => setActiveTabId(tab.id)}
+                      onClick={() => handleSelectTab(tab.id)}
                       className={`cursor-pointer rounded border px-3.5 py-1.5 text-xs font-medium transition-all duration-150 ${
                         selected
                           ? 'border-[#d95f14] bg-[#e66f1e] text-white shadow-xs'
@@ -717,24 +1068,28 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               {/* Embedded Dark Inspector Card */}
               <div className="relative mt-6 border border-black/10 bg-[#0d1117] text-slate-200 shadow-xl">
                 <div className="grid md:grid-cols-[210px_1fr]">
-                  {/* Sidebar */}
+                  {/* Clickable Sidebar */}
                   <div className="border-b border-white/[0.08] p-4 md:border-r md:border-b-0">
                     <div className="font-mono text-[10px] tracking-[0.18em] text-slate-500 uppercase">
                       {activeTab.sidebarTitle}
                     </div>
                     <div className="mt-3 space-y-1 font-mono text-xs">
-                      <div className="flex items-center justify-between rounded bg-white/10 px-2.5 py-1.5 text-white">
-                        <span>demo-orders</span>
-                        <span className="text-slate-400">:9000</span>
-                      </div>
-                      <div className="flex items-center justify-between px-2.5 py-1.5 text-slate-400">
-                        <span>demo-fulfill</span>
-                        <span>:9000</span>
-                      </div>
-                      <div className="flex items-center justify-between px-2.5 py-1.5 text-slate-400">
-                        <span>demo-legacy</span>
-                        <span>:9000</span>
-                      </div>
+                      {activeTab.sidebarItems.map((item, idx) => {
+                        const selected = idx === selectedRowIdx;
+                        return (
+                          <button
+                            key={item.name}
+                            type="button"
+                            onClick={() => setSelectedRowIdx(idx)}
+                            className={`flex w-full cursor-pointer items-center justify-between rounded px-2.5 py-1.5 text-left transition-colors ${
+                              selected ? 'bg-white/12 text-white' : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate">{item.name}</span>
+                            <span className="text-slate-400">{item.port}</span>
+                          </button>
+                        );
+                      })}
                     </div>
 
                     <div className="mt-6 border-t border-white/[0.08] pt-4 font-mono text-[10px] tracking-[0.18em] text-slate-500 uppercase">
@@ -756,7 +1111,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                     </div>
                   </div>
 
-                  {/* Traffic & JSON */}
+                  {/* Clickable Traffic Rows & JSON */}
                   <div className="p-4 sm:p-6">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
                       <span className="tracking-[0.16em] text-slate-400 uppercase">Inspect Traffic</span>
@@ -764,36 +1119,56 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                     </div>
 
                     <div className="mt-4 space-y-2">
-                      {activeTab.rows.map((row) => (
-                        <div
-                          key={row.path}
-                          className="flex items-center justify-between gap-3 rounded border border-white/[0.07] bg-white/[0.03] px-3 py-2 font-mono text-xs"
-                        >
-                          <div className="flex min-w-0 items-center gap-3">
-                            <span className="w-11 shrink-0 text-sky-400">{row.method}</span>
-                            <span className="truncate text-slate-200">{row.path}</span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-4 tabular-nums">
-                            <span
-                              className={
-                                row.statusTone === 'ok'
-                                  ? 'text-emerald-400'
-                                  : row.statusTone === 'warn'
-                                    ? 'text-amber-400'
-                                    : 'text-rose-400'
-                              }
-                            >
-                              {row.status}
-                            </span>
-                            <span className="w-14 text-right text-slate-400">{row.latency}</span>
-                          </div>
-                        </div>
-                      ))}
+                      {activeTab.rows.map((row, idx) => {
+                        const selected = idx === selectedRowIdx;
+                        return (
+                          <button
+                            key={row.path}
+                            type="button"
+                            onClick={() => setSelectedRowIdx(idx)}
+                            className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded border px-3 py-2 text-left font-mono text-xs transition-colors ${
+                              selected
+                                ? 'border-[#e66f1e]/50 bg-[#e66f1e]/10'
+                                : 'border-white/[0.07] bg-white/[0.03] hover:border-white/20'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <span className="w-11 shrink-0 text-sky-400">{row.method}</span>
+                              <span className="truncate text-slate-200">{row.path}</span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-4 tabular-nums">
+                              <span
+                                className={
+                                  row.statusTone === 'ok'
+                                    ? 'text-emerald-400'
+                                    : row.statusTone === 'warn'
+                                      ? 'text-amber-400'
+                                      : 'text-rose-400'
+                                }
+                              >
+                                {row.status}
+                              </span>
+                              <span className="w-14 text-right text-slate-400">{row.latency}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    <pre className="mt-4 overflow-x-auto rounded border border-white/[0.07] bg-[#080b10] p-4 font-mono text-xs leading-relaxed text-emerald-300">
-                      <code>{activeTab.payload}</code>
-                    </pre>
+                    <div className="relative mt-4">
+                      <button
+                        type="button"
+                        onClick={handleCopyPayload}
+                        aria-label="Copy JSON payload"
+                        className="absolute top-2.5 right-2.5 inline-flex cursor-pointer items-center gap-1 rounded border border-white/12 bg-white/[0.05] px-2 py-1 font-mono text-[10px] text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                      >
+                        {copiedPayload ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        <span>{copiedPayload ? 'Copied' : 'Copy'}</span>
+                      </button>
+                      <pre className="overflow-x-auto rounded border border-white/[0.07] bg-[#080b10] p-4 font-mono text-xs leading-relaxed text-emerald-300">
+                        <code>{activeRow.payload}</code>
+                      </pre>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -845,36 +1220,44 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
             </div>
           </div>
 
-          {/* 6 Security Cards */}
+          {/* 6 Clickable Security Cards */}
           <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {[
-              { icon: ShieldAlert, title: 'SSRF DNS Pinning', desc: 'Blocks metadata, private, CGNAT & rebinding at send-time' },
-              { icon: Zap, title: 'Circuit Breakers', desc: 'Atomic half_open probes stored in Postgres FOR UPDATE' },
-              { icon: FileCheck2, title: 'HMAC-SHA256', desc: 'Standard Webhooks signing with overlap secret rotation' },
-              { icon: KeyRound, title: 'hrk_ API Keys', desc: 'SHA-256 hashed keys with subtle::ConstantTimeEq' },
-              { icon: Lock, title: '404 Isolation', desc: 'Cross-tenant lookups always return 404, never 403' },
-              { icon: Activity, title: 'Observability', desc: 'Prometheus /metrics + pre-provisioned Grafana dashboard' },
+              { icon: ShieldAlert, title: 'SSRF DNS Pinning', desc: 'Blocks metadata, private, CGNAT & rebinding at send-time', tab: 'ssrf' as const },
+              { icon: Zap, title: 'Circuit Breakers', desc: 'Atomic half_open probes stored in Postgres FOR UPDATE', tab: 'circuit' as const },
+              { icon: FileCheck2, title: 'HMAC-SHA256', desc: 'Standard Webhooks signing with overlap secret rotation', tab: 'signing' as const },
+              { icon: KeyRound, title: 'hrk_ API Keys', desc: 'SHA-256 hashed keys with subtle::ConstantTimeEq', tab: null },
+              { icon: Lock, title: '404 Isolation', desc: 'Cross-tenant lookups always return 404, never 403', tab: null },
+              { icon: Activity, title: 'Observability', desc: 'Prometheus /metrics + pre-provisioned Grafana dashboard', tab: 'sse' as const },
             ].map((card) => {
               const Icon = card.icon;
               return (
-                <div key={card.title} className="relative border border-black/10 bg-[#faf7f4]/70 p-6">
+                <button
+                  key={card.title}
+                  type="button"
+                  onClick={() => (card.tab ? handleJumpToPractice(card.tab) : onOpenConsole())}
+                  className="group relative cursor-pointer border border-black/10 bg-[#faf7f4]/70 p-6 text-left transition-all hover:border-[#d95f14]/50 hover:bg-[#faf7f4]"
+                >
                   <CornerBrackets />
-                  <Icon className="h-5 w-5 text-[#e66f1e]" />
+                  <div className="flex items-center justify-between">
+                    <Icon className="h-5 w-5 text-[#e66f1e]" />
+                    <ArrowRight className="h-3.5 w-3.5 text-[#5e5a55] opacity-0 transition-opacity group-hover:opacity-100" />
+                  </div>
                   <h3 className="mt-6 font-mono text-base font-medium text-[#161514]">{card.title}</h3>
                   <p className="mt-1 text-xs leading-relaxed text-[#5e5a55]">{card.desc}</p>
-                </div>
+                </button>
               );
             })}
           </div>
 
-          {/* Embedded Dark Endpoints Table */}
+          {/* Embedded Interactive Dark Endpoints Table */}
           <div className="hr-reveal mt-10 overflow-hidden rounded-lg border border-black/15 bg-[#0e1218] text-slate-200 shadow-xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5 font-mono text-xs">
               <span>
                 ENDPOINTS · <strong className="text-white">4</strong>
                 <span className="text-slate-500">/4</span>
               </span>
-              <span className="text-[#e66f1e]">tenant: demo</span>
+              <span className="text-[#e66f1e]">tenant: demo (click row to inspect)</span>
             </div>
 
             <div className="overflow-x-auto">
@@ -889,33 +1272,58 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.05]">
-                  {ENDPOINT_ROWS.map((row) => (
-                    <tr key={row.name} className="transition-colors hover:bg-white/[0.02]">
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-3">
-                          <span className={`h-6 w-6 rounded-full bg-gradient-to-br ${row.orb}`} />
-                          <span className="font-mono font-medium text-white">{row.name}</span>
-                        </div>
-                      </td>
-                      <td className="px-5 py-3.5">
-                        <span className={`inline-block rounded border px-2 py-0.5 font-mono text-[10px] ${row.roleTone}`}>
-                          {row.role}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3.5 font-mono text-slate-300">{row.urls}</td>
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-3">
-                          <svg width="54" height="18" viewBox="0 0 54 18" fill="none">
-                            <path d={row.spark} stroke="#e66f1e" strokeWidth="1.5" strokeLinecap="round" />
-                          </svg>
-                          <span className="font-mono text-slate-300 tabular-nums">{row.metric}</span>
-                        </div>
-                      </td>
-                      <td className="px-5 py-3.5 font-mono text-slate-400">{row.lastActive}</td>
-                    </tr>
-                  ))}
+                  {ENDPOINT_ROWS.map((row, idx) => {
+                    const selected = idx === selectedEndpointIdx;
+                    return (
+                      <tr
+                        key={row.name}
+                        onClick={() => setSelectedEndpointIdx(idx)}
+                        className={`cursor-pointer transition-colors ${
+                          selected ? 'bg-[#e66f1e]/[0.09]' : 'hover:bg-white/[0.03]'
+                        }`}
+                      >
+                        <td className="px-5 py-3.5">
+                          <div className="flex items-center gap-3">
+                            <span className={`h-6 w-6 rounded-full bg-gradient-to-br ${row.orb}`} />
+                            <span className="font-mono font-medium text-white">{row.name}</span>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3.5">
+                          <span className={`inline-block rounded border px-2 py-0.5 font-mono text-[10px] ${row.roleTone}`}>
+                            {row.role}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3.5 font-mono text-slate-300">{row.urls}</td>
+                        <td className="px-5 py-3.5">
+                          <div className="flex items-center gap-3">
+                            <svg width="54" height="18" viewBox="0 0 54 18" fill="none">
+                              <path d={row.spark} stroke="#e66f1e" strokeWidth="1.5" strokeLinecap="round" />
+                            </svg>
+                            <span className="font-mono text-slate-300 tabular-nums">{row.metric}</span>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3.5 font-mono text-slate-400">{row.lastActive}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+            </div>
+
+            {/* Endpoint Inspector Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0a0d12] px-5 py-3 font-mono text-xs">
+              <div className="min-w-0">
+                <span className="text-[#e66f1e]">{activeEndpoint.url}</span>
+                <span className="mx-2 text-slate-600">·</span>
+                <span className="text-slate-300">{activeEndpoint.detail}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenConsole}
+                className="shrink-0 cursor-pointer text-white underline-offset-4 hover:text-[#e66f1e] hover:underline"
+              >
+                Open in Console →
+              </button>
             </div>
           </div>
         </div>
@@ -963,9 +1371,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
             </div>
           </div>
 
-          {/* 3 Highlight Cards (Center Dark) */}
           <div className="mt-10 grid gap-5 lg:grid-cols-3">
-            {/* Left Cream */}
             <div className="relative flex flex-col justify-between border border-black/10 bg-[#faf7f4]/70 p-7">
               <CornerBrackets />
               <div>
@@ -997,7 +1403,6 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               </ul>
             </div>
 
-            {/* Center Dark Highlighted */}
             <div className="relative flex flex-col justify-between border border-[#e66f1e]/50 bg-[#0b0f17] p-7 text-white shadow-2xl">
               <CornerBrackets dark />
               <div>
@@ -1032,7 +1437,6 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
               </ul>
             </div>
 
-            {/* Right Cream */}
             <div className="relative flex flex-col justify-between border border-black/10 bg-[#faf7f4]/70 p-7">
               <CornerBrackets />
               <div>
@@ -1060,7 +1464,7 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
             </div>
           </div>
 
-          {/* Bottom One-Command Bar */}
+          {/* Bottom One-Command Bar with Copy */}
           <div className="relative mt-5 flex flex-wrap items-center justify-between gap-4 border border-black/10 bg-[#faf7f4]/80 px-6 py-4">
             <CornerBrackets />
             <div>
@@ -1069,13 +1473,23 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 Run <code className="font-mono text-[#161514]">make demo</code> to seed endpoints, retries, dead letters & open circuits.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onOpenConsole}
-              className="cursor-pointer rounded border border-black/15 bg-white px-4 py-2 text-xs font-medium text-[#161514] transition-colors hover:bg-black/[0.04]"
-            >
-              Open Console
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopyDemoCmd}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-black/15 bg-white px-3.5 py-2 font-mono text-xs font-medium text-[#161514] transition-colors hover:bg-black/[0.04]"
+              >
+                {copiedDemoCmd ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedDemoCmd ? 'Copied make demo' : 'Copy make demo'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenConsole}
+                className="hr-btn-amber cursor-pointer rounded px-4 py-2 text-xs font-semibold"
+              >
+                Open Console
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -1157,50 +1571,65 @@ export function LandingPage({ onOpenConsole, hasSession = false }: LandingPagePr
                 quote: 'Commits the event row and all matched delivery rows in a single PostgreSQL transaction before returning 202.',
                 name: 'POST /v1/events',
                 tag: 'services/events.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/events.rs',
                 orb: 'from-rose-400 to-orange-500',
               },
               {
                 quote: 'Resolves DNS once, checks 15 IP classification ranges, and pins the validated SocketAddr directly in reqwest.',
                 name: 'SsrfDnsResolver',
                 tag: 'services/ssrf.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/ssrf.rs',
                 orb: 'from-violet-400 to-indigo-600',
               },
               {
                 quote: 'Tracks consecutive failures in Postgres FOR UPDATE and claims exactly one atomic half_open probe across workers.',
                 name: 'Circuit Breaker',
                 tag: 'services/circuit.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/circuit.rs',
                 orb: 'from-cyan-400 to-teal-600',
               },
               {
                 quote: 'Signs exact payload bytes with whsec_ HMAC-SHA256 and supports overlap windows for zero-downtime secret rotation.',
                 name: 'Standard Webhooks',
                 tag: 'services/signing.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/signing.rs',
                 orb: 'from-emerald-400 to-green-600',
               },
               {
                 quote: 'Streams live delivery transitions via fetch() SSE with Authorization: Bearer and bounded resync recovery.',
                 name: 'SseHub + Console',
                 tag: 'services/sse.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/sse.rs',
                 orb: 'from-amber-400 to-yellow-600',
               },
               {
                 quote: 'Exposes low-cardinality Prometheus metrics and OpenAPI 3.1 Swagger UI at /docs/ with zero external SaaS.',
                 name: 'Metrics & OpenAPI',
                 tag: 'services/metrics.rs',
+                href: 'https://github.com/saswatdutta1310/HookRelay/blob/main/backend/src/services/metrics.rs',
                 orb: 'from-sky-400 to-blue-600',
               },
             ].map((item) => (
-              <div key={item.name} className="relative border border-white/10 bg-[#0d1119] p-6">
+              <a
+                key={item.name}
+                href={item.href}
+                target="_blank"
+                rel="noreferrer"
+                className="group relative block border border-white/10 bg-[#0d1119] p-6 transition-colors hover:border-[#e66f1e]/40"
+              >
                 <CornerBrackets dark />
                 <p className="text-xs leading-relaxed text-slate-300 sm:text-sm">&ldquo;{item.quote}&rdquo;</p>
-                <div className="mt-6 flex items-center gap-3">
-                  <span className={`h-7 w-7 rounded-full bg-gradient-to-br ${item.orb}`} />
-                  <div>
-                    <div className="font-mono text-xs font-semibold text-white">{item.name}</div>
-                    <div className="font-mono text-[11px] text-slate-500">{item.tag}</div>
+                <div className="mt-6 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <span className={`h-7 w-7 rounded-full bg-gradient-to-br ${item.orb}`} />
+                    <div>
+                      <div className="font-mono text-xs font-semibold text-white">{item.name}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{item.tag}</div>
+                    </div>
                   </div>
+                  <ExternalLink className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover:text-[#e66f1e]" />
                 </div>
-              </div>
+              </a>
             ))}
           </div>
 

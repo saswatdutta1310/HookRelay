@@ -6,9 +6,15 @@ interface LoginScreenProps {
   onLogin: (apiKey: string) => Promise<void>;
   errorMessage?: string | null;
   useMock?: boolean;
+  onBackToOverview?: () => void;
 }
 
-export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScreenProps) {
+export function LoginScreen({
+  onLogin,
+  errorMessage,
+  useMock = false,
+  onBackToOverview,
+}: LoginScreenProps) {
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -45,6 +51,17 @@ export function LoginScreen({ onLogin, errorMessage, useMock = false }: LoginScr
   return (
     <div className="flex min-h-dvh items-center justify-center bg-[var(--hr-bg)] px-4 py-10 text-[var(--hr-text)]">
       <main className="w-full max-w-md rounded-2xl border border-[var(--hr-border)] bg-[var(--hr-panel)] p-6 shadow-sm">
+        {onBackToOverview && (
+          <div className="mb-3">
+            <button
+              type="button"
+              onClick={onBackToOverview}
+              className="cursor-pointer font-mono text-xs text-[var(--hr-text-subtle)] transition-colors hover:text-[var(--hr-text)]"
+            >
+              ← Back to Overview
+            </button>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--hr-border)] pb-4">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--hr-accent-soft)] text-[var(--hr-accent-text)]">

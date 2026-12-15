@@ -66,7 +66,11 @@ function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[])
   return merged;
 }
 
-export function App() {
+export interface AppProps {
+  onBackToOverview?: () => void;
+}
+
+export function App({ onBackToOverview }: AppProps = {}) {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(
     () => getStoredApiKey(USE_MOCK) !== null,
@@ -941,6 +945,7 @@ export function App() {
           onLogin={handleLogin}
           errorMessage={authError}
           useMock={USE_MOCK}
+          onBackToOverview={onBackToOverview}
         />
         <ToastRegion toasts={toasts} onDismiss={dismissToast} />
       </>

@@ -3,11 +3,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { LandingPage } from './LandingPage';
 
 describe('LandingPage', () => {
-  it('renders hero, switches In Practice tabs, toggles FAQs, and opens Console', () => {
+  it('renders hero, simulates events, switches routes/tabs/rows, toggles FAQs, and opens Console', () => {
     const onOpenConsole = vi.fn();
     render(<LandingPage onOpenConsole={onOpenConsole} />);
 
     expect(screen.getByRole('heading', { name: /Your webhooks,/i })).toBeInTheDocument();
+
+    // Simulate live event in Hero Gateway card
+    const simButton = screen.getByRole('button', { name: /Simulate event/i });
+    fireEvent.click(simButton);
+    expect(screen.getByText(/sim\.event\.1/)).toBeInTheDocument();
+
+    // Switch architecture route in [ 02 ] HOW IT WORKS
+    const orderBtn = screen.getByRole('button', { name: /Order Service/i });
+    fireEvent.click(orderBtn);
+    expect(screen.getByText(/Idempotent-Replayed: true/)).toBeInTheDocument();
 
     // Switch tab in [ 03 ] IN PRACTICE
     const ssrfTab = screen.getByRole('tab', { name: 'SSRF Attack Lab' });
