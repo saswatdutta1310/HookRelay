@@ -15,14 +15,12 @@ export function RootApp() {
   const [hasSession, setHasSession] = useState<boolean>(
     () => getStoredApiKey(USE_MOCK) !== null,
   );
-  const [showConsole, setShowConsole] = useState<boolean>(
-    () => isConsoleUrl() || getStoredApiKey(USE_MOCK) !== null,
-  );
+  const [showConsole, setShowConsole] = useState<boolean>(() => isConsoleUrl());
 
   useEffect(() => {
     const onPopState = () => {
       setHasSession(getStoredApiKey(USE_MOCK) !== null);
-      setShowConsole(isConsoleUrl() || getStoredApiKey(USE_MOCK) !== null);
+      setShowConsole(isConsoleUrl());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
