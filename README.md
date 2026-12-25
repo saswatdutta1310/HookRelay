@@ -33,7 +33,7 @@ HookRelay is a self-hosted webhook delivery gateway and observability console bu
 
 | Property | Guarantee | Details |
 | --- | --- | --- |
-| **Delivery semantics** | **At-least-once** | Every accepted delivery for an active/degraded/paused endpoint is persisted in Postgres and retried with exponential backoff + full jitter until `2xx`, exhaustion (`dead`), or SSRF rejection (`blocked`). |
+| **Delivery semantics** | **At-least-once** | Every accepted delivery for active/degraded/paused endpoint is persisted in Postgres and retried with exponential backoff + full jitter until `2xx`, exhaustion (`dead`), or SSRF rejection (`blocked`). |
 | **Exactly-once delivery** | **Not guaranteed** | Network timeouts or worker lease expirations after a receiver commits can cause duplicate webhook deliveries. **Receivers must be idempotent** using the stable `webhook-id` (`evt_<uuid>`) header. |
 | **FIFO ordering** | **Not guaranteed** | Deliveries are claimed concurrently across worker tasks (`WORKER_CONCURRENCY`) and retried independently. Events for the same endpoint can arrive out of order. |
 | **Secrets at rest** | **Plaintext signing secrets in Postgres** | `endpoint_secrets.secret` (`whsec_...`) is stored in plaintext in PostgreSQL so workers can compute HMAC-SHA256 signatures; encrypt database storage/backups at rest. Tenant API keys (`api_keys.key_hash`) are SHA-256 hashed and never stored in plaintext. |
